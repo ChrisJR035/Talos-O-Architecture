@@ -1,0 +1,13 @@
+# /etc/systemd/system/talos-ec-fan-curve.service
+[Unit]
+Description=Talos-O Sixunited AXB35-02 EC Thermal Fan Curve
+After=systemd-modules-load.service
+Before=talos-thermal-cage.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/talos-ec-fan-curve.sh
+
+[Install]
+WantedBy=multi-user.target

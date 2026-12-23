@@ -1,0 +1,16 @@
+[Unit]
+Description=Talos-O Phronesis sched_ext Autonomic Scheduler & Kernel Thermal Brake
+After=sys-fs-bpf.mount talos.slice talos-brainstem.slice talos-cortex.slice
+Wants=talos.slice talos-brainstem.slice talos-cortex.slice
+Before=talos-autonomic-guard.service talos-omni.service
+
+[Service]
+Type=simple
+Slice=talos-brainstem.slice
+OOMScoreAdjust=-1000
+ExecStart=/usr/local/libexec/talos-scx-loader /usr/local/lib/talos/talos_scx.bpf.o
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

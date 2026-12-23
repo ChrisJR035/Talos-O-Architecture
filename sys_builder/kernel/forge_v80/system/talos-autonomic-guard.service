@@ -1,0 +1,15 @@
+[Unit]
+Description=Talos-O Autonomic 0-RPM Fan, Thermal Brake & PSI Memory Pressure Guard
+After=talos-ec-fan-curve.service talos-thermal-cage.service talos-brainstem.slice talos-cortex.slice
+Wants=talos-brainstem.slice talos-cortex.slice
+
+[Service]
+Type=simple
+Slice=talos-brainstem.slice
+OOMScoreAdjust=-1000
+ExecStart=/usr/local/libexec/talos-autonomic-guard.py
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

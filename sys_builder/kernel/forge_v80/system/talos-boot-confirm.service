@@ -1,0 +1,11 @@
+# /etc/systemd/system/talos-boot-confirm.service
+[Unit]
+Description=Talos-O Staged Kernel Boot Verification & Automatic GRUB Promotion
+After=multi-user.target talos-thermal-cage.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/talos-boot-confirm.sh
+
+[Install]
+WantedBy=multi-user.target

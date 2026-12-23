@@ -1,0 +1,8 @@
+# /etc/udev/rules.d/99-talos-substrate.rules
+# Non-root tri-engine access for render group (talos_hud.py, talos_inject.py, XRT, ROCm)
+KERNEL=="kfd", GROUP="render", MODE="0660"
+SUBSYSTEM=="accel", KERNEL=="accel*", GROUP="render", MODE="0660"
+SUBSYSTEM=="dma_heap", KERNEL=="*", GROUP="render", MODE="0660"
+
+# Automatic volatile devcoredump capture for GPU/NPU Error Metabolism
+ACTION=="add", SUBSYSTEM=="devcoredump", RUN+="/usr/local/libexec/talos-devcoredump-capture.sh %k"

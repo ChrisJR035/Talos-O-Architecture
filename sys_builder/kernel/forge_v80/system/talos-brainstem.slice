@@ -1,0 +1,9 @@
+[Unit]
+Description=Talos-O Autonomic Brainstem & Pacemaker Slice (CCD1 Protected)
+Before=slices.target
+
+[Slice]
+# Pins brainstem/autonomic control onto CCD1 pacemaker cores & forces systemd cpuset delegation
+AllowedCPUs=12-15,28-31
+MemoryMin=2G
+CPUWeight=1000

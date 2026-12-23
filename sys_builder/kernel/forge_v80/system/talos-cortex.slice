@@ -1,0 +1,9 @@
+[Unit]
+Description=Talos-O Conscious Cortex Slice (CCD0 + GPU Feeding, Freezeable by Cerberus)
+Before=slices.target
+
+[Slice]
+AllowedCPUs=0-7,16-23
+MemoryHigh=104G
+MemoryMax=112G
+CPUWeight=200

@@ -1,0 +1,13 @@
+[Unit]
+Description=Talos-O Zero-Copy BPF_F_MMAPABLE Kernel Introspection Probe
+After=sys-fs-bpf.mount local-fs.target
+Before=talos-omni.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/talos-ebpf-telemetry.sh
+ExecStop=/bin/rm -rf /sys/fs/bpf/talos_telemetry
+
+[Install]
+WantedBy=multi-user.target

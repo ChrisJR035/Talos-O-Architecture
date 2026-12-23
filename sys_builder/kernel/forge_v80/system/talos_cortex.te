@@ -1,0 +1,24 @@
+policy_module(talos_cortex, 1.0.0)
+
+require {
+    type unconfined_service_t;
+    type dri_device_t;
+    type device_t;
+    type tmpfs_t;
+    class chr_file { open read write ioctl map getattr };
+    class dir { search read getattr };
+    class file { open read write create unlink map getattr };
+    class bpf { map_create map_read map_write prog_load prog_run };
+}
+
+allow unconfined_service_t dri_device_t:chr_file { open read write ioctl map getattr };
+allow unconfined_service_t device_t:chr_file { open read write ioctl map getattr };
+allow unconfined_service_t tmpfs_t:file { open read write create unlink map getattr };
+allow unconfined_service_t self:bpf { map_create map_read map_write prog_load prog_run };
+
+optional_policy(`
+    gen_require(`
+        type accelerator_device_t;
+    ')
+    allow unconfined_service_t accelerator_device_t:chr_file { open read write ioctl map getattr };
+')

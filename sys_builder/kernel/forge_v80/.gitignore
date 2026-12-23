@@ -1,0 +1,16 @@
+# Generated BTF headers & compiled binaries
+ebpf/vmlinux.h
+ebpf/*.o
+scx/*.o
+scx/talos-scx-loader
+verify/talos_unified_selftest
+
+# Local backups, caches & transient artifacts
+*.bak
+*.rpm
+*.tar.zst
+*.afdo
+perf.data*
+__pycache__/
+*.pyc
+tmp-stress-ng-*

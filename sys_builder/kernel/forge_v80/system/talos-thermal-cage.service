@@ -1,0 +1,17 @@
+# /etc/systemd/system/talos-thermal-cage.service
+[Unit]
+Description=Talos-O Pre-Ignition Thermal Cage, mTHP & Dynamic Cgroup Partitioning
+After=local-fs.target systemd-udev-settle.service
+Before=talos-brainstem.service talos-omni.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/talos-mode-switch.sh thermal-cage
+ExecStart=/bin/sh -c 'echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag || true'
+ExecStart=/bin/sh -c 'echo madvise > /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled || true'
+ExecStart=/bin/sh -c 'echo madvise > /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled || true'
+ExecStart=/bin/sh -c 'for c in cpuset memory cpu dmem; do echo "+$c" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true; done'
+
+[Install]
+WantedBy=multi-user.target
