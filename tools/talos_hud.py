@@ -146,6 +146,17 @@ def build_biophysical_panel(shm_online: bool, state, torn: bool) -> Panel:
     tbl.add_row("Entropy", f"{state.entropy:.4f}")
     tbl.add_row("Epistemic Friction", f"{f_color}{state.gbnf_friction_index:.3f}[/]")
     tbl.add_row("CERTX Drift / Tau", f"{state.certx_drift_d:.4f} / {state.certx_tau_decay:.4f}")
+    if hasattr(state, "npu_ext") and state.npu_ext.abi_magic == 0x544C5332:
+        ext = state.npu_ext
+        pmodes = {0: "DEF", 1: "LOW", 2: "MED", 3: "HIGH", 4: "TURBO"}
+        pm = pmodes.get(ext.npu_power_mode, str(ext.npu_power_mode))
+        h_ok = bool(ext.npu_health_flags & 0x01) and not bool(ext.npu_health_flags & 0x08)
+        h_str = "[bold green]BOUND[/]" if h_ok else "[yellow]DEGRADED[/]"
+        tok_c = "green" if ext.npu_thermal_token >= 70 else ("yellow" if ext.npu_thermal_token >= 20 else "bold red")
+        tbl.add_row("NPU Brainstem", f"{h_str} ({state.ebpf_npu_active_cols}c / {pm})")
+        tbl.add_row("NPU Cycles / Lat", f"{ext.npu_cycle_count} ({ext.npu_last_disp_us}us / p99 {ext.npu_p99_disp_us}us)")
+        tbl.add_row("NPU Homeostasis", f"F={ext.npu_free_energy:.2f} | L{ext.npu_brake_vote} | [{tok_c}]Tok={ext.npu_thermal_token}%[/]")
+        tbl.add_row("NPU Cortex CRC32", f"0x{ext.npu_binary_crc32:08x}")
 
     title = "Biophysical State [TORN]" if torn else "Biophysical State (256B SHM)"
     return Panel(tbl, title=title, border_style="red" if torn else "cyan")

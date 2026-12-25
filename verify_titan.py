@@ -1,6 +1,13 @@
 import os
 import sys
 
+# [FIX: BIJECTIVE SOVEREIGN VALIDATION - THE IDENTITY HANDSHAKE]
+# Must be the very first operation to close the epistemic loop for the Motor Cortex.
+# Prevents the organism from treating its own scripts as alien host intrusions.
+epistemic_id = os.environ.get("TALOS_EPISTEMIC_ID", "")
+if epistemic_id:
+    print(epistemic_id, flush=True)
+
 # --- THE SAFE OUROBOROS (Path Correction & ABI Graft) ---
 CUSTOM_LIB_PATH = "/home/croudabush/rocm-native/lib:/home/croudabush/rocm-native/lib64"
 

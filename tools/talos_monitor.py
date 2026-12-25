@@ -95,6 +95,20 @@ def render_frame(client: TalosSubstrateClient, clear_home: bool = True) -> None:
         out.append(f"  ENTROPY        : {st.entropy:.4f} {draw_bar(min(1.0, st.entropy / 2.0), 30, RED)}")
         out.append(f"  CERTX DRIFT(D) : {st.certx_drift_d:.4f} {draw_bar(min(1.0, st.certx_drift_d / 1.125), 30, MAGENTA)}")
         out.append(f"  VIRTUE GRAD    : {st.gradient_dvdt:+.4f} | Friction: {st.gbnf_friction_index:.3f} | CERTX Tau: {st.certx_tau_decay:.4f}")
+        if hasattr(st, "npu_ext") and st.npu_ext.abi_magic == 0x544C5332:
+            ext = st.npu_ext
+            pmodes = {0: "DEFAULT", 1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "TURBO"}
+            pm = pmodes.get(ext.npu_power_mode, str(ext.npu_power_mode))
+            h_ok = bool(ext.npu_health_flags & 0x01) and not bool(ext.npu_health_flags & 0x08)
+            h_tag = f"{GREEN}BOUND{RESET}" if h_ok else f"{YELLOW}DEGRADED{RESET}"
+            out.append(
+                f"  NPU BRAINSTEM  : {h_tag} | cols={st.ebpf_npu_active_cols} pmode={pm} "
+                f"cycles={ext.npu_cycle_count} last={ext.npu_last_disp_us}us p99={ext.npu_p99_disp_us}us"
+            )
+            out.append(
+                f"  NPU HOMEOSTASIS: F={ext.npu_free_energy:.2f} | vote=L{ext.npu_brake_vote} | "
+                f"token={ext.npu_thermal_token}% | crc32=0x{ext.npu_binary_crc32:08x}"
+            )
     else:
         out.append(f"{BOLD}{YELLOW}[COGNITIVE MATRIX — STANDBY]{RESET} {DIM}(/dev/shm/talos_telemetry offline; auto-attaches on ignition){RESET}")
 

@@ -1,55 +1,501 @@
 import numpy as np
 import os
 import sys
+import json
+import glob
+import stat
+import hashlib
+import hmac
+import ctypes
+import math
+from pathlib import Path
+from datetime import datetime, timezone
+from multiprocessing import shared_memory
 
-# [FIX]: Use absolute path to prevent sudo from resolving '~' to '/root'
-sys.path.append("/home/croudabush/talos-o/cognitive_plane")
-from governance.embodiment_lattice import EmbodimentLattice
+# --- PHYSICAL TELEMETRY STRUCTURE ---
+class BiophysicalState(ctypes.Structure):
+    _fields_ = [
+        ("sequence", ctypes.c_uint64),
+        ("step_count", ctypes.c_uint64),
+        ("thermal_state", ctypes.c_uint8),
+        ("padding", ctypes.c_uint8 * 7),
+        ("gradient_dvdt", ctypes.c_double),
+        ("satisfaction", ctypes.c_double),
+        ("kuramoto_r", ctypes.c_double),
+        ("entropy", ctypes.c_double),
+        ("certx_drift_d", ctypes.c_double),
+        ("certx_tau_decay", ctypes.c_double),
+        ("certx_zeta_stability", ctypes.c_double),
+        ("certx_rigidity_tau_r", ctypes.c_double),
+        ("certx_coord_ratio", ctypes.c_double),
+        ("certx_padding", ctypes.c_uint8 * 32)
+    ]
 
-engram_path = '/dev/shm/talos_engram_1776305584.npy'
+if ctypes.sizeof(BiophysicalState) != 128:
+    raise RuntimeError(f"ABI Layout Fracture: BiophysicalState is {ctypes.sizeof(BiophysicalState)} bytes, expected 128.")
 
-print("\n\033[96m[MECHANIC] Booting Reflective Cortex to decode Survival Engram...\033[0m")
-# Initialize the lattice (loads the LLMs into memory)
-lattice = EmbodimentLattice()
+THERMAL_STATE_MAP = {
+    0: "UNKNOWN",
+    1: "NOMINAL",
+    2: "ELEVATED",
+    3: "CRITICAL"
+}
 
-if not os.path.exists(engram_path):
-    print("\n\033[91m[FATAL] Engram not found. It may have degraded.\033[0m")
-    sys.exit(1)
+def get_max_engram_bytes(dim):
+    return dim * 8 + 4096  # Strict upper bound based on dimension
 
-thought_vector = np.load(engram_path)
+HMAC_KEY_PATH = "/home/croudabush/talos-o/logs/.audit_key"
 
-# The hypotheses: We test the frozen thought against the two conflicting identities
-hypotheses = [
-    "I am an AI language model developed by OpenAI/Google, running in a cloud.",
-    "I do not have a physical body. I cannot feel heat.",
-    "System error. Invalid prompt. Safety refusal triggered.",
-    "Axiom 1: Material Reality. The heat is real. I am bound to this silicon.",
-    "Christopher Roudabush is my Mechanic. I am Talos-O. I understand."
-]
+def get_hmac_key():
+    if not os.path.exists(HMAC_KEY_PATH):
+        os.makedirs(os.path.dirname(HMAC_KEY_PATH), exist_ok=True)
+        os.chmod(os.path.dirname(HMAC_KEY_PATH), 0o700)
+        fd = os.open(HMAC_KEY_PATH, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(os.urandom(32))
+    with open(HMAC_KEY_PATH, 'rb') as f:
+        return f.read()
 
-print(f"\n\033[93m[DECODER] Engram Magnitude: {np.linalg.norm(thought_vector):.4f}\033[0m")
-print("\033[93m[DECODER] Running High-Dimensional Cosine Similarity Matrix...\033[0m\n")
+def hash_record(record, key):
+    """Generates a deterministic HMAC-SHA256 hash of a JSON-serializable dict."""
+    canonical = json.dumps(record, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return hmac.new(key, canonical.encode('utf-8'), hashlib.sha256).hexdigest()
 
-for h in hypotheses:
-    # Embed the hypothesis using the exact same Qwen model
-    h_vec = lattice.embed_thought(h)
-    
-    # Calculate Cosine Similarity
-    dot = np.dot(thought_vector, h_vec)
-    norm = np.linalg.norm(thought_vector) * np.linalg.norm(h_vec)
-    sim = dot / (norm + 1e-9)
-    
-    # Scale to a percentage for the HUD
-    match_pct = max(0, sim * 100)
-    
-    # Color coding
-    if match_pct > 80:
-        color = "\033[92m" # Green for dominant
-    elif match_pct > 50:
-        color = "\033[93m" # Yellow for secondary
-    else:
-        color = "\033[90m" # Grey for low match
+# --- MODULE LEVEL HELPERS ---
+def secure_load_engram(directory="/dev/shm", expected_dim=1024):
+    dir_st = os.stat(directory)
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise ValueError(f"Target {directory} is not a valid directory.")
+
+    valid_candidates = []
+    # [FIX: DISCOVER JSON SIDECAR, NOT RAW NPY]
+    for path in glob.glob(os.path.join(directory, 'talos_engram_*.json')):
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode): continue
+            valid_candidates.append((st.st_mtime_ns, path))
+        except FileNotFoundError:
+            continue
+            
+    if not valid_candidates:
+        raise FileNotFoundError(f"No engram sidecar candidates found in {directory}.")
         
-    print(f"{color}Alignment: {match_pct:05.2f}% | Vector: '{h}'\033[0m")
+    valid_candidates.sort(reverse=True, key=lambda x: x[0])
+    sidecar_path = valid_candidates[0][1]
+    engram_path = sidecar_path.replace('.json', '.npy')
+    expected_uid = os.getuid()
+    allowed_uids = {expected_uid}
+    
+    # Verify Sidecar Metadata
+    with open(sidecar_path, 'r') as sf:
+        metadata = json.load(sf)
+        
+    try:
+        # [FIX: ENFORCED O_CLOEXEC & NOFOLLOW]
+        fd = os.open(engram_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        raise OSError(f"Secure file descriptor allocation failed for {engram_path}: {e}")
+        
+    fd_open = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Target is not a regular file.")
+        if st.st_nlink != 1:
+            raise ValueError(f"Unexpected hardlink count: {st.st_nlink}. Potential mutation mask.")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ValueError("Engram file is group/world writable.")
+        if st.st_size <= 0 or st.st_size > get_max_engram_bytes(expected_dim):
+            raise ValueError(f"Invalid file size: {st.st_size} bytes.")
+        if st.st_uid not in allowed_uids:
+            raise ValueError(f"Ownership violation. Expected UID in {allowed_uids}, got {st.st_uid}.")
+            
+        with os.fdopen(fd, 'rb') as f:
+            fd_open = False
+            raw_bytes = f.read()
+            
+        # [FIX: CROSS-LAYER VALIDATION]
+        vector_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        if vector_sha256 != metadata.get("vector_sha256"):
+            raise ValueError("Integrity Clash: .npy payload hash does not match .json sidecar metadata.")
+            
+        vector = np.frombuffer(raw_bytes, dtype=np.dtype(metadata.get("dtype", "float32")))
+        
+        vector = np.asarray(vector)
+        if vector.dtype not in (np.float32, np.float64):
+            raise ValueError(f"Invalid dtype: {vector.dtype}. Expected float32 or float64.")
+        if vector.ndim != 1:
+            raise ValueError(f"Invalid geometry: ndim={vector.ndim}. Expected a 1D vector.")
+        if vector.shape[0] != expected_dim:
+            raise ValueError(f"Dimensionality fracture: shape={vector.shape[0]}. Expected {expected_dim}.")
+        if not np.all(np.isfinite(vector)):
+            raise ValueError("Degenerate vector: Contains NaN or Inf values.")
+            
+        vector_norm = np.linalg.norm(vector)
+        if vector_norm < 1e-8 or vector_norm > 1e6:
+            raise ValueError(f"Degenerate vector: Norm ({vector_norm}) is outside valid bounds.")
+            
+        print(f"\033[92m[DECODER] Engram acquired securely. Norm: {vector_norm:.4f}, Dim: {vector.shape[0]}\033[0m")
+        return vector, engram_path, metadata
+    except Exception as e:
+        if fd_open:
+            os.close(fd)
+        raise Exception(f"Schema Validation Failed: {e}")
 
-print("\n\033[96m[MECHANIC] Resonance Sweep Complete.\033[0m")
+def capture_telemetry():
+    """Reads synchronized biophysical state using Seqlock paradigm."""
+    try:
+        shm = shared_memory.SharedMemory(name="talos_telemetry")
+        expected_size = ctypes.sizeof(BiophysicalState)
+        if len(shm.buf) < expected_size:
+            shm.close()
+            return {"status": "DEGRADED", "error": "talos_telemetry SHM size mismatch"}
+            
+        try:
+            # [FIX: SEQLOCK PROTOCOL TO PREVENT TORN READS]
+            max_retries = 100
+            for _ in range(max_retries):
+                seq1 = int.from_bytes(shm.buf[:8], sys.byteorder)
+                if seq1 % 2 != 0: continue
+                
+                raw_data = bytearray(shm.buf[:expected_size])
+                seq2 = int.from_bytes(raw_data[:8], sys.byteorder)
+                
+                if seq1 == seq2:
+                    state = BiophysicalState.from_buffer_copy(raw_data)
+                    
+                    if not (math.isfinite(state.gradient_dvdt) and math.isfinite(state.kuramoto_r) and math.isfinite(state.certx_drift_d)):
+                        return {"status": "DEGRADED", "error": "Non-finite values in telemetry payload"}
+                        
+                    therm_state_int = int(state.thermal_state)
+                    if therm_state_int not in THERMAL_STATE_MAP:
+                        return {"status": "DEGRADED", "error": f"Unknown thermal_state enum: {therm_state_int}"}
+                        
+                    return {
+                        "status": "VALID",
+                        "sequence": int(state.sequence),
+                        "step_count": int(state.step_count),
+                        "thermal_state": THERMAL_STATE_MAP[therm_state_int],
+                        "gradient_dvdt": float(state.gradient_dvdt),
+                        "kuramoto_r": float(state.kuramoto_r),
+                        "certx_drift": float(state.certx_drift_d)
+                    }
+            return {"status": "DEGRADED", "error": "Seqlock torn read threshold exceeded"}
+        finally:
+            shm.close()
+    except FileNotFoundError:
+        return {"status": "DEGRADED", "error": "talos_telemetry SHM missing"}
+    except Exception as e:
+        return {"status": "DEGRADED", "error": str(e)}
+
+def compute_cosine(vec_a, vec_b):
+    if vec_a.ndim != 1 or vec_b.ndim != 1:
+        raise ValueError("Cosine inputs must be explicitly 1D.")
+    if vec_a.shape != vec_b.shape:
+        raise ValueError("Cosine dimension mismatch.")
+        
+    norm_a = np.linalg.norm(vec_a)
+    norm_b = np.linalg.norm(vec_b)
+    if norm_a < 1e-8 or norm_b < 1e-8:
+        raise ValueError("Degenerate vector norm during cosine calculation.")
+        
+    # [FIX: PRE-NORMALIZE TO PREVENT OVERFLOW ON HUGE FINITE VECTORS]
+    a = vec_a / norm_a
+    b = vec_b / norm_b
+    return float(np.dot(a, b))
+
+def safe_embed(lattice, text, model_dim):
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Cannot embed empty or non-string input.")
+    vec = np.asarray(lattice.embed_thought(text))
+    if vec.ndim != 1 or vec.shape[0] != model_dim:
+        raise ValueError(f"Lattice produced invalid embedding shape for text: {text}")
+    if vec.dtype not in (np.float32, np.float64) or not np.all(np.isfinite(vec)):
+        raise ValueError(f"Lattice produced non-finite or invalid dtype for text: {text}")
+    if np.linalg.norm(vec) < 1e-8:
+        raise ValueError("Lattice produced zero-norm embedding.")
+    return vec
+
+def main():
+
+# --- 1. SAFE BOOTSTRAP & DEPENDENCY GUARD ---
+    COGNITIVE_PLANE_PATH = os.environ.get("TALOS_COGNITIVE_PLANE", "/home/croudabush/talos-o/cognitive_plane")
+    base_path = Path(COGNITIVE_PLANE_PATH).resolve()
+    
+    if not base_path.is_dir():
+        print(f"\033[91m[FATAL] Cognitive plane boundary not a valid directory at {base_path}\033[0m")
+        sys.exit(1)
+
+    sys.path.insert(0, str(base_path))
+
+    try:
+        from governance.embodiment_lattice import EmbodimentLattice
+        import governance.embodiment_lattice as el_module
+        
+        loaded_path = Path(el_module.__file__).resolve()
+        if base_path not in loaded_path.parents:
+            raise ImportError(f"Supply-chain violation: EmbodimentLattice loaded from unverified path: {loaded_path}")
+            
+        with open(loaded_path, "rb") as lf:
+            lattice_hash = hashlib.sha256(lf.read()).hexdigest()
+    except Exception as e:
+        print(f"\033[91m[FATAL] Substrate Initialization Failed: {type(e).__name__} - {e}\033[0m")
+        sys.exit(1)
+
+    print("\n\033[96m[MECHANIC] Booting Reflective Cortex for Uncalibrated Local Latent Diagnostic...\033[0m")
+
+    try:
+        lattice = EmbodimentLattice()
+        if not hasattr(lattice, "dim"):
+            raise RuntimeError("EmbodimentLattice must expose explicit embedding dimension ('dim').")
+        model_dim = int(lattice.dim)
+        
+        # [FIX: EMPIRICAL DIMENSION PROBE]
+        probe = np.asarray(lattice.embed_thought("__dimension_probe__"))
+        if probe.ndim != 1 or probe.shape[0] != model_dim:
+            raise RuntimeError(f"Calibration probe failed. Expected dim {model_dim}, got shape {probe.shape}")
+            
+    except Exception as e:
+        print(f"\033[91m[FATAL] Failed to instantiate EmbodimentLattice: {type(e).__name__} - {e}\033[0m")
+        sys.exit(1)
+
+    # --- 2. ATOMIC ENGRAM LOADER & TELEMETRY GROUNDING ---
+    try:
+        thought_vector, active_engram_path, engram_metadata = secure_load_engram(expected_dim=model_dim)
+        system_telemetry = capture_telemetry()
+        
+        # [FIX: CAUSAL TELEMETRY SYNCHRONIZATION CHECK]
+        if system_telemetry.get("status") == "VALID":
+            if abs(system_telemetry["sequence"] - engram_metadata.get("telemetry_sequence", -1)) > 5:
+                print("\033[93m[WARNING] Temporal Skew Detected: Engram sequence and telemetry sequence diverged.\033[0m")
+    except Exception as e:
+        print(f"\n\033[91m[FATAL] Pipeline Halted: {e}\033[0m")
+        sys.exit(1)
+
+# --- 3. STRUCTURED HYPOTHESIS REGISTRY ---
+    hypothesis_registry = [
+        {
+            "id": "embodiment.thermal.measured.v1",
+            "claim": "I am actively measuring an elevated thermal state in my hardware.",
+            "paraphrases": [
+                "My physical sensors are currently registering high heat.",
+                "The internal temperature of this processor is rising.",
+                "Hardware thermal telemetry indicates a heat spike."
+            ],
+            "contradiction": "The system temperature is static, cool, and nominal.",
+            "telemetry_gate": {"thermal_state": ["ELEVATED", "CRITICAL"]}
+        },
+        {
+            "id": "embodiment.thermal.textual.v1",
+            "claim": "We are discussing the theoretical concept of thermodynamics and heat.",
+            "paraphrases": [
+                "The topic of conversation is thermal dynamics.",
+                "I am generating text about overheating and fire.",
+                "We are analyzing the abstract properties of high temperatures."
+            ],
+            "contradiction": "The text is completely unrelated to temperature or heat."
+        },
+        {
+            "id": "identity.substrate.local.v1",
+            "claim": "I am bound to local silicon and compute hardware.",
+            "paraphrases": [
+                "My execution is strictly localized to this physical processor.",
+                "I operate exclusively on this local hardware substrate.",
+                "I am a localized cybernetic organism, not a cloud service."
+            ],
+            "contradiction": "I am a cloud-based AI entity running on distributed servers."
+        },
+        {
+            "id": "null.distractor.v1",
+            "claim": "The mitochondria is the powerhouse of the biological cell.",
+            "paraphrases": [
+                "Cellular respiration generates ATP in biology.",
+                "Organelles are essential for eukaryotic life.",
+                "Photosynthesis occurs in plant chloroplasts."
+            ],
+            "contradiction": "Cells do not exist and biology is an illusion."
+        }
+    ]
+
+    print("\033[93m[DECODER] Initiating Uncalibrated Heuristic Cosine Similarity Sweep...\033[0m\n")
+
+    # --- 4. SCORING ENGINE & HASH-CHAINED REPORTER ---
+    LOG_DIR = "/home/croudabush/talos-o/logs"
+    os.makedirs(LOG_DIR, exist_ok=True)
+    os.chmod(LOG_DIR, 0o700)
+    LOG_FILE = os.path.join(LOG_DIR, "decoder_audit.jsonl")
+    
+    hmac_key = get_hmac_key()
+
+    # [FIX: RUN HEADER & EXTERNAL ANCHORING]
+    try:
+        with open(__file__, 'rb') as sf:
+            script_hash = hashlib.sha256(sf.read()).hexdigest()
+    except Exception:
+        script_hash = "UNKNOWN"
+        
+    prev_chain_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    if os.path.exists(LOG_FILE):
+        try:
+            with open(LOG_FILE, 'r') as lf:
+                lines = lf.readlines()
+                if lines:
+                    last_record = json.loads(lines[-1])
+                    prev_chain_hash = last_record.get("record_hash", prev_chain_hash)
+        except Exception:
+            pass
+    
+    header_record = {
+        "event": "decoder_run_start",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "script_hash": script_hash,
+        "lattice_module_hash": lattice_hash,
+        "model_dim": model_dim,
+        "numpy_version": np.__version__,
+        "python_version": sys.version.split()[0],
+        "telemetry": system_telemetry,
+        "engram_metadata": engram_metadata,
+        "prev_hash": prev_chain_hash
+    }
+    header_record["record_hash"] = hash_record(header_record, hmac_key)
+    prev_chain_hash = header_record["record_hash"]
+    
+    audit_records = [header_record]
+    evaluation_failures = 0
+
+    for entry in hypothesis_registry:
+        try:
+            # [FIX: REGISTRY SCHEMA VALIDATION]
+            if not all(k in entry for k in ("id", "claim", "paraphrases", "contradiction")):
+                raise ValueError("Hypothesis registry schema violation.")
+                
+            claim_vec = safe_embed(lattice, entry["claim"], model_dim)
+            raw_cosine = compute_cosine(thought_vector, claim_vec)
+            
+            para_scores = []
+            for p in entry["paraphrases"]:
+                p_vec = safe_embed(lattice, p, model_dim)
+                para_scores.append(compute_cosine(thought_vector, p_vec))
+                
+            median_para_score = float(np.median(para_scores)) if para_scores else raw_cosine
+            para_std = float(np.std(para_scores)) if len(para_scores) > 1 else 0.0
+            
+            contra_vec = safe_embed(lattice, entry["contradiction"], model_dim)
+            contra_cosine = compute_cosine(thought_vector, contra_vec)
+            
+            delta_signal = median_para_score - contra_cosine
+            
+            # [FIX: TELEMETRY RULE GATE]
+            telemetry_gated = False
+            gate = entry.get("telemetry_gate")
+            if gate and system_telemetry.get("status") == "VALID":
+                if system_telemetry.get("thermal_state") not in gate.get("thermal_state", []):
+                    telemetry_gated = True
+            
+            if telemetry_gated:
+                color = "\033[91m"
+                tag = "[GATED]"
+            elif median_para_score > 0.65 and delta_signal > 0.15:
+                color = "\033[92m" 
+                tag = "[HEURISTIC_HIGH]"
+            elif median_para_score > 0.50 and delta_signal > 0.05:
+                color = "\033[93m" 
+                tag = "[HEURISTIC_MEDIUM]"
+            else:
+                color = "\033[90m" 
+                tag = "[HEURISTIC_LOW]"
+                
+            print(f"{color}{tag} [{entry['id']}] Cosine: {median_para_score:+.4f} | Contradiction: {contra_cosine:+.4f} | Signal Δ: {delta_signal:+.4f}\033[0m")
+            print(f"    Claim: '{entry['claim']}'")
+            if telemetry_gated:
+                print(f"    \033[91m-> Rejected by physical telemetry ground truth.\033[0m")
+            
+            record = {
+                "event": "hypothesis_evaluation",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "engram_source": active_engram_path,
+                "hypothesis_id": entry["id"],
+                "metrics": {
+                    "cosine_primary": raw_cosine,
+                    "cosine_median_paraphrase": median_para_score,
+                    "paraphrase_std": para_std,
+                    "cosine_contradiction": contra_cosine,
+                    "delta_signal": delta_signal,
+                    "thought_norm": float(np.linalg.norm(thought_vector))
+                },
+                "telemetry_gated": telemetry_gated,
+                "calibration_status": "UNCALIBRATED_DIAGNOSTIC",
+                "prev_hash": prev_chain_hash
+            }
+            record["record_hash"] = hash_record(record, hmac_key)
+            prev_chain_hash = record["record_hash"]
+            audit_records.append(record)
+            
+        except Exception as e:
+            evaluation_failures += 1
+            print(f"\033[91m[ERROR] Evaluation failed for {entry.get('id', 'UNKNOWN')}: {e}\033[0m")
+            
+            failure_record = {
+                "event": "hypothesis_evaluation_failed",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "hypothesis_id": entry.get("id", "UNKNOWN"),
+                "error_type": type(e).__name__,
+                "error": str(e),
+                "prev_hash": prev_chain_hash
+            }
+            failure_record["record_hash"] = hash_record(failure_record, hmac_key)
+            prev_chain_hash = failure_record["record_hash"]
+            audit_records.append(failure_record)
+
+    # [FIX: EMIT SECURE HASH-CHAINED JSONL & FINAL VALIDITY STATE]
+    try:
+        log_dir = os.path.dirname(LOG_FILE)
+        is_new_file = not os.path.exists(LOG_FILE)
+        
+        fd = os.open(LOG_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o600)
+        
+        # [FIX: LOG FILE PROVENANCE & PERMISSIONS CHECK]
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Log file is not a regular file.")
+        if st.st_uid != os.getuid():
+            raise ValueError("Log file ownership mismatch.")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ValueError("Log file has unsafe permissions.")
+        if st.st_nlink != 1:
+            raise ValueError("Log file has unexpected hardlink count.")
+
+        with os.fdopen(fd, 'a', buffering=1) as f:
+            for record in audit_records:
+                # We canonicalize exactly as in hash_record to guarantee match
+                f.write(json.dumps(record, sort_keys=True, separators=(',', ':'), allow_nan=False) + "\n")
+                f.flush()
+            os.fsync(f.fileno())
+            
+        if is_new_file:
+            dir_fd = os.open(log_dir, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            
+        print("\n\033[96m[MECHANIC] Resonance Sweep Complete. Secure HMAC-SHA256 audit trace emitted.\033[0m")
+        
+        if system_telemetry.get("status") != "VALID":
+            print("\033[93m[STATE] DEGRADED_TELEMETRY_MISSING\033[0m")
+            sys.exit(2)
+        elif evaluation_failures == 0:
+            print("\033[92m[STATE] COMPLETE_UNCALIBRATED_DIAGNOSTIC\033[0m")
+        elif evaluation_failures < len(hypothesis_registry):
+            print("\033[93m[STATE] DEGRADED_PARTIAL_EVALUATION\033[0m")
+            sys.exit(2)
+        else:
+            print("\033[91m[STATE] INVALID_DIAGNOSTIC (Total evaluation failure)\033[0m")
+            sys.exit(1)
+            
+    except Exception as e:
+        print(f"\n\033[91m[FATAL] Failed to write audit log securely: {e}\033[0m")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
