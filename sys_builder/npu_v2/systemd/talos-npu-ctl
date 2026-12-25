@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SOCK="${TALOS_NPU_CTL_SOCK:-/run/talos/npu_ctl.sock}"
+if [[ ! -S "$SOCK" ]]; then
+    echo "[ERROR] Control socket not found: $SOCK (is talos-npu-brainstem.service running?)" >&2
+    exit 1
+fi
+cmd="${1:-status}"
+shift || true
+
+send_cmd() {
+    python3 - "$SOCK" "$1" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3.0)
+s.connect(sys.argv[1])
+s.sendall((sys.argv[2] + "\n").encode())
+chunks = []
+while True:
+    d = s.recv(4096)
+    if not d:
+        break
+    chunks.append(d)
+s.close()
+print(b"".join(chunks).decode().strip())
+PY
+}
+
+case "$cmd" in
+    status|metrics|validate|suspend|resume)
+        send_cmd "$cmd" | jq .
+        ;;
+    mode)
+        [[ $# -eq 1 ]] || { echo "Usage: talos-npu-ctl mode <mechanic|architect|dream-jit|thermal-cage>" >&2; exit 2; }
+        send_cmd "mode $1" | jq .
+        ;;
+    hotswap)
+        [[ $# -eq 1 ]] || { echo "Usage: talos-npu-ctl hotswap <candidate_dir>" >&2; exit 2; }
+        send_cmd "hotswap $(realpath "$1")" | jq .
+        ;;
+    inject-temp)
+        [[ $# -eq 1 ]] || { echo "Usage: talos-npu-ctl inject-temp <celsius|clear>" >&2; exit 2; }
+        send_cmd "inject-temp $1" | jq .
+        ;;
+    *)
+        echo "Usage: talos-npu-ctl {status|metrics|validate|mode <name>|hotswap <dir>|suspend|resume|inject-temp <C|clear>}" >&2
+        exit 2
+        ;;
+esac

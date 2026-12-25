@@ -1,0 +1,56 @@
+[Unit]
+Description=Talos-O Sovereign XDNA 2 NPU Autonomic Brainstem (v19.0)
+Documentation=https://github.com/ChrisJR035/Talos-O-Architecture
+After=local-fs.target talos-ec-fan-curve.service talos-ebpf-telemetry.service talos-scx.service
+Wants=talos-ebpf-telemetry.service talos-scx.service
+Before=talos-autonomic-guard.service talos-omni.service
+ConditionPathExists=/dev/accel/accel0
+ConditionDirectoryNotEmpty=/sys/bus/pci/drivers/amdxdna
+
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+Slice=talos-brainstem.slice
+User=croudabush
+Group=render
+RuntimeDirectory=talos
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=talos/npu
+StateDirectoryMode=0750
+Environment=XILINX_XRT=/home/croudabush/talos-o/sys_builder/xrt_local
+Environment=XRT_INI_PATH=/etc/talos/xrt.ini
+Environment=TALOS_CORTEX_DIR=/home/croudabush/talos-o/cognitive_plane/cortex/current
+Environment=TALOS_RUN_DIR=/run/talos
+ExecStartPre=+/usr/local/libexec/talos-npu-pmode-init.sh powersaver 15000
+ExecStart=/usr/local/bin/talos_npu_daemon --mode=mechanic --log=/var/lib/talos/npu/npu_brainstem.jsonl
+ExecStopPost=+/usr/local/libexec/talos-npu-brake-failsafe.sh
+MemoryMin=512M
+MemoryMax=4G
+OOMScoreAdjust=-1000
+LimitMEMLOCK=infinity
+LimitNOFILE=1024
+WatchdogSec=10s
+Restart=on-failure
+RestartSec=1s
+AmbientCapabilities=CAP_BPF CAP_IPC_LOCK CAP_SYS_NICE
+CapabilityBoundingSet=CAP_BPF CAP_IPC_LOCK CAP_SYS_NICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ReadWritePaths=/run/talos /var/lib/talos/npu /dev/shm /sys/fs/bpf/talos_scx /sys/fs/bpf/talos_telemetry
+DevicePolicy=closed
+DeviceAllow=/dev/accel/accel0 rw
+DeviceAllow=/dev/dma_heap/system rw
+DeviceAllow=/dev/hwrng r
+
+[Install]
+WantedBy=multi-user.target
