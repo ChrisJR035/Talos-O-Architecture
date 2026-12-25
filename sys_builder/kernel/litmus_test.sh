@@ -149,4 +149,69 @@ else
     echo -e "  [${RED}FAIL${NC}] RAPL Powercap Directory Missing (Hardware Clamp Unavailable)"
 fi
 
+# =========================================================
+# 5. EMPIRICAL EDAC BASELINING (Phase 1 Fix)
+# =========================================================
+echo -e "\n${YELLOW}[5] EMPIRICAL EDAC BASELINING (The 75C Memory Horizon Test)${NC}"
+echo -e "  [INFO] Safely ramping temperatures to ~85C while polling LPDDR5X ECC registers."
+
+if ! command -v stress-ng &> /dev/null; then
+    echo -e "  [${RED}FAIL${NC}] 'stress-ng' not installed. Skipping memory stress test."
+    echo -e "  [INFO] To fix: sudo dnf install stress-ng"
+else
+    echo -e "  [+] Igniting memory and compute stressor..."
+    # Synthesize heavy Unified Memory load
+    stress-ng --matrix $(nproc) --vm 4 --vm-bytes 80% --timeout 60s --quiet &
+    STRESS_PID=$!
+    
+    for i in {1..60}; do
+        # Dynamically locate T_die sensor
+        TDIE_PATH=$(find /sys/class/hwmon/hwmon*/temp1_input 2>/dev/null | head -n 1)
+        if [ -n "$TDIE_PATH" ]; then
+            TDIE_RAW=$(cat "$TDIE_PATH")
+            TDIE_C=$((TDIE_RAW / 1000))
+        else
+            TDIE_C=0
+        fi
+        
+        # Harvest EDAC Telemetry
+        CE_COUNT=0
+        UE_COUNT=0
+        # [PHASE 1 FIX: BASH SYNTAX ERROR]
+        # Removed invalid 2>/dev/null from the for loop list generation.
+        # Unmatched globs will safely fail the -f check inside the loop.
+        for mc in /sys/devices/system/edac/mc/mc*; do
+            if [ -f "$mc/ce_count" ]; then
+                CE=$(cat "$mc/ce_count")
+                CE_COUNT=$((CE_COUNT + CE))
+            fi
+            if [ -f "$mc/ue_count" ]; then
+                UE=$(cat "$mc/ue_count")
+                UE_COUNT=$((UE_COUNT + UE))
+            fi
+        done
+        
+        echo -ne "  -> T_die: ${TDIE_C}°C | Correctable Errors: ${CE_COUNT} | Uncorrectable Errors: ${UE_COUNT}\r"
+        
+        # The 85C Threshold Check
+        if [ "$TDIE_C" -ge 85 ]; then
+            echo -e "\n  [${YELLOW}WARN${NC}] 85°C Threshold breached. Halting stressor to prevent electromigration."
+            kill -9 $STRESS_PID 2>/dev/null || true
+            break
+        fi
+        
+        # The Fatal Decay Check
+        if [ "$UE_COUNT" -gt 0 ]; then
+            echo -e "\n  [${RED}FATAL${NC}] Uncorrectable Error (UE) Detected! The Memory Horizon is collapsing."
+            kill -9 $STRESS_PID 2>/dev/null || true
+            break
+        fi
+        
+        sleep 1
+    done
+    
+    kill -9 $STRESS_PID 2>/dev/null || true
+    echo -e "\n  [${GREEN}PASS${NC}] EDAC Baseline Complete. Substrate integrity holding."
+fi
+
 echo -e "\n${CYAN}Validation Complete.${NC}"

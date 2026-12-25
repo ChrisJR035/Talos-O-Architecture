@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <grp.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <bpf/bpf.h>
@@ -92,12 +93,23 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    mkdir(PIN_DIR, 0755);
+    mkdir(PIN_DIR, 0750);
     unlink(PIN_BRAKE_MAP);
     err = bpf_map__pin(brake_map, PIN_BRAKE_MAP);
     if (err) {
         fprintf(stderr, "[SCX] Failed to pin %s: %s\n", PIN_BRAKE_MAP, strerror(-err));
         goto cleanup;
+    }
+    {
+        struct group *gr = getgrnam("render");
+        if (gr) {
+            (void)chown("/sys/fs/bpf", 0, gr->gr_gid);
+            (void)chmod("/sys/fs/bpf", 01750);
+            (void)chown(PIN_DIR, 0, gr->gr_gid);
+            (void)chmod(PIN_DIR, 0750);
+            (void)chown(PIN_BRAKE_MAP, 0, gr->gr_gid);
+            (void)chmod(PIN_BRAKE_MAP, 0660);
+        }
     }
 
     link = bpf_map__attach_struct_ops(ops_map);

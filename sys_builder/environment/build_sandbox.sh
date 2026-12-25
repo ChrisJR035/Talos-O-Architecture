@@ -39,14 +39,17 @@ RUN ./configure --disable-gil --enable-optimizations --prefix=/opt/talos-python 
 FROM fedora:41
 
 # 1. Install Runtime Libraries Only (Keep it lightweight)
-RUN dnf install -y zlib bzip2 readline sqlite openssl tk libffi xz \\
+# [FIX: FEDORA DEPENDENCY ALIGNMENT] Python links against openssl-libs at runtime, not the openssl tooling package.
+# [STEP 6: HOT-SWAPPING SANDBOX TOOLS] Include basic C++ compiler utilities to allow test_vault.py to verify builds.
+RUN dnf install -y zlib bzip2 readline sqlite openssl-libs tk libffi xz \
+    gcc gcc-c++ make cmake ninja-build \
     && dnf clean all
 
 # 2. Copy the Forged Python from Stage 1
 COPY --from=builder /opt/talos-python /opt/talos-python
 
 # 3. Link binaries to path
-RUN ln -s /opt/talos-python/bin/python3.13t /usr/local/bin/python3 && \\
+RUN ln -s /opt/talos-python/bin/python3.13t /usr/local/bin/python3 && \
     ln -s /opt/talos-python/bin/pip3.13t /usr/local/bin/pip3
 
 # 4. Create Talos User (Low Privilege / Security Boundary)
@@ -68,7 +71,8 @@ echo "[-] Building 'talos-sandbox' image (This will compile Python 3.13t)..."
 # Engine Detection & Build
 if command -v podman &> /dev/null; then
     echo "[*] Engine: Podman detected. (Zero-Daemon RAM Overhead)"
-    sudo podman build -t talos-sandbox -f Dockerfile.sandbox .
+    # [FIX: ROOTLESS ISOLATION] Remove 'sudo' to ensure the image is stored in the standard user's cache, where the Motor Cortex can see it.
+    podman build -t talos-sandbox -f Dockerfile.sandbox .
     echo "[+] SUCCESS: Talos Sandbox (No-GIL) forged with Podman."
 elif command -v docker &> /dev/null; then
     echo "[*] Engine: Docker detected. WARNING: dockerd consumes ~150MB idle RAM."

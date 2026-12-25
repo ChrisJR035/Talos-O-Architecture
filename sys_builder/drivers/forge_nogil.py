@@ -13,6 +13,7 @@ import subprocess
 import multiprocessing
 import shutil
 import time
+import re
 
 # --- THE IMMUTABLE PATHS ---
 TALOS_HOME = os.path.expanduser("~/talos-o")
@@ -28,6 +29,17 @@ BOLD, RED, GREEN, YELLOW, CYAN, RESET = "\033[1m", "\033[31m", "\033[32m", "\033
 
 class TheBlacksmith:
     def __init__(self):
+        print("\n[FORGE] Splicing OS-level dependencies for Python C-Extensions...")
+        # [PHASE 7 FIX: DETERMINISTIC DEPENDENCY GRAPH]
+        # Added ROCm, HIP, and Deep Learning primitives to prevent linker voids.
+        subprocess.check_call([
+            "sudo", "dnf", "install", "-y", 
+            "libffi-devel", "openssl-devel", "bzip2-devel", 
+            "xz-devel", "sqlite-devel", "readline-devel",
+            "rocm-hip-devel", "rocm-core", "hipcc", "miopen-devel", 
+            "hipblaslt-devel", "rocblas-devel", "rocrand-devel", "rccl-devel"
+        ])
+        
         # Axiom 2: Thermodynamic Cost - Limit parallel burn to keep Cerberus alive
         self.cpu_count = min(multiprocessing.cpu_count() // 2, 16)
         os.makedirs(BUILD_ROOT, exist_ok=True)
@@ -83,15 +95,71 @@ class TheBlacksmith:
         env["CMAKE_ARGS"] = "-DGGML_HIPBLAS=on -DAMDGPU_TARGETS=gfx1151"
         env["FORCE_CMAKE"] = "1"
         
+        # [PHASE 1 FIX: EXPLICIT ROCM PATHING (FEDORA NATIVE)]
+        # Ensure the forge uses the Fedora native ROCm build located in /usr
+        env["ROCM_PATH"] = "/usr"
+        env["HIP_PATH"] = "/usr"
+        
         subprocess.run([
             venv_python, "-m", "pip", "install", 
             "--force-reinstall", "--no-cache-dir", "llama-cpp-python"
         ], env=env, check=True)
 
+    def metabolize_missing_libraries(self, target_so_path, attempts=0):
+        if attempts > 3: raise RuntimeError(f"Autopoietic healing depth exceeded for {target_so_path}")
+        
+        env = {**os.environ, "LD_LIBRARY_PATH": f"{os.path.dirname(target_so_path)}:{os.environ.get('LD_LIBRARY_PATH', '')}"}
+        try:
+            ldd_output = subprocess.check_output(['ldd', target_so_path], env=env, text=True, stderr=subprocess.STDOUT)
+        except subprocess.CalledProcessError as e:
+            ldd_output = e.output
+            
+        missing_libs = re.findall(r'^\s*(\S+\.so(?:\.\d+)*)\s+=>\s+not found', ldd_output, re.MULTILINE)
+        missing_libs = [lib for lib in missing_libs if not lib.startswith("libllama")]
+        
+        if not missing_libs: return True 
+            
+        for lib in missing_libs:
+            self.log(f"Structural void detected: {lib}. Initiating resolution...", "WARN")
+            # Prefer runtime package over -devel
+            out = subprocess.check_output([DNF, "repoquery", "--whatprovides", f"*/{lib}", "--qf", "%{name}"], text=True)
+            candidates = sorted(out.splitlines(), key=lambda x: "-devel" in x)
+            if candidates:
+                pkg = candidates[0]
+                self.log(f"Metabolizing: Installing {pkg}...", "INFO")
+                subprocess.check_call(['sudo', DNF, "install", "-y", pkg])
+            else:
+                self.log(f"Autopoiesis failed. No provider for {lib}.", "CRIT")
+                sys.exit(1)
+                
+        return self.metabolize_missing_libraries(target_so_path, attempts + 1)
+
     def verify_integrity(self):
-        """Final Phenotype check."""
+        """Final Phenotype check with Autopoietic Healing."""
         venv_python = os.path.join(VENV_PATH, "bin/python3")
-        check_cmd = "import sys; print(f'GIL Disabled: {not sys._is_gil_enabled()}'); import llama_cpp; print('Llama-Link: ACTIVE')"
+        
+        self.log("Executing Autopoietic Epistemology Check on C-Extensions...", "INFO")
+        # Identify the site-packages directory natively
+        site_packages = subprocess.check_output(
+            [venv_python, "-c", "import site; print(site.getsitepackages()[0])"], text=True
+        ).strip()
+        
+        # Scan and heal all dynamically linked shared objects
+        for root, _, files in os.walk(site_packages):
+            for file in files:
+                if file.endswith('.so'):
+                    self.metabolize_missing_libraries(os.path.join(root, file))
+
+        # [PHASE 8 FIX: ABI GLOBAL SYMBOL VISIBILITY]
+        check_cmd = (
+            "import sys, os; "
+            "old = sys.getdlopenflags(); "
+            "sys.setdlopenflags(old | os.RTLD_GLOBAL | os.RTLD_NOW); "
+            "import llama_cpp; "
+            "print(f'GIL Disabled: {not sys._is_gil_enabled()}'); "
+            "print('Llama-Link: ACTIVE'); "
+            "sys.setdlopenflags(old)"
+        )
         try:
             subprocess.run([venv_python, "-c", check_cmd], check=True)
             self.log("Integrity Verified. The Substrate Breathes.", "SUCCESS")

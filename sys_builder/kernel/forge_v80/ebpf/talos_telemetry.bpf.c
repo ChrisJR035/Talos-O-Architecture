@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-// Talos-O Zero-Copy Kernel Introspection Probe (Forge v80.0 / Axiom 9.7)
+// Talos-O Zero-Copy Kernel Introspection Probe (Forge v80.0 + NPU v2.0 / Axiom 9.3 & 9.7)
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 struct talos_ebpf_snapshot {
-    __u64 sequence;
-    __u64 sched_samples;
-    __u64 ebpf_sched_max_lat_ns;
-    __u64 ebpf_sched_last_lat_ns;
-    __u64 ebpf_bo_moves;
-    __u64 reserved[27]; /* Exact 256-byte (4 x 64B cache lines) mmapable struct */
+    __u64 sequence;               /* 0..7   */
+    __u64 sched_samples;          /* 8..15  */
+    __u64 ebpf_sched_max_lat_ns;  /* 16..23 */
+    __u64 ebpf_sched_last_lat_ns; /* 24..31 */
+    __u64 ebpf_bo_moves;          /* 32..39 */
+    __u64 ebpf_npu_jobs;          /* 40..47: amdxdna:xdna_job events */
+    __u64 ebpf_npu_irqs;          /* 48..55: amdxdna:mbox_irq_handle events */
+    __u64 reserved[25];           /* Exact 256-byte (4 x 64B cache lines) mmapable struct */
 };
 
 struct {
@@ -67,6 +69,28 @@ int handle_amdgpu_bo_move(void *ctx) {
     if (snap) {
         __sync_fetch_and_add(&snap->sequence, 1);
         __sync_fetch_and_add(&snap->ebpf_bo_moves, 1);
+    }
+    return 0;
+}
+
+SEC("tracepoint/amdxdna/xdna_job")
+int handle_amdxdna_job(void *ctx) {
+    __u32 zero = 0;
+    struct talos_ebpf_snapshot *snap = bpf_map_lookup_elem(&talos_telem_map, &zero);
+    if (snap) {
+        __sync_fetch_and_add(&snap->sequence, 1);
+        __sync_fetch_and_add(&snap->ebpf_npu_jobs, 1);
+    }
+    return 0;
+}
+
+SEC("tracepoint/amdxdna/mbox_irq_handle")
+int handle_amdxdna_irq(void *ctx) {
+    __u32 zero = 0;
+    struct talos_ebpf_snapshot *snap = bpf_map_lookup_elem(&talos_telem_map, &zero);
+    if (snap) {
+        __sync_fetch_and_add(&snap->sequence, 1);
+        __sync_fetch_and_add(&snap->ebpf_npu_irqs, 1);
     }
     return 0;
 }

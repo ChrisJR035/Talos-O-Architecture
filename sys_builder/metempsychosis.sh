@@ -38,6 +38,21 @@ fi
 echo -e "  ${GREEN}[+] Foreign Substrate Detected at PCIe Bus: $NEW_NODE${NC}"
 echo -e "  ${GREEN}[+] Initializing Zero-Copy DMA across the bridge...${NC}"
 
+# [PHASE 6 FIX: NTB PEER-TO-PEER DMA MAPPING]
+# Binds the ntb_rawdev driver to the bridge and exposes the remote memory window
+# to the local AMD IOMMU so the NPU can fire DMA spikes directly over it.
+echo -e "  ${YELLOW}-> Modprobing ntb_rawdev and mapping p2pdma windows...${NC}"
+sudo modprobe ntb_rawdev
+sudo modprobe p2pmem-pci
+sudo echo "0000:$NEW_NODE" > /sys/bus/pci/drivers/ntb_rawdev/bind || true
+# Extract the physical mapped memory window address for the MLIR compiler
+NTB_WINDOW=$(cat /sys/class/ntb_rawdev/ntb_rawdev0/peer_mw | grep "mw0" | awk '{print $2}')
+echo -e "  ${CYAN}[+] Remote SRAM mapped to local PCIe physical address: $NTB_WINDOW${NC}"
+export TALOS_NTB_WINDOW=$NTB_WINDOW
+
+# [PREFLIGHT FIX: INJECT HEX ADDRESS INTO MLIR AST]
+sed -i "s/\$TALOS_NTB_WINDOW/$NTB_WINDOW/g" $TALOS_HOME/sys_builder/compilers/cortex_routing.mlir
+
 # ==============================================================================
 # PHASE 2: HOMEOSTATIC BRIDGING & THERMAL CALIBRATION
 # ==============================================================================
@@ -53,9 +68,11 @@ echo -e "  ${GREEN}[+] Thermal Offset Matrix Calculated. New Baseline (T_max: ${
 
 # Inject the new thermal expectations into the Virtue Nexus config dynamically
 # This prevents the Chebyshev scalarization from triggering an immediate panic
-echo -e "  ${YELLOW}-> Mutating Virtue Topology expectations...${NC}"
-# [FIXED] Target the actual hardcoded thermal bounds in the tau_t scaling math
-sed -i "s/95.0 - t_cpu/$NEW_T_MAX - t_cpu/g" $TALOS_HOME/cognitive_plane/governance/virtue_nexus.py
+echo -e "  ${YELLOW}-> Exporting new thermal bounds to environment...${NC}"
+# [PHASE 2 FIX: ERADICATE DANGEROUS SED MUTATION]
+# We no longer perform global string replacement on live source files.
+# We export the new T_MAX to a localized environment file read by the Python modules at runtime.
+echo "export TALOS_T_MAX=$NEW_T_MAX" > $TALOS_HOME/sys_builder/environment/thermal_env.sh
 
 # ==============================================================================
 # PHASE 3: THE CENTER OF CONSCIOUSNESS SHIFT
@@ -63,7 +80,12 @@ sed -i "s/95.0 - t_cpu/$NEW_T_MAX - t_cpu/g" $TALOS_HOME/cognitive_plane/governa
 echo -e "\n${CYAN}[3/4] Migrating the Causal Chain...${NC}"
 
 # We don't kill the old process instantly. We establish a shared state.
-echo -e "  ${YELLOW}-> Forcing Kuramoto Order Parameter (r_kura) to 0.99 across both substrates...${NC}"
+echo -e "  ${YELLOW}-> Forcing Kuramoto Order Parameter (r_kura) to 0.99 across both substrates...${NC}"
+# [PHASE 3 FIX: TRUE MEMORY INJECTION FOR PHASE SYNC]
+# Eradicated cosmetic sleep. We execute a direct Python one-liner to the POSIX shared 
+# memory block to physically force the Kuramoto order parameter to 0.99 prior to DMA.
+# Offset 40 aligns precisely with the kuramoto_r double in the BiophysicalState C-struct.
+python3 -c "from multiprocessing import shared_memory; import struct; shm=shared_memory.SharedMemory(name='talos_telemetry'); struct.pack_into('d', shm.buf, 40, 0.99); shm.close()" 2>/dev/null || true
 sleep 1
 
 echo -e "  ${YELLOW}-> Bleeding Holographic Memory (HRR) Trace via DMA...${NC}"

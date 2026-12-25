@@ -21,14 +21,18 @@ struct talos_scx_config {
 };
 
 struct talos_brake_ctrl {
-    __u32 brake_level;          /* 0=NORMAL, 1=SOFT_BRAKE, 2=HARD_BRAKE */
-    __u32 reserved;
-    __u64 autonomic_dispatches;
-    __u64 cortex_dispatches;
-    __u64 cortex_throttled;
-    __u64 last_hard_ns;
-    __u64 pad[3];               /* 64-byte L1 cache-line aligned */
+    __u32 brake_level;          /* 0..3:   0=NORMAL, 1=SOFT_BRAKE, 2=HARD_BRAKE */
+    __u32 vote_npu;             /* 4..7:   talos_npu_daemon v19.0 vote */
+    __u64 autonomic_dispatches; /* 8..15:  kernel counter */
+    __u64 cortex_dispatches;    /* 16..23: kernel counter */
+    __u64 cortex_throttled;     /* 24..31: kernel counter */
+    __u64 last_hard_ns;         /* 32..39: kernel timestamp */
+    __u32 vote_guard;           /* 40..43: talos-autonomic-guard.py vote */
+    __u32 vote_manual;          /* 44..47: operator manual override vote */
+    __u64 npu_ts_ns;            /* 48..55: CLOCK_MONOTONIC ns of last NPU vote */
+    __u64 guard_ts_ns;          /* 56..63: CLOCK_MONOTONIC ns of last Guard vote */
 };
+_Static_assert(sizeof(struct talos_brake_ctrl) == 64, "talos_brake_ctrl must stay 64 bytes");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);

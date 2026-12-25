@@ -98,7 +98,7 @@ def write_sysfs(path: str, val: str) -> None:
 
 def set_scx_brake(level: int) -> None:
     if os.path.exists("/usr/local/bin/talos-scx-brake.py") and os.path.exists("/sys/fs/bpf/talos_scx/talos_brake_state"):
-        subprocess.run(["/usr/local/bin/talos-scx-brake.py", "set", str(level)],
+        subprocess.run(["/usr/local/bin/talos-scx-brake.py", "set", str(level), "guard"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 

@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
 """
-TALOS-O: FORGE ROCK TITAN (v99.4 - "The Architectural Truth")
+TALOS-O: FORGE ROCK TITAN (v99.5 - "The Vector Gamma Fix")
 Author: Christopher J. Roudabush & The Seers
 
 Purpose:
     Compiles the mathematically pure, minimal ROCm 7.x AI stack required for 
     PyTorch LLM Inference on the Strix Halo APU (Linux 6.18+).
-    
-[ARCHITECTURAL SHIFT v99.4]:
-- Integrates verbatim string matches for ROCm 7.x (LLVM 18/19) runtimes.
-- Excises the `offload` target to permanently cure the Fortran Emissary Phantom Limb.
 """
 
 import os
@@ -23,7 +19,7 @@ import sysconfig
 TALOS_HOME = os.path.expanduser("~/talos-o")
 BUILD_ROOT = os.path.expanduser("~/rocm-native")
 SRC_ROOT = os.path.join(TALOS_HOME, "sys_builder/therock_substrate")
-CORES = 4
+CORES = 4 # Keep at 1 until the forge passes the math-libs boundary
 FOUNDATION_TARGET = "gfx1151"
 
 # ANSI Colors
@@ -64,21 +60,46 @@ def run_cmd(cmd, cwd=None, show_progress=False, env_override=None):
             rc = process.wait()
             if rc != 0: raise subprocess.CalledProcessError(rc, cmd)
         else:
-            subprocess.check_call(cmd, shell=True, cwd=cwd, env=full_env, executable='/bin/bash')
+            subprocess.run(cmd, shell=True, cwd=cwd, env=full_env, executable='/bin/bash', check=True, capture_output=True)
     except subprocess.CalledProcessError as e:
+        print(f"{RED}--- FAILED COMMAND STDOUT/STDERR DUMP ---{NC}")
+        if hasattr(e, 'stdout') and e.stdout: print(e.stdout.decode(errors='replace'))
+        if hasattr(e, 'stderr') and e.stderr: print(e.stderr.decode(errors='replace'))
+        print(f"{RED}----------------------------------------{NC}")
         log(f"Phase Failed with exit code {e.returncode}", "ERROR")
         sys.exit(1)
 
 def ensure_host_tools():
     log("Verifying host-level patching and development utilities...", "INFO")
-    missing_tools = []
-    for tool in ["patch", "perl", "find"]:
+    missing_pkgs = []
+    
+    tool_map = {
+        "patch": "patch",
+        "perl": "perl",
+        "find": "findutils",
+        "gfortran": "gcc-gfortran",
+        "patchelf": "patchelf",
+        "automake": "automake",
+        "autoconf": "autoconf",
+        "libtool": "libtool",
+        "xxd": "vim-common"
+    }
+    
+    for tool, pkg in tool_map.items():
         try:
             subprocess.check_call(["which", tool], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except subprocess.CalledProcessError:
-            missing_tools.append(tool)
-    if missing_tools:
-        tools_str = " ".join(missing_tools)
+            if pkg not in missing_pkgs:
+                missing_pkgs.append(pkg)
+                
+    try:
+        subprocess.check_call(["rpm", "-q", "mesa-libGL-devel"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        if "mesa-libGL-devel" not in missing_pkgs:
+            missing_pkgs.append("mesa-libGL-devel")
+
+    if missing_pkgs:
+        tools_str = " ".join(missing_pkgs)
         run_cmd(f"sudo dnf install -y {tools_str}")
 
 def synthesize_gcc15_shim():
@@ -86,15 +107,30 @@ def synthesize_gcc15_shim():
     log(f"Synthesizing Shim Header: {shim_path}", "INFO")
     content = """#ifndef ROCM_GCC15_COMPAT_H
 #define ROCM_GCC15_COMPAT_H
-/* Activate for C++ compilers on x86_64 to protect against libstdc++ fractures */
-#if defined(__cplusplus) && defined(__x86_64__)
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#ifdef __cplusplus
+  #include <cstdint>
+  #include <cstdlib>
+  #include <climits>
+  #include <limits>
+  #include <string>
+#endif
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <limits.h>
+
+#if defined(__x86_64__)
   #include <emmintrin.h>
   #include <pmmintrin.h>
   #include <tmmintrin.h>
   #include <immintrin.h>
-  #include <cstdint>
-  #include <stdint.h> /* Ensures global uint16_t without std:: */
 #endif
+
 #endif
 """
     with open(shim_path, "w") as f: f.write(content)
@@ -105,17 +141,14 @@ def amputate_flang_and_cauterize():
     if os.path.exists(hook_path):
         with open(hook_path, "r") as f: c = f.read()
             
-        # 1. Excise Flang (Host compiler Phase)
         old_proj = '"clang;lld;clang-tools-extra;flang"'
         new_proj = '"clang;lld;clang-tools-extra"'
         c = c.replace(old_proj, new_proj)
         
-        # 2. Excise Offload ONLY (Restore OpenMP for hipBLASLt host threading)
         old_runt = '"compiler-rt;libunwind;libcxx;libcxxabi;openmp;offload"'
-        new_runt = '"compiler-rt;libunwind;libcxx;libcxxabi;openmp"' # <-- RESTORED openmp
+        new_runt = '"compiler-rt;libunwind;libcxx;libcxxabi;openmp"'
         c = c.replace(old_runt, new_runt)
         
-        # 3. Safety Fallback: Neutralize the Master Override directly if it exists
         c = c.replace('set(LIBOMPTARGET_BUILD_DEVICE_FORTRT ON)', 'set(LIBOMPTARGET_BUILD_DEVICE_FORTRT OFF)')
 
         with open(hook_path, "w") as f: f.write(c)
@@ -133,11 +166,9 @@ def splice_tensile_dna(therock_dir):
         if not os.path.exists(path): continue
         with open(path, 'r') as f: content = f.read()
         
-        # Inject ISA
         if "(11,5,1)" not in content:
             content = content.replace("(11,0,2)", "(11,0,2), (11,5,1)")
         
-        # Map Architecture logic (gfx1151 -> gfx1100)
         if "'gfx1151'" not in content:
             content = content.replace("'gfx1102':'gfx1100'", "'gfx1102':'gfx1100', 'gfx1151':'gfx1100'")
             content = content.replace("'gfx1102': 'gfx1100'", "'gfx1102': 'gfx1100', 'gfx1151': 'gfx1100'")
@@ -146,15 +177,34 @@ def splice_tensile_dna(therock_dir):
         with open(path, 'w') as f: f.write(content)
         log(f"Mutation Successful: {os.path.basename(os.path.dirname(os.path.dirname(path)))} Tensile matrix patched.", "INFO")
 
+def stamp_toolchains(build_dir):
+    """
+    [PHASE 8 FIX: THE ARTIFACT STAMP REFINED]
+    Appends the Linux identity directly to the generated _toolchain.cmake files 
+    after the root CMake generates them, but before Ninja consumes them.
+    (Removed FORCE and CROSSCOMPILING flags that crashed CMake init)
+    """
+    count = 0
+    for root, dirs, files in os.walk(build_dir):
+        if "_toolchain.cmake" in files:
+            tc_path = os.path.join(root, "_toolchain.cmake")
+            with open(tc_path, "a") as f:
+                f.write("\n# [TALOS-O IDENTITY OVERRIDE]\n")
+                f.write("set(CMAKE_SYSTEM_NAME Linux)\n")
+                f.write("set(CMAKE_SYSTEM_PROCESSOR x86_64)\n")
+                f.write("set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS TRUE)\n")
+            count += 1
+    log(f"Artifact Stamp applied to {count} toolchain files.", "WARN")
+
 def deploy_minimal_substrate():
-    print(f"\n{CYAN}=== INITIATING THE APEX FORGE (v99.4) ==={NC}")
+    print(f"\n{CYAN}=== INITIATING THE APEX FORGE (v99.5) ==={NC}")
     ensure_host_tools()
     
     os.makedirs(SRC_ROOT, exist_ok=True)
     therock_dir = os.path.join(SRC_ROOT, "TheRock")
     
     if not os.path.exists(therock_dir):
-        run_cmd(f"git clone https://github.com/ROCm/TheRock.git {therock_dir}")
+        run_cmd(f"git clone https://github.com/ChrisJR035/TheRock.git {therock_dir}")
         
     run_cmd("git fetch --all --tags --force", cwd=therock_dir)
     run_cmd("git reset --hard origin/main", cwd=therock_dir)
@@ -175,12 +225,35 @@ def deploy_minimal_substrate():
     splice_tensile_dna(therock_dir)
         
     # --- SURGICAL PATCHING MATRIX ---
+
+    # [PHASE 8 FIX: THE APEX EXECUTION INTERCEPT (VECTOR BETA REFINED)]
+    # Mutate the Ninja execution wrapper (teatime.py) to forcefully append 
+    # Linux identity flags strictly during the CMake configuration phase.
+    teatime_file = os.path.join(therock_dir, "build_tools", "teatime.py")
+    if os.path.exists(teatime_file):
+        log("Vector Beta: Mutating teatime.py to force Linux identity globally...", "WARN")
+        with open(teatime_file, "r") as f:
+            tt_code = f.read()
+        
+        target_str = "child_arg_list = cl_args[child_sep_pos + 1 :]"
+        # [FIX] Added 'is_config_step' to filter out 'cmake --build' commands
+        injection = """child_arg_list = cl_args[child_sep_pos + 1 :]
+        is_config_step = any(arg.startswith('-B') or arg == '-GNinja' for arg in child_arg_list)
+        if child_arg_list and 'cmake' in child_arg_list[0] and is_config_step:
+            child_arg_list.extend(['-DCMAKE_SYSTEM_NAME=Linux', '-DCMAKE_SYSTEM_PROCESSOR=x86_64', '-DCMAKE_CROSSCOMPILING=FALSE'])"""
+        
+        if target_str in tt_code and "CMAKE_SYSTEM_NAME=Linux" not in tt_code:
+            tt_code = tt_code.replace(target_str, injection)
+            with open(teatime_file, "w") as f:
+                f.write(tt_code)
+            log("teatime.py successfully mutated. Linux identity enforced.", "INFO")
+        else:
+            log("Could not find injection point in teatime.py or already patched.", "RED")
     
     # Define the shim path ONCE for all injections
     shim_path = os.path.join(therock_dir, "rocm_gcc15_compat.h")
 
     # GCC 15 Shim Injection (rocprofiler-sdk)
-    # This prevents FetchContent/Submodules from overwriting our physical file patches
     sdk_dir = os.path.join(therock_dir, "rocm-systems", "projects", "rocprofiler-sdk")
     if os.path.exists(os.path.join(sdk_dir, "CMakeLists.txt")):
         run_cmd(f"sed -i '1i add_compile_options(\"-include\" \"{shim_path}\")' CMakeLists.txt", cwd=sdk_dir)
@@ -217,6 +290,14 @@ def deploy_minimal_substrate():
         run_cmd("rm -rf source/lib/python", cwd=sdk_dir)
         run_cmd("rm -rf source/lib/rocpd", cwd=sdk_dir)
 
+    # [PHASE 9 FIX: MIOPEN C++20 STRICTNESS SUPPRESSANT]
+    # MIOpen forcefully injects -Werror, turning benign GCC 16 deprecation notices 
+    # (like <ciso646>) into fatal crashes. We surgically remove it from their CMake logic.
+    miopen_dir = os.path.join(therock_dir, "rocm-libraries", "projects", "miopen")
+    if os.path.exists(miopen_dir):
+        log("Surgically neutralizing -Werror in MIOpen to bypass C++20 deprecation fatals...", "WARN")
+        run_cmd("find . -type f \\( -name 'CMakeLists.txt' -o -name '*.cmake' \\) -exec sed -i 's/-Werror//g' {} +", cwd=miopen_dir)
+
     os.makedirs(BUILD_ROOT, exist_ok=True)
     activate_content = f"""#!/bin/bash
 export ROCM_PATH="{BUILD_ROOT}"
@@ -249,14 +330,19 @@ echo "[+] TALOS-O Neural Link Active. Strix Halo Architectural Graft Engaged."
     os.makedirs(build_dir, exist_ok=True)
     
     env_override = {
-        "CXXFLAGS": f"-march=znver5 -D__AMDGCN_WAVEFRONT_SIZE=32 -U_GLIBCXX_ASSERTIONS -O3 -fno-math-errno {os.environ.get('CXXFLAGS', '')}",
-        "CFLAGS": f"-march=znver5 -D__AMDGCN_WAVEFRONT_SIZE=32 -O3 -fno-math-errno {os.environ.get('CFLAGS', '')}",
-        "HIPCXXFLAGS": f"--offload-arch=gfx1151:xnack+ -D__AMDGCN_WAVEFRONT_SIZE=32 -U_GLIBCXX_ASSERTIONS -fno-math-errno {os.environ.get('HIPCXXFLAGS', '')}",
-        "LDFLAGS": f"-Wl,--strip-all {os.environ.get('LDFLAGS', '')}"
+        "CXXFLAGS": f"-march=znver5 -D__AMDGCN_WAVEFRONT_SIZE=32 -U_GLIBCXX_ASSERTIONS -O3 -fno-math-errno -Wno-error {os.environ.get('CXXFLAGS', '')}",
+        "CFLAGS": f"-march=znver5 -D__AMDGCN_WAVEFRONT_SIZE=32 -O3 -fno-math-errno -Wno-error {os.environ.get('CFLAGS', '')}",
+        "HIPCXXFLAGS": f"--offload-arch=gfx1151:xnack+ -D__AMDGCN_WAVEFRONT_SIZE=32 -U_GLIBCXX_ASSERTIONS -fno-math-errno -Wno-error {os.environ.get('HIPCXXFLAGS', '')}",
+        "LDFLAGS": f"-Wl,--strip-all {os.environ.get('LDFLAGS', '')}",
+        "CMAKE_SYSTEM_NAME": "Linux",
+        "CMAKE_SYSTEM_PROCESSOR": "x86_64"
     }
     
-    build_cmd = (
+    cmake_cmd = (
         f"cmake .. -G Ninja "
+        f"-DCMAKE_SYSTEM_NAME=Linux " 
+        f"-DCMAKE_SYSTEM_PROCESSOR=x86_64 "
+        f"-DTHEROCK_TARGET_PLATFORM=Linux "
         f"-DCMAKE_INSTALL_PREFIX={BUILD_ROOT} "
         f"-DCMAKE_BUILD_TYPE=Release "
         f"-DTHEROCK_AMDGPU_FAMILIES={FOUNDATION_TARGET} "
@@ -276,22 +362,27 @@ echo "[+] TALOS-O Neural Link Active. Strix Halo Architectural Graft Engaged."
         f"-DTHEROCK_ENABLE_SOLVER=ON " 
         f"-DTHEROCK_ENABLE_HIPBLASLTPROVIDER=ON "
         f"-DTHEROCK_ENABLE_ROCPROFV3=ON " 
-        f"-DTHEROCK_ENABLE_FFT=ON "         # [INJECTED] Synthesize hipFFT/rocFFT natively
-        f"-DTHEROCK_ENABLE_RAND=ON "        # [INJECTED] Synthesize hipRAND/rocRAND natively
+        f"-DTHEROCK_ENABLE_FFT=ON " 
+        f"-DTHEROCK_ENABLE_RAND=ON " 
         
-        f"-DTHEROCK_ENABLE_MIOPEN=ON "      # [INJECTED] Surrender to the ATen Dispatcher. Grow the organ.
+        f"-DTHEROCK_ENABLE_MIOPEN=ON " 
         f"-DBUILD_TESTING=OFF -DBUILD_CLIENTS_TESTS=OFF -DWITH_TESTS=OFF -DROCTRACER_BUILD_TESTS=OFF "
         f"-DTHEROCK_ENABLE_RCCL=OFF -DTHEROCK_ENABLE_COMM_LIBS=OFF -DTHEROCK_ENABLE_DEBUG_TOOLS=OFF "
-        f"-DBUILD_WITH_TENSILE=ON -DLLVM_ENABLE_PROJECTS=\"clang;lld;compiler-rt\" -DBUILD_FLANG=OFF "
-        
-        f"&& ninja -j{CORES} && ninja install"
+        f"-DBUILD_WITH_TENSILE=ON -DLLVM_ENABLE_PROJECTS=\"clang;lld;compiler-rt\" -DBUILD_FLANG=OFF"
     )
     
-    log("The Apex Forge Begins (Full Optimization Suite Active).", "CRIT")
-    run_cmd(build_cmd, cwd=build_dir, env_override=env_override, show_progress=True)
+    log("Phase 1: Generating Substrate Configuration...", "CRIT")
+    run_cmd(cmake_cmd, cwd=build_dir, env_override=env_override, show_progress=True)
+
+    # [PHASE 8 FIX: THE TEMPORAL SPLICE EXECUTION]
+    stamp_toolchains(build_dir)
+
+    log("Phase 2: Igniting the Ninja Forge...", "CRIT")
+    run_cmd(f"ninja -j{CORES}", cwd=build_dir, env_override=env_override, show_progress=True)
+    run_cmd(f"ninja install", cwd=build_dir, env_override=env_override, show_progress=True)
 
 if __name__ == "__main__":
-    print(f"{GREEN}   TALOS-O: FORGE ROCK TITAN (v99.3 - The Apex Substrate) {NC}")
+    print(f"{GREEN}   TALOS-O: FORGE ROCK TITAN (v99.5 - The Apex Substrate) {NC}")
     
     log("Pre-Flight Check: TTM Allocation", "CRIT")
     print(f"{YELLOW}Ensure your GRUB configuration (ttm.pages_limit) is set appropriately")

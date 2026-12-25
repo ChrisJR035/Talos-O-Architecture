@@ -47,8 +47,6 @@ def forge_llama():
         f"-DCMAKE_C_IMPLICIT_INCLUDE_DIRECTORIES=/usr/include "
         f"-DCMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES=/usr/include "
         f"-DLLAMA_BUILD_TESTS=OFF "
-        f"-DLLAMA_BUILD_EXAMPLES=OFF "
-        f"-DLLAMA_BUILD_SERVER=OFF "
         f"-DGGML_OPENMP=OFF "
         f"-DLLAMA_OPENMP=OFF"
     )
@@ -67,20 +65,24 @@ def forge_llama():
         f"-DCMAKE_CXX_FLAGS=\"-D__AMDGCN_WAVEFRONT_SIZE=32 -DPy_GIL_DISABLED=1\" "
         f"-DCMAKE_C_IMPLICIT_INCLUDE_DIRECTORIES=/usr/include "
         f"-DCMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES=/usr/include "
-        f"-DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF "
+        f"-DLLAMA_BUILD_TESTS=OFF "
         f"-DGGML_OPENMP=OFF -DLLAMA_OPENMP=OFF"
     )
     py_env["FORCE_CMAKE"] = "1"
     
-    # [FIX: NO-GIL ABI GRAFT] Force the standard setuptools C-compiler to respect Free-Threading
-    py_env["CFLAGS"] = "-DPy_GIL_DISABLED=1"
-    py_env["CXXFLAGS"] = "-DPy_GIL_DISABLED=1"
+    # [FIX: NO-GIL ABI GRAFT & PIP PROPAGATION]
+    # Ensure env is copied globally and flags are passed to the build-backend.
+    build_env = os.environ.copy()
+    build_env.update(py_env)
+    build_env["CFLAGS"] = "-DPy_GIL_DISABLED=1"
+    build_env["CXXFLAGS"] = "-DPy_GIL_DISABLED=1"
+    build_env["CMAKE_ARGS"] = py_env["CMAKE_ARGS"]
     
-    # SURGICAL FIX: Pull from git directly to secure Qwen3.5 MoE tensor architecture support
-    # Explicitly target the No-GIL virtual environment pip and forbid pre-compiled wheels
     venv_pip = os.path.join(TALOS_HOME, "cognitive_plane/venv/bin/pip")
     pip_cmd = f"{venv_pip} install --upgrade --force-reinstall --no-cache-dir --no-binary llama-cpp-python git+https://github.com/abetlen/llama-cpp-python.git"
-    run_cmd(pip_cmd, cwd=LLAMA_DIR, env=py_env)
+    
+    # Use build_env explicitly to propagate Free-Threading macros
+    run_cmd(pip_cmd, cwd=LLAMA_DIR, env=build_env)
     
     print(f"\n{GREEN}[+] Llama.cpp Substrate Forged. The Sovereign Node is fully armed.{RESET}")
 

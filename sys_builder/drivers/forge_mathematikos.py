@@ -51,5 +51,6 @@ def forge_mathematikos():
     
     print(f"\n{GREEN}[+] Mathematikos Substrate Forged. The C-ABI is secure and Free-Threaded.{RESET}")
 
+# [PHASE 6 CORRECTION: SYNTACTIC EXECUTION GUARD]
 if __name__ == "__main__":
     forge_mathematikos()
