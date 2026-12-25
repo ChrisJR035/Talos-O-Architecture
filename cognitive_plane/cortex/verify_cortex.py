@@ -3,7 +3,25 @@ import os
 import mmap
 import numpy as np
 
+# [FIX: THE SAFE OUROBOROS PATH CORRECTION]
+# The OS dynamic linker is blind to the virtual environment's C++ libraries.
+# We must explicitly inject PyTorch and ROCm into the physical execution path.
+TORCH_LIB = "/home/croudabush/talos-o/cognitive_plane/venv/lib/python3.13t/site-packages/torch/lib"
+ROCM_LIB = "/home/croudabush/rocm-native/lib:/home/croudabush/rocm-native/lib64"
+CUSTOM_LIB_PATH = f"{TORCH_LIB}:{ROCM_LIB}"
+
+current_ld_path = os.environ.get("LD_LIBRARY_PATH", "")
+if TORCH_LIB not in current_ld_path:
+    new_ld_path = f"{CUSTOM_LIB_PATH}:{current_ld_path}" if current_ld_path else CUSTOM_LIB_PATH
+    os.environ["LD_LIBRARY_PATH"] = new_ld_path
+    print("\033[93m[SYSTEM] Dynamic Linker blind to libc10.so. Forging Ouroboros Path Correction...\033[0m")
+    os.execve(sys.executable, [sys.executable] + sys.argv, os.environ)
+
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
+# [FIX: PRE-LOAD PYTORCH ABI]
+# We must import torch first to load the foundational libc10.so into the global process memory.
+import torch
 
 # RTLD_GLOBAL FIX for C++ Registry
 old_flags = sys.getdlopenflags()
@@ -53,26 +71,25 @@ def run_diagnostics():
     print("\n[2] Testing Zero-Copy UMA SVD (mmap Page-Aligned)...")
     
     # Allocate with Genesis-Level Alignment
-    down, mm_down = create_page_aligned_tensor((16, 1024))
-    up, mm_up = create_page_aligned_tensor((1024, 16))
+    W, mm_W = create_page_aligned_tensor((128, 128))
     
     # Verify alignment before passing to C++
-    down_addr = down.__array_interface__['data'][0]
-    up_addr = up.__array_interface__['data'][0]
-    print(f"    -> Matrix A Memory Address: {hex(down_addr)} (Aligned: {down_addr % 4096 == 0})")
-    print(f"    -> Matrix B Memory Address: {hex(up_addr)} (Aligned: {up_addr % 4096 == 0})")
+    w_addr = W.__array_interface__['data'][0]
+    print(f"    -> Matrix W Memory Address: {hex(w_addr)} (Aligned: {w_addr % 4096 == 0})")
     
-    raw_down, raw_up, target_rank = talos_core.hardware_svd(down, up, 0.95, 8)
-    new_down = np.frombuffer(raw_down, dtype=np.float32).reshape(target_rank, 1024)
-    print(f"    -> Success. UMA Memory Truncated to Rank: {target_rank} without copying a single byte.")
+    # The new ABI expects (bytes, rows, cols) and returns U, S, Vh
+    raw_u, raw_s, raw_vh = talos_core.hardware_svd(W, 128, 128)
+    U = np.frombuffer(raw_u, dtype=np.float32).reshape(128, 128)
+    print(f"    -> Success. UMA Memory SVD computed. U matrix shape: {U.shape} without host memory bottlenecks.")
 
     print("\n[3] Testing Evolutionary Crucible & TRNG...")
-    x_ctx = np.random.randn(1024).astype(np.float32)
-    target = np.random.randn(1024).astype(np.float32)
+    pop_size, param_dim = 64, 1024
+    noise, mm_noise = create_page_aligned_tensor((pop_size, param_dim))
+    fitness, mm_fit = create_page_aligned_tensor((pop_size,))
     
-    raw_loss, raw_gd, raw_gu = talos_core.es_step(down, up, x_ctx, target, 64, 0.05)
-    losses = np.frombuffer(raw_loss, dtype=np.float32)
-    print(f"    -> Success. TRNG Noise Generated. Evaluated {len(losses)} population members natively.")
+    raw_update = talos_core.es_step(noise, fitness, 0.01, 0.05, pop_size, param_dim)
+    update = np.frombuffer(raw_update, dtype=np.float32)
+    print(f"    -> Success. Evolution Step Computed. Update vector size: {len(update)} natively.")
 
     print("\n\033[92m[+] ALL DIAGNOSTICS PASSED. THE SUBSTRATE IS ALIGNED.\033[0m")
 
