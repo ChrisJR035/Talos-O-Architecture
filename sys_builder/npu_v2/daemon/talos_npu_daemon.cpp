@@ -1,5 +1,5 @@
 // =============================================================================
-// TALOS-O: SOVEREIGN XDNA 2 AUTONOMIC BRAINSTEM DAEMON (v19.0)
+// TALOS-O: SOVEREIGN XDNA 2 AUTONOMIC BRAINSTEM DAEMON (v19.2)
 // Silicon: AMD Strix Halo (1022:17f0, AIE2P/NPU5) | Linux 7.3.10 in-tree amdxdna
 // =============================================================================
 
@@ -599,6 +599,7 @@ public:
 
                 needs_pdi_init_   = true;
                 needs_reseed_     = true;
+                needs_recovery_   = false;
                 mpc_valid_        = false;
                 mpc_over_ticks_   = 0;
                 mpc_miss_streak_  = 0;
@@ -775,6 +776,7 @@ public:
     void teardown_context() noexcept {
         bound_          = false;
         mpc_valid_      = false;
+        needs_recovery_ = false;
         mpc_brake_vote_ = 0;
         reusable_run_.reset();
         init_run_.reset();
@@ -804,6 +806,8 @@ public:
     bool     is_elf_mode() const noexcept { return active_kind_ == BinaryKind::Elf; }
     bool     is_exclusive() const noexcept { return exclusive_active_; }
     bool     mpc_valid() const noexcept { return mpc_valid_; }
+    bool     needs_recovery() const noexcept { return needs_recovery_; }
+    uint32_t mpc_miss_streak() const noexcept { return mpc_miss_streak_; }
     uint32_t mpc_brake_vote() const noexcept { return mpc_valid_ ? mpc_brake_vote_ : 0U; }
     const TalosAut2Out& last_aut2() const noexcept { return last_aut2_; }
     uint32_t active_crc32() const noexcept { return active_crc32_; }
@@ -833,8 +837,9 @@ private:
                   ",\"opcode\":" + std::to_string(tag));
         query_and_log_last_async_err();
         // Drain in-flight command past kernel TDR so destructor never hits XRT SIGABRT
-        if (st == ERT_CMD_STATE_RUNNING || st == ERT_CMD_STATE_NEW || st == ERT_CMD_STATE_QUEUED) {
-            (void)r.wait(std::chrono::milliseconds(3500));
+        if (st == ERT_CMD_STATE_RUNNING || st == ERT_CMD_STATE_NEW ||
+            st == ERT_CMD_STATE_QUEUED  || st == ERT_CMD_STATE_TIMEOUT) {
+            (void)r.wait(std::chrono::milliseconds(6000));
         }
         return false;
     }
@@ -896,14 +901,15 @@ private:
             elf_bo2_->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
             xrt::run& active_run = needs_pdi_init_ ? *init_run_ : *reusable_run_;
-            const auto wait_ms   = needs_pdi_init_ ? std::chrono::milliseconds(500)
-                                                   : std::chrono::milliseconds(250);
+            const auto wait_ms   = needs_pdi_init_ ? std::chrono::milliseconds(2500)
+                                                   : std::chrono::milliseconds(500);
             active_run.start();
             if (!safe_wait_run(active_run, wait_ms, needs_pdi_init_ ? 0ULL : 5ULL)) {
                 mpc_valid_      = false;
                 mpc_brake_vote_ = 0;
                 needs_pdi_init_ = true;
                 needs_reseed_   = true;
+                needs_recovery_ = true;
                 return false;
             }
 
@@ -974,6 +980,7 @@ private:
             mpc_brake_vote_ = 0;
             needs_pdi_init_ = true;
             needs_reseed_   = true;
+            needs_recovery_ = true;
             return false;
         }
 #else
@@ -1028,6 +1035,7 @@ private:
     // Full-ELF two-sequence recurrence & AUT2 MPC state
     bool          needs_pdi_init_   = true;
     bool          needs_reseed_     = true;
+    bool          needs_recovery_   = false;
     bool          mpc_valid_        = false;
     uint32_t      elf_seq_id_       = 0;
     uint32_t      mpc_over_ticks_   = 0;
@@ -1284,10 +1292,12 @@ int main(int argc, char** argv) {
     LatencyRing lat_ring;
     uint64_t tick_idx = 0, cycle_count = 0, last_req_gen = 0, last_brake_change_ns = 0;
     uint32_t current_brake = 0, cool_ticks = 0, slow_dispatch_streak = 0, last_disp_us = 0;
+    uint64_t last_tier1_recovery_ns = 0;
+    uint32_t tier1_recovery_streak  = 0;
     double   last_free_energy = 0.0;
     bool     paused_for_sleep = false;
 
-    sd_notify_msg("READY=1\nSTATUS=Talos NPU Brainstem v19.1 Full-ELF 2-col active");
+    sd_notify_msg("READY=1\nSTATUS=Talos NPU Brainstem v19.2 Full-ELF 2-col active");
     log.emit("INFO", "brainstem_ready",
              "\"mode\":\"" + profile.name + "\",\"bpf_brake\":" + (brake_ok ? "true" : "false") +
              ",\"bpf_telem\":" + (telem_ok ? "true" : "false"));
@@ -1422,20 +1432,52 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                            if (!paused_for_sleep && !degraded_sensor_only && npu && npu->is_bound() && npu->is_elf_mode()) {
-                uint32_t aut_us = 0;
-                TalosAut2Out aut_out {};
-                if (npu->dispatch_autonomic_tick(s.t_cpu_c, s.pkg_power_mw, s.on_battery, aut_us, aut_out)) {
-                    last_disp_us = aut_us;
-                    lat_ring.push(aut_us);
-                    ++cycle_count;
-                    state.kuramoto_r = static_cast<double>(aut_out.kuramoto_r_q15) / 32767.0;
-                    state.projected_constraint_deviation[0] =
-                        static_cast<float>(aut_out.t_pred_5s_mC - (s.on_battery ? 74000 : npu->chassis_warn_mC())) * 0.001f;
-                    // Axiom 10: Monotonic max-clamp (MPC can tighten proactively, never loosen reactive clamp)
-                    target_brake = std::max(target_brake, npu->mpc_brake_vote());
+                if (!paused_for_sleep && !degraded_sensor_only && npu &&
+                    ((npu->is_bound() && npu->is_elf_mode()) || tier1_recovery_streak > 0)) {
+                    bool do_recover = !npu->is_bound() || npu->needs_recovery();
+                    if (!do_recover) {
+                        uint32_t aut_us = 0;
+                        TalosAut2Out aut_out {};
+                        if (npu->dispatch_autonomic_tick(s.t_cpu_c, s.pkg_power_mw, s.on_battery, aut_us, aut_out)) {
+                            tier1_recovery_streak = 0;
+                            last_disp_us = aut_us;
+                            lat_ring.push(aut_us);
+                            ++cycle_count;
+                            state.kuramoto_r = static_cast<double>(aut_out.kuramoto_r_q15) / 32767.0;
+                            state.projected_constraint_deviation[0] =
+                                static_cast<float>(aut_out.t_pred_5s_mC - (s.on_battery ? 74000 : npu->chassis_warn_mC())) * 0.001f;
+                            // Axiom 10: Monotonic max-clamp (MPC can tighten proactively, never loosen reactive clamp)
+                            target_brake = std::max(target_brake, npu->mpc_brake_vote());
+                        } else {
+                            do_recover = npu->needs_recovery();
+                        }
+                    }
+                    if (do_recover) {
+                        // Axiom 8 & 10: Never reuse a kernel-invalidated xrt::hw_context (CVE-2026-99485);
+                        // enforce rate-limited reverse-order teardown + Tier-1 rebind with zero log spam.
+                        if (tier1_recovery_streak >= 5) {
+                            degraded_sensor_only = true;
+                            npu->teardown_context();
+                            log.emit("ERROR", "npu_tier1_exhausted_sensor_only",
+                                     "\"attempts\":" + std::to_string(tier1_recovery_streak));
+                        } else if ((now_ns - last_tier1_recovery_ns) >= 2'000'000'000ULL) {
+                            last_tier1_recovery_ns = now_ns;
+                            ++tier1_recovery_streak;
+                            log.emit("WARN", "npu_tier1_recovery_autonomic",
+                                     "\"attempt\":" + std::to_string(tier1_recovery_streak) +
+                                     ",\"msg\":\"Tearing down poisoned hw_ctx and rebinding Full-ELF\"");
+                            fs::path elf_p = fs::path(cortex_dir) / "cortex.elf";
+                            fs::path xcl_p = fs::path(cortex_dir) / "cortex.xclbin";
+                            auto vbin = load_and_validate_binary(
+                                fs::exists(elf_p) ? elf_p : xcl_p, fs::path(cortex_dir) / "insts.bin");
+                            if (vbin.kind == BinaryKind::Invalid ||
+                                !npu->bind_validated(vbin, shm_in, shm_out, tel_bo_page)) {
+                                log.emit("ERROR", "npu_tier1_rebind_failed",
+                                         "\"attempt\":" + std::to_string(tier1_recovery_streak));
+                            }
+                        }
+                    }
                 }
-            }
             if (target_brake != current_brake) {
                     bool releasing = (target_brake < current_brake);
                     current_brake        = target_brake;
