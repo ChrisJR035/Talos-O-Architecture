@@ -134,11 +134,11 @@ Environment=ROCM_PATH=/home/$USER_NAME/rocm-native
 Environment=CMAKE_PREFIX_PATH=/home/$USER_NAME/rocm-native
 Environment=PYTORCH_ROCM_ARCH=gfx1151
 # [FIX: GHOST MASQUERADE ALIGNMENT] Matches deploy_halo.sh to prevent MIOpen fractures
-Environment=HSA_OVERRIDE_GFX_VERSION=11.5.1
+# [Phase 8B Retired] Environment=HSA_OVERRIDE_GFX_VERSION=11.5.1
 Environment=HIP_VISIBLE_DEVICES=0
 Environment=HSA_XNACK=1
 Environment=HSA_ENABLE_SDMA=0
-Environment=HIP_HOST_COHERENT=1
+# [Phase 8B Retired] Environment=HIP_HOST_COHERENT=1
 Environment=PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.8,max_split_size_mb:512
 
 # [FIX: SYSTEMD ENVIRONMENT ISOLATION]

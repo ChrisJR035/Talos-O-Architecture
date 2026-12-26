@@ -340,6 +340,27 @@ static std::shared_mutex                  g_lifecycle_mtx;
 static std::shared_ptr<TalosCortexState>  g_cortex;
 static std::atomic<uint64_t>              g_cortex_epoch{1};
 
+static std::atomic<bool> g_atexit_registered{false};
+
+// Release GPU tensors/streams cleanly during Py_Finalize BEFORE __cxa_finalize tears down libamdhip64
+static void talos_core_py_atexit() noexcept {
+    try {
+        tls_liquid.initialized = false;
+        for (int i = 0; i < 3; ++i) {
+            tls_liquid.prev_x[i]    = Tensor();
+            tls_liquid.drift_ema[i] = Tensor();
+            tls_liquid.skip_cnt[i]  = Tensor();
+        }
+        std::shared_ptr<TalosCortexState> old_ctx;
+        {
+            std::unique_lock<std::shared_mutex> lk(g_lifecycle_mtx);
+            old_ctx = std::move(g_cortex);
+        }
+        old_ctx.reset();
+    } catch (...) {
+    }
+}
+
 static std::shared_ptr<TalosCortexState> acquire_cortex_snapshot() {
     std::shared_lock<std::shared_mutex> lk(g_lifecycle_mtx);
     return g_cortex;
@@ -446,6 +467,9 @@ static PyObject* init_cortex(PyObject* self, PyObject* args) {
             torch::Device dev(has_gpu ? torch::kCUDA : torch::kCPU);
             uint64_t ep = g_cortex_epoch.fetch_add(1, std::memory_order_relaxed);
             g_cortex = std::make_shared<TalosCortexState>(dev, ep);
+            if (!g_atexit_registered.exchange(true, std::memory_order_acq_rel)) {
+                Py_AtExit(talos_core_py_atexit);
+            }
             printf("\033[96m[C++ ENGINE] Liquid Cortex (Phase 8A TLS2 + Lock-Free LTC/MOLE) fused to %s.\033[0m\n",
                    has_gpu ? "GPU (RDNA 3.5)" : "CPU");
         }

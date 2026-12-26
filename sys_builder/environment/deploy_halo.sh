@@ -37,32 +37,32 @@ echo -e "${YELLOW}[2/4] Configuring HSA Overrides (Native Substrate Strategy)...
 
 # [STEP 10: STRICT COHERENCY FLAGS & SUBSTRATE ENFORCEMENT]
 # Verify and inject absolute environment overrides to enforce hardware-software co-design.
-export HSA_OVERRIDE_GFX_VERSION=11.5.1
+# [Phase 8B Retired] export HSA_OVERRIDE_GFX_VERSION=11.5.1
 export PYTORCH_ROCM_ARCH=gfx1151
 
 # Unified Memory Optimization & UMA Introspection
 # Guarantees the AMD Strix Halo's Unified Memory Architecture (UMA) routes the IMEX 
 # and Liquid-S4 tensors through L2/L3 cache symmetrically, bypassing the PCIe bottleneck entirely.
-export HIP_HOST_COHERENT=1
+# [Phase 8B Retired] export HIP_HOST_COHERENT=1
 export HSA_ENABLE_SDMA=0
 export PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.8,max_split_size_mb:128
 
 # [FIX: PERSISTENT SUBSTRATE ALIGNMENT]
 # Write overrides to bashrc so the cognitive plane inherits them on subsequent boots.
 PROFILE_FILE="/home/croudabush/.bashrc"
-grep -q "HIP_HOST_COHERENT" "$PROFILE_FILE" || cat >> "$PROFILE_FILE" << 'EOF'
+# [Phase 8B Retired] grep -q "HIP_HOST_COHERENT" "$PROFILE_FILE" || cat >> "$PROFILE_FILE" << 'EOF'
 
 # TALOS-O: Strix Halo Native UMA Coherency Enforcement
-export HSA_OVERRIDE_GFX_VERSION=11.5.1
+# [Phase 8B Retired] export HSA_OVERRIDE_GFX_VERSION=11.5.1
 export PYTORCH_ROCM_ARCH=gfx1151
-export HIP_HOST_COHERENT=1
+# [Phase 8B Retired] export HIP_HOST_COHERENT=1
 export HSA_ENABLE_SDMA=0
 export PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.8,max_split_size_mb:128
 EOF
 
-echo -e "${CYAN}[ENV] HSA_OVERRIDE_GFX_VERSION: $HSA_OVERRIDE_GFX_VERSION${NC}"
+# [Phase 8B Retired] echo -e "${CYAN}[ENV] HSA_OVERRIDE_GFX_VERSION: $HSA_OVERRIDE_GFX_VERSION${NC}"
 echo -e "${CYAN}[ENV] PYTORCH_ROCM_ARCH:        $PYTORCH_ROCM_ARCH${NC}"
-echo -e "${CYAN}[ENV] HIP_HOST_COHERENT:        $HIP_HOST_COHERENT${NC}"
+# [Phase 8B Retired] echo -e "${CYAN}[ENV] HIP_HOST_COHERENT:        $HIP_HOST_COHERENT${NC}"
 echo -e "${CYAN}[ENV] PYTORCH_HIP_ALLOC_CONF:   Active${NC}"
 echo -e "${CYAN}[ENV] Variables written to $PROFILE_FILE. Source to activate.${NC}"
 

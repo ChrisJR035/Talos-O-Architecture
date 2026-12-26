@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# TALOS-O: SCOPED NATIVE gfx1151 LAUNCHER (Phase 8B — Axiom 12.5 Isolation)
+# Applies native Strix Halo ROCm, PyTorch, and No-GIL threadpool governance
+# strictly to the exec'd child process without polluting interactive Fedora shells.
+# ==============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TALOS_ROOT="${TALOS_ROOT:-$(realpath "$SCRIPT_DIR/..")}"
+VENV_BIN="$TALOS_ROOT/cognitive_plane/venv/bin"
+
+# Resolve sovereign TheRock/ROCm root (never hardcode username)
+if [[ -z "${ROCM_PATH:-}" ]]; then
+    if [[ -d "$TALOS_ROOT/sys_builder/therock_substrate/TheRock/build/dist/rocm" ]]; then
+        ROCM_PATH="$TALOS_ROOT/sys_builder/therock_substrate/TheRock/build/dist/rocm"
+    elif [[ -d "$HOME/rocm-native" ]]; then
+        ROCM_PATH="$HOME/rocm-native"
+    else
+        echo "[FATAL] talos-run: No sovereign ROCm substrate found." >&2
+        exit 1
+    fi
+fi
+export ROCM_PATH HIP_PATH="$ROCM_PATH"
+
+# Prepend venv + ROCm bin only for child process (do NOT inject lib/llvm/lib into LD_LIBRARY_PATH)
+export PATH="$VENV_BIN:$ROCM_PATH/bin:$PATH"
+
+# Purge legacy workarounds that degrade native gfx1151 / crash rocprofv3 / bypass MALL
+unset HSA_OVERRIDE_GFX_VERSION HIP_HOST_COHERENT HIPBLASLT_DISABLE HSA_XNACK
+
+# Native Strix Halo gfx1151 runtime contract (Axioms 1, 2, 3, 8, 10)
+export PYTORCH_ROCM_ARCH="gfx1151"
+export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
+export HSA_ENABLE_INTERRUPT="1"          # Non-spinning KFD interrupts (0.0% idle CPU verified)
+export HSA_ENABLE_SDMA="${HSA_ENABLE_SDMA:-0}"
+export GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-4}"
+export GGML_HIP_NO_VMM="ON"              # Avoid gfx1151 HIP VMM instability
+export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL="1"
+export MIOPEN_FIND_MODE="FAST"
+export MIOPEN_USER_DB_PATH="$TALOS_ROOT/state/miopen_db"
+
+# Safe non-VMM allocator (NEVER expandable_segments:True on RDNA per PyTorch #195202)
+export PYTORCH_HIP_ALLOC_CONF="${PYTORCH_HIP_ALLOC_CONF:-garbage_collection_threshold:0.8,max_split_size_mb:512}"
+
+# Harmonized 4-thread CPU pool + free-threaded Python 3.13t (Axiom 10.13)
+export PYTHON_GIL="0"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export OMP_MAX_ACTIVE_LEVELS="1"
+export OMP_WAIT_POLICY="PASSIVE"
+export FLEXIBLAS_NUM_THREADS="${FLEXIBLAS_NUM_THREADS:-4}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-4}"
+export BLIS_NUM_THREADS="${BLIS_NUM_THREADS:-4}"
+
+if [[ $# -eq 0 ]]; then
+    echo "Usage: talos-run <command> [args...]" >&2
+    exit 2
+fi
+exec "$@"

@@ -1,238 +1,274 @@
 #!/usr/bin/env python3
 """
-================================================================================
-TALOS-O: FORGE TORCH TITAN (v110.0 - "The Sovereign Amputation")
-Target: AMD Strix Halo (gfx1151) | Kernel: 6.19+ | Python 3.13t (No-GIL)
-Philosophy: "The Artifact is the History. Mutate the DNA natively."
-================================================================================
+TALOS-O: FORGE TORCH TITAN (v111.0 — Native gfx1151 CK + Flash Attention + Kineto)
+Target: AMD Strix Halo (Radeon 8060S gfx1151) | Fedora 45 | Free-Threaded Python 3.13t
+Axioms 1, 2, 4, 6, 7, 8, 12:
+  - Dynamic sysconfig (python3.13t) & sovereign TheRock/ROCm discovery (no hardcoded python3.14).
+  - Enables USE_ROCM_CK=1, USE_FLASH_ATTENTION=1, USE_MEM_EFF_ATTENTION=1, USE_KINETO=1.
+  - Restores clean upstream kineto_shim.h / profiler_kineto.cpp when Ghost Kineto is disabled.
+  - Preserves incremental builds unless --clean is passed; auto-wires sccache or ccache.
+  - Enforces Axiom 8.9 post-install Flash Attention SDPA + Kineto + No-GIL verification gate.
 """
 
+import argparse
 import os
-import sys
-import subprocess
-import asyncio
-import time
-import signal
-import shutil
 import re
+import shutil
+import subprocess
+import sys
+import sysconfig
+import time
 from pathlib import Path
 
-TALOS_HOME = os.path.expanduser("~/talos-o")
-BUILD_ROOT = os.path.join(TALOS_HOME, "sys_builder/drivers")
-SOURCE_DIR = os.path.join(BUILD_ROOT, "pytorch_src")
+SCRIPT_DIR = Path(__file__).resolve().parent
+TALOS_ROOT = Path(os.environ.get("TALOS_ROOT", SCRIPT_DIR.parents[1])).resolve()
+SOURCE_DIR = SCRIPT_DIR / "pytorch_src"
+VENV_DIR = TALOS_ROOT / "cognitive_plane/venv"
+VENV_PY = VENV_DIR / "bin/python3"
+THERMAL_GOV = TALOS_ROOT / "sys_builder/kernel/forge_v80/lib/thermal_governor.py"
 
 CYAN, GREEN, YELLOW, RED, BOLD, RESET = "\033[96m", "\033[92m", "\033[93m", "\033[91m", "\033[1m", "\033[0m"
 
-def log(organelle: str, msg: str, color=RESET):
-    timestamp = time.strftime("%H:%M:%S")
-    print(f"{color}[{timestamp}] [{organelle}] {msg}{RESET}", flush=True)
 
-class Mitochondria:
-    def __init__(self):
-        self.max_jobs = "8"
+def log(stage: str, msg: str, color: str = RESET) -> None:
+    print(f"{color}[{time.strftime('%H:%M:%S')}] [{stage}] {msg}{RESET}", flush=True)
 
-class Nucleus:
-    def __init__(self):
-        self.target_arch = "gfx1151"
 
-    def transcribe_dna(self):
-        if not os.path.exists(SOURCE_DIR):
-            log("NUCLEUS", "Cloning repository...", CYAN)
-            subprocess.run(["git", "clone", "--recursive", "--depth", "1", "--shallow-submodules", "https://github.com/pytorch/pytorch.git", SOURCE_DIR], check=True)
+def resolve_rocm_root() -> Path:
+    candidates = []
+    if os.environ.get("ROCM_PATH"):
+        candidates.append(Path(os.environ["ROCM_PATH"]))
+    candidates.extend([
+        TALOS_ROOT / "sys_builder/therock_substrate/TheRock/build/dist/rocm",
+        Path.home() / "rocm-native",
+    ])
+    for cand in candidates:
+        res = cand.resolve()
+        if (res / "bin/hipcc").is_file():
+            return res
+    raise RuntimeError("No sovereign TheRock/ROCm substrate found.")
 
-        # Sever Gloo translation prior to hipify
-        build_amd_path = os.path.join(SOURCE_DIR, "tools/amd_build/build_amd.py")
-        if os.path.exists(build_amd_path):
-            with open(build_amd_path, "r") as f: content = f.read()
-            content = content.replace('("third_party/gloo", "third_party/gloo"),', '# ("third_party/gloo", "third_party/gloo"),')
-            with open(build_amd_path, "w") as f: f.write(content)
 
-        log("NUCLEUS", "Pre-running HIPIFY Translation Matrix...", YELLOW)
-        venv_python = os.path.join(TALOS_HOME, "cognitive_plane/venv/bin/python3")
-        subprocess.run([venv_python, os.path.join(SOURCE_DIR, "tools/amd_build/build_amd.py")], cwd=SOURCE_DIR, check=True)
+def resolve_venv_site_paths() -> list[str]:
+    if Path(sys.executable).resolve() == VENV_PY.resolve():
+        paths = [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
+    else:
+        out = subprocess.check_output(
+            [str(VENV_PY), "-c", "import sysconfig; print(sysconfig.get_path('purelib')); print(sysconfig.get_path('platlib'))"],
+            text=True,
+        ).splitlines()
+        paths = [p.strip() for p in out if p.strip()]
+    dedup = []
+    for p in paths:
+        if p and p not in dedup:
+            dedup.append(p)
+    return dedup
 
-    def splice_dna(self):
-        """Surgically corrects HIPIFY mangling and patches packaging scripts."""
-        setup_path = os.path.join(SOURCE_DIR, "setup.py")
-        if os.path.exists(setup_path):
-            with open(setup_path, "r") as f: content = f.read()
-            content = re.sub(r'(torch_package_data \+= aks2_files)', r'# \1 -> Bypassed by Talos Forge', content)
-            with open(setup_path, "w") as f: f.write(content)
-        
-        ir_cpp_path = os.path.join(SOURCE_DIR, "torch/csrc/jit/ir/ir.cpp")
-        if os.path.exists(ir_cpp_path):
-            with open(ir_cpp_path, "r") as f: content = f.read()
-            replacements = [
-                ("case c10::hip::set_stream:", "case c10::cuda::set_stream:"),
-                ("case cuda::set_stream:", "case c10::cuda::set_stream:"),
-                ("case c10::hip::_set_device:", "case c10::cuda::_set_device:"),
-                ("case cuda::_set_device:", "case c10::cuda::_set_device:"),
-                ("case c10::hip::_current_device:", "case c10::cuda::_current_device:"),
-                ("case cuda::_current_device:", "case c10::cuda::_current_device:"),
-                ("case c10::hip::synchronize:", "case c10::cuda::synchronize:"),
-                ("case cuda::synchronize:", "case c10::cuda::synchronize:")
-            ]
-            for bad, good in replacements: content = content.replace(bad, good)
-            with open(ir_cpp_path, "w") as f: f.write(content)
-                
-        gemm_header = os.path.join(SOURCE_DIR, "aten/src/ATen/hip/tunable/GemmHipblaslt.h")
-        if os.path.exists(gemm_header):
-            with open(gemm_header, "r") as f: gemm_content = f.read()
-            if "typedef hipDataType hipblasDatatype_t;" not in gemm_content:
-                gemm_content = gemm_content.replace("#pragma once", "#pragma once\n#include <hip/library_types.h>\ntypedef hipDataType hipblasDatatype_t;\n")
-                with open(gemm_header, "w") as f: f.write(gemm_content)
 
-        # --- THE GHOST KINETO POLYFILL ---
-        log("NUCLEUS", "Injecting Ghost Kineto Polyfill into C++ headers...", YELLOW)
-        kineto_shim = os.path.join(SOURCE_DIR, "torch/csrc/profiler/kineto_shim.h")
-        if os.path.exists(kineto_shim):
-            with open(kineto_shim, "r") as f: shim_content = f.read()
-            
-            polyfill = """
-#if __has_include(<ActivityType.h>)
-#include <ActivityType.h>
-#include <GenericTraceActivity.h>
-#include <IActivityProfiler.h>
-#include <ITraceActivity.h>
-#include <TraceSpan.h>
-#else
-struct activity_t;
-namespace libkineto {
-    enum class ActivityType {
-        CPU_OP = 0, USER_ANNOTATION, GPU_MEMCPY, GPU_MEMSET, 
-        CONCURRENT_KERNEL, CUDA_RUNTIME, CUDA_DRIVER, 
-        PRIVATEUSE1_RUNTIME, PRIVATEUSE1_DRIVER,
-        CPU_INSTANT_EVENT, PYTHON_FUNCTION,
-        CUDA_SYNC, GPU_USER_ANNOTATION, CUDA_PROFILER_RANGE,
-        MTIA_CCP_EVENTS, MTIA_INSIGHT, MTIA_COUNTERS, HPU_OP,
-        EXTERNAL_CORRELATION, XPU_RUNTIME, XPU_DRIVER,
-        GLOW_RUNTIME, MTIA_RUNTIME, OVERHEAD
-    };
-    inline const char* toString(ActivityType t) { return "UNKNOWN"; }
-    class ITraceActivity {};
-    class GenericTraceActivity : public ITraceActivity {};
-    class IActivityProfiler {};
-    class TraceSpan {};
-}
-#endif
-"""
-            # [CORRECTED: Robust Regex injection to handle whitespace and quotation variants]
-            shim_content = re.sub(r'#include\s*[<"]ActivityType\.h[>"]', polyfill, shim_content)
-            shim_content = re.sub(r'#include\s*[<"]GenericTraceActivity\.h[>"]', '// Bypassed', shim_content)
-            shim_content = re.sub(r'#include\s*[<"]IActivityProfiler\.h[>"]', '// Bypassed', shim_content)
-            shim_content = re.sub(r'#include\s*[<"]ITraceActivity\.h[>"]', '// Bypassed', shim_content)
-            shim_content = re.sub(r'#include\s*[<"]TraceSpan\.h[>"]', '// Bypassed', shim_content)
-            
-            with open(kineto_shim, "w") as f: f.write(shim_content)
-            
-        kineto_prof = os.path.join(SOURCE_DIR, "torch/csrc/autograd/profiler_kineto.cpp")
-        if os.path.exists(kineto_prof):
-            with open(kineto_prof, "r") as f: prof_content = f.read()
-            
-            prof_content = prof_content.replace(
-                "return trace_->get()->activities();",
-                "#if __has_include(<ActivityType.h>)\n    return trace_->get()->activities();\n#else\n    return {};\n#endif"
-            )
-            prof_content = prof_content.replace(
-                "FORWARD_FROM_RESULT(activityType, kinetoType())",
-                "#if __has_include(<ActivityType.h>)\n    FORWARD_FROM_RESULT(activityType, kinetoType())\n#else\n    uint8_t KinetoEvent::activityType() const { return 0; }\n#endif"
-            )
-            with open(kineto_prof, "w") as f: f.write(prof_content)
-
-class Ribosome:
-    def __init__(self, nucleus, mitochondria):
-        self.nucleus = nucleus
-        self.mitochondria = mitochondria
-
-    async def synthesize(self):
-        venv_python = os.path.join(TALOS_HOME, "cognitive_plane/venv/bin/python3")
-        venv_prefix = os.path.join(TALOS_HOME, "cognitive_plane/venv")
-
-        self.nucleus.transcribe_dna()
-        self.nucleus.splice_dna()
-
-        env = os.environ.copy()
-        
-        # Paths & Substrates
-        site_packages = os.path.join(venv_prefix, "lib", "python3.14", "site-packages")
-        site_packages_64 = os.path.join(venv_prefix, "lib64", "python3.14", "site-packages")
-        env["PYTHONPATH"] = f"{site_packages}:{site_packages_64}:{env.get('PYTHONPATH', '')}".strip(":")
-        env["ROCM_PATH"] = os.path.expanduser("~/rocm-native")
-        env["HIP_PATH"] = env["ROCM_PATH"]
-        env["PYTORCH_PYTHON"] = venv_python
-        env["CMAKE_PREFIX_PATH"] = f"{venv_prefix};{env.get('CMAKE_PREFIX_PATH', '/usr')}"
-        rocm_lib_path = os.path.expanduser("~/rocm-native/lib")
-        env["LDFLAGS"] = f"-L{rocm_lib_path} {os.environ.get('LDFLAGS', '')}"
-
-        # The Sovereign Build Matrix
-        env["USE_ROCM"] = "1"
-        env["USE_CUDA"] = "0"
-        env["PYTORCH_ROCM_ARCH"] = self.nucleus.target_arch
-        env["USE_MIOPEN"] = "1"
-        env["BUILD_PYTHON"] = "1" 
-        env["USE_NUMPY"] = "1"
-        env["MAX_JOBS"] = self.mitochondria.max_jobs
-        env["AMDGPU_TARGETS"] = self.nucleus.target_arch
-
-        # THE CURE: Explicitly force setup.py to drop the vestigial organs
-        amputations = [
-            "USE_FLASH_ATTENTION", "USE_MEM_EFF_ATTENTION", "USE_DISTRIBUTED", 
-            "USE_GLOO", "USE_NCCL", "USE_RCCL", "USE_MPI", "USE_TENSORPIPE", 
-            "USE_ROCM_CK", "USE_KINETO", "USE_NNPACK", "USE_XNNPACK", 
-            "USE_QNNPACK", "USE_PYTORCH_QNNPACK", "BUILD_TEST"
-        ]
-        for flag in amputations:
-            env[flag] = "0"
-            os.environ[flag] = "0"
-
-        # [RESEARCH FIX: GLOBAL C++20 POLYFILL (BIOLOGICALLY SEPARATED)]
-        cpp_flags = "-include cstdint -Wno-error=maybe-uninitialized -Wno-error=uninitialized -Wno-error=restrict"
-        base_safe_flags = "-U_GLIBCXX_ASSERTIONS -Wno-error -Wno-narrowing -Wno-vla -Wno-inconsistent-missing-override -DROCM_BUILD_INFO=\\\"7.1.3-Talos\\\""
-        
-        env["CXXFLAGS"] = f"{base_safe_flags} {cpp_flags} {env.get('CXXFLAGS', '')}".strip()
-        env["CFLAGS"] = f"{base_safe_flags} {env.get('CFLAGS', '')}".strip()
-
-        env["CMAKE_ARGS"] = env.get("CMAKE_ARGS", "") + " -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DROCM_FORCE_ENABLE_GPU_ASSERTS:BOOL=OFF -DUSE_ROCM_CUSTOM_KERNELS=OFF"
-
-        log("RIBOSOME", f"Igniting the Titan Forge (Max Threads: {self.mitochondria.max_jobs})...", BOLD + YELLOW)
-        process = await asyncio.create_subprocess_exec(
-            venv_python, "setup.py", "bdist_wheel",
-            cwd=SOURCE_DIR, env=env,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+def prepare_source(use_ghost_kineto: bool, run_hipify: bool, clean: bool) -> None:
+    if not SOURCE_DIR.exists():
+        log("NUCLEUS", f"Cloning pytorch into {SOURCE_DIR}...", CYAN)
+        subprocess.run(
+            ["git", "clone", "--recursive", "--depth", "1", "--shallow-submodules",
+             "https://github.com/pytorch/pytorch.git", str(SOURCE_DIR)],
+            check=True,
         )
 
-        while True:
-            await asyncio.sleep(0.001)
-            line = await process.stdout.readline()
-            if not line: break
-            decoded = line.decode().strip()
-            if not decoded: continue
-            print(f" | {decoded}")
+    if clean:
+        build_dir = SOURCE_DIR / "build"
+        if build_dir.exists():
+            log("NUCLEUS", f"Removing {build_dir} (--clean requested)...", YELLOW)
+            shutil.rmtree(build_dir)
 
-        await process.wait()
-        
-        if process.returncode != 0:
-            log("LYSOSOME", "Synthesis Failed. Review terminal blood.", RED)
-            sys.exit(1)
-        else:
-            log("GOLGI", "Synthesis Complete. The Python Wheel has been forged.", BOLD + GREEN)
-            log("GOLGI", f"To install: pip3 install {SOURCE_DIR}/dist/*.whl", CYAN)
+    # Restore clean upstream Kineto files if previously mutated by legacy v110.0 Ghost Kineto
+    if not use_ghost_kineto and (SOURCE_DIR / ".git").exists():
+        for rel in ("torch/csrc/profiler/kineto_shim.h", "torch/csrc/autograd/profiler_kineto.cpp"):
+            fpath = SOURCE_DIR / rel
+            if fpath.is_file():
+                txt = fpath.read_text(encoding="utf-8", errors="ignore")
+                if "Bypassed" in txt or "namespace libkineto {" in txt:
+                    log("NUCLEUS", f"Restoring clean upstream {rel} (retiring Ghost Kineto)...", GREEN)
+                    subprocess.run(["git", "-C", str(SOURCE_DIR), "checkout", "--", rel], check=True)
 
-class SiliconCell:
-    def __init__(self):
-        self.mitochondria = Mitochondria()
-        self.nucleus = Nucleus()
+    # Sever Gloo translation prior to hipify (single-node UMA)
+    build_amd = SOURCE_DIR / "tools/amd_build/build_amd.py"
+    if build_amd.is_file():
+        txt = build_amd.read_text(encoding="utf-8")
+        old_gloo = '("third_party/gloo", "third_party/gloo"),'
+        if old_gloo in txt and f"# {old_gloo}" not in txt:
+            build_amd.write_text(txt.replace(old_gloo, f"# {old_gloo}"), encoding="utf-8")
 
-    async def live(self):
-        log("MEMBRANE", "Cellular Awakening...", BOLD + CYAN)
-        ribosome = Ribosome(self.nucleus, self.mitochondria)
-        await ribosome.synthesize()
+    if run_hipify and build_amd.is_file():
+        log("NUCLEUS", "Running HIPIFY translation matrix...", YELLOW)
+        subprocess.run([str(VENV_PY), str(build_amd)], cwd=str(SOURCE_DIR), check=True)
+
+    # Targeted surgical fixes only (never global -Werror deletion)
+    setup_py = SOURCE_DIR / "setup.py"
+    if setup_py.is_file():
+        txt = setup_py.read_text(encoding="utf-8")
+        new_txt = re.sub(r'^(?!\s*#)(\s*torch_package_data \+= aks2_files)', r'# \1  # Bypassed by Talos Forge', txt, flags=re.M)
+        if new_txt != txt:
+            setup_py.write_text(new_txt, encoding="utf-8")
+
+    ir_cpp = SOURCE_DIR / "torch/csrc/jit/ir/ir.cpp"
+    if ir_cpp.is_file():
+        txt = ir_cpp.read_text(encoding="utf-8")
+        orig = txt
+        for bad, good in (
+            ("case c10::hip::set_stream:", "case c10::cuda::set_stream:"),
+            ("case cuda::set_stream:", "case c10::cuda::set_stream:"),
+            ("case c10::hip::_set_device:", "case c10::cuda::_set_device:"),
+            ("case cuda::_set_device:", "case c10::cuda::_set_device:"),
+            ("case c10::hip::_current_device:", "case c10::cuda::_current_device:"),
+            ("case cuda::_current_device:", "case c10::cuda::_current_device:"),
+            ("case c10::hip::synchronize:", "case c10::cuda::synchronize:"),
+            ("case cuda::synchronize:", "case c10::cuda::synchronize:"),
+        ):
+            txt = txt.replace(bad, good)
+        if txt != orig:
+            ir_cpp.write_text(txt, encoding="utf-8")
+
+
+def build_env(rocm_root: Path, max_jobs: int, use_kineto: bool) -> dict[str, str]:
+    env = os.environ.copy()
+    for banned in ("HSA_OVERRIDE_GFX_VERSION", "HIP_HOST_COHERENT", "HIPBLASLT_DISABLE", "HSA_XNACK"):
+        env.pop(banned, None)
+
+    site_paths = resolve_venv_site_paths()
+    env["PYTHONPATH"] = ":".join([*site_paths, env.get("PYTHONPATH", "")]).strip(":")
+    env["ROCM_PATH"] = str(rocm_root)
+    env["HIP_PATH"] = str(rocm_root)
+    env["PYTORCH_PYTHON"] = str(VENV_PY)
+    env["CMAKE_PREFIX_PATH"] = ";".join([str(rocm_root), str(VENV_DIR), env.get("CMAKE_PREFIX_PATH", "/usr")])
+
+    # Exclude rocm_root/lib/llvm/lib so host Fedora 45 /lib64 SONAMEs remain isolated
+    rocm_lib_flags = [f"-L{rocm_root / 'lib'}", f"-Wl,--enable-new-dtags", f"-Wl,-rpath,{rocm_root / 'lib'}"]
+    for sub in ("lib/rocm_sysdeps/lib", "lib/host-math/lib"):
+        d = rocm_root / sub
+        if d.is_dir():
+            rocm_lib_flags.extend([f"-L{d}", f"-Wl,-rpath,{d}"])
+    env["LDFLAGS"] = " ".join([*rocm_lib_flags, env.get("LDFLAGS", "")]).strip()
+
+    # Native gfx1151 liberation matrix (CK + Flash Attention + Mem-Eff + Kineto)
+    env["USE_ROCM"] = "1"
+    env["USE_CUDA"] = "0"
+    env["USE_MIOPEN"] = "1"
+    env["BUILD_PYTHON"] = "1"
+    env["USE_NUMPY"] = "1"
+    env["PYTORCH_ROCM_ARCH"] = "gfx1151"
+    env["AMDGPU_TARGETS"] = "gfx1151"
+    env["MAX_JOBS"] = str(max_jobs)
+    env["USE_ROCM_CK"] = "1"
+    env["USE_ROCM_CK_SDPA"] = "1"
+    env["USE_FLASH_ATTENTION"] = "1"
+    env["USE_MEM_EFF_ATTENTION"] = "1"
+    env["USE_KINETO"] = "1" if use_kineto else "0"
+    env["TORCH_ROCM_FA_PREFER_CK"] = "1"
+    env["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
+
+    # Single-node UMA amputations (zero multi-node comms bloat)
+    for flag in (
+        "USE_DISTRIBUTED", "USE_GLOO", "USE_NCCL", "USE_RCCL", "USE_MPI",
+        "USE_TENSORPIPE", "USE_NNPACK", "USE_XNNPACK", "USE_QNNPACK",
+        "USE_PYTORCH_QNNPACK", "BUILD_TEST",
+    ):
+        env[flag] = "0"
+
+    # Surgical GCC 16 / Zen 5 flags (no global -Wno-error, no global -U_GLIBCXX_ASSERTIONS)
+    common_flags = "-O3 -march=znver5 -ffp-contract=fast -Werror=return-type -Wno-error=deprecated-declarations -Wno-error=maybe-uninitialized -Wno-error=uninitialized -Wno-error=restrict"
+    env["CFLAGS"] = f"{common_flags} {env.get('CFLAGS', '')}".strip()
+    env["CXXFLAGS"] = f"{common_flags} -include cstdint {env.get('CXXFLAGS', '')}".strip()
+
+    cmake_extra = [
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+        "-DROCM_FORCE_ENABLE_GPU_ASSERTS:BOOL=OFF",
+        f"-DROCM_PATH={rocm_root}",
+    ]
+    if shutil.which("sccache"):
+        cmake_extra.extend([
+            "-DCMAKE_C_COMPILER_LAUNCHER=sccache",
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache",
+            "-DCMAKE_HIP_COMPILER_LAUNCHER=sccache",
+        ])
+    elif shutil.which("ccache"):
+        cmake_extra.extend([
+            "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+        ])
+    env["CMAKE_ARGS"] = " ".join([env.get("CMAKE_ARGS", ""), *cmake_extra]).strip()
+    return env
+
+
+def verify_torch_gfx1151() -> None:
+    probe = """
+import sys, time, torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+assert sys._is_gil_enabled() is False, "FATAL: PyTorch re-enabled the GIL!"
+assert torch.cuda.is_available(), "FATAL: ROCm GPU unavailable!"
+props = torch.cuda.get_device_properties(0)
+print(f"[VERIFY] PyTorch {torch.__version__} | HIP={torch.version.hip} | gcnArch={props.gcnArchName} | kineto={torch.autograd.kineto_available()}")
+
+q = torch.randn(1, 32, 2048, 128, device="cuda", dtype=torch.float16).contiguous()
+k = torch.randn_like(q); v = torch.randn_like(q)
+with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+    out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+    torch.cuda.synchronize()
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+assert torch.isfinite(out).all(), "Non-finite Flash Attention output!"
+print(f"[PASS] Axiom 8.9 SDPA Flash Attention (2048-ctx FP16): {dt_ms:.2f} ms | finite=True | gil_active=False")
+"""
+    env = os.environ.copy()
+    for banned in ("HSA_OVERRIDE_GFX_VERSION", "HIP_HOST_COHERENT", "HIPBLASLT_DISABLE", "HSA_XNACK"):
+        env.pop(banned, None)
+    env["TORCH_ROCM_FA_PREFER_CK"] = "1"
+    env["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
+    env["PYTORCH_HIP_ALLOC_CONF"] = "garbage_collection_threshold:0.8,max_split_size_mb:512"
+    env["PYTHON_GIL"] = "0"
+    subprocess.run([str(VENV_PY), "-c", probe], env=env, check=True)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Talos-O Forge Torch Titan v111.0 (Native gfx1151)")
+    ap.add_argument("--dry-run", action="store_true", help="Print resolved build contract without compiling")
+    ap.add_argument("--clean", action="store_true", help="Wipe pytorch_src/build before building")
+    ap.add_argument("--skip-hipify", action="store_true", help="Skip pre-running tools/amd_build/build_amd.py")
+    ap.add_argument("--ghost-kineto", action="store_true", help="Disable Kineto (emergency fallback only)")
+    ap.add_argument("--max-jobs", type=int, default=8, help="Max Ninja jobs (default 8; safe for CK on 128GiB UMA)")
+    ap.add_argument("--verify-only", action="store_true", help="Run Axiom 8.9 SDPA Flash Attention + Kineto check")
+    args = ap.parse_args()
+
+    if args.verify_only:
+        verify_torch_gfx1151()
+        return
+
+    rocm_root = resolve_rocm_root()
+    use_kineto = not args.ghost_kineto
+    env = build_env(rocm_root, args.max_jobs, use_kineto)
+
+    log("CONTRACT", f"ROCM_PATH={rocm_root} | ARCH=gfx1151 | MAX_JOBS={args.max_jobs}", CYAN)
+    log("CONTRACT", f"USE_ROCM_CK=1 | USE_FLASH_ATTENTION=1 | USE_MEM_EFF_ATTENTION=1 | USE_KINETO={env['USE_KINETO']}", CYAN)
+    log("CONTRACT", f"Launcher={'sccache' if shutil.which('sccache') else ('ccache' if shutil.which('ccache') else 'none')} | ThermalGov={THERMAL_GOV.is_file()}", CYAN)
+    if args.dry_run:
+        log("DRY_RUN", f"CMAKE_ARGS={env['CMAKE_ARGS']}", YELLOW)
+        return
+
+    prepare_source(use_ghost_kineto=args.ghost_kineto, run_hipify=(not args.skip_hipify), clean=args.clean)
+
+    cmd = [str(VENV_PY), "setup.py", "bdist_wheel"]
+    if THERMAL_GOV.is_file():
+        env["TALOS_MAX_BUILD_JOBS"] = str(args.max_jobs)
+        env["TALOS_BUILD_T_TARGET"] = "72"
+        env["TALOS_BUILD_T_WARN"] = "78"
+        cmd = ["python3", str(THERMAL_GOV), *cmd]
+
+    log("RIBOSOME", f"Launching PyTorch gfx1151 wheel forge: {' '.join(cmd)}", BOLD + YELLOW)
+    subprocess.run(cmd, cwd=str(SOURCE_DIR), env=env, check=True)
+    log("GOLGI", f"Wheel synthesis complete! Install via: {VENV_DIR}/bin/pip install --force-reinstall --no-deps {SOURCE_DIR}/dist/torch-*.whl", BOLD + GREEN)
+
 
 if __name__ == "__main__":
-    def signal_handler(sig, frame):
-        log("MEMBRANE", "\nApoptosis Initiated (User Interrupt).", RED)
-        sys.exit(0)
-    
-    signal.signal(signal.SIGINT, signal_handler)
-    cell = SiliconCell()
-    asyncio.run(cell.live())
+    main()

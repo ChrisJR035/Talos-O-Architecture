@@ -1,63 +1,45 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ==============================================================================
-# TALOS-O: NEURAL LINK (AUTO-DETECT MODE)
-# Target: AMD Strix Halo (gfx1151) on Fedora Rawhide
+# TALOS-O: NATIVE gfx1151 ENVIRONMENT ACTIVATOR (Phase 8B — Clean Sourcing)
+# Prefer ~/talos-o/bin/talos-run <cmd> for scoped child execution.
+# Never exports lib/llvm/lib into LD_LIBRARY_PATH, never spoofs gfx1100,
+# never enables HIP_HOST_COHERENT=1, HSA_XNACK=1, or HSA_ENABLE_INTERRUPT=0.
 # ==============================================================================
+_TALOS_ENV_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export TALOS_ROOT="${TALOS_ROOT:-$(realpath "$_TALOS_ENV_DIR/../..")}"
 
-# 1. Detect ROCm Path (Priority: Sovereign Custom Forge -> Upstream -> Fedora System)
-# [AXIOM 5: SOVEREIGNTY] Never trust the host OS package manager. Always use the Forge first.
-if [ -d "$HOME/rocm-native" ]; then
+if [[ -d "$TALOS_ROOT/sys_builder/therock_substrate/TheRock/build/dist/rocm" ]]; then
+    export ROCM_PATH="$TALOS_ROOT/sys_builder/therock_substrate/TheRock/build/dist/rocm"
+elif [[ -d "$HOME/rocm-native" ]]; then
     export ROCM_PATH="$HOME/rocm-native"
-    export LIB_PATH="$ROCM_PATH/lib:$ROCM_PATH/lib64"
-    echo -e "\033[92m[ ] Detected Sovereign ROCm Forge: $ROCM_PATH\033[0m"
-elif [ -d "/opt/rocm" ]; then
+elif [[ -d "/opt/rocm" ]]; then
     export ROCM_PATH="/opt/rocm"
-    export LIB_PATH="/opt/rocm/lib"
-    echo "[ ] Detected Upstream ROCm: $ROCM_PATH"
-elif [ -d "/usr/lib64/rocm" ] || [ -d "/usr/include/rocm" ]; then
-    export ROCM_PATH="/usr"
-    export LIB_PATH="/usr/lib64"
-    echo "[ ] Detected System ROCm (Fedora): $ROCM_PATH"
 else
-    echo -e "\033[91m[!] FATAL: No ROCm environment found.\033[0m"
-    exit 1
+    echo "[FATAL] No sovereign ROCm environment found." >&2
+    return 1 2>/dev/null || exit 1
 fi
 
 export HIP_PATH="$ROCM_PATH"
-
-# 2. Inject Binary Paths
-# We prepend to PATH to ensure we find 'hipcc' and 'rocminfo'
-export PATH="$ROCM_PATH/bin:$ROCM_PATH/llvm/bin:$PATH"
-
-# 3. Inject Library Paths (Critical for PyTorch Runtime)
-export LD_LIBRARY_PATH="$LIB_PATH:$ROCM_PATH/llvm/lib:$LD_LIBRARY_PATH"
-
-# 4. CMake Prefix (For building extensions)
 export CMAKE_PREFIX_PATH="$ROCM_PATH"
+export PATH="$TALOS_ROOT/bin:$TALOS_ROOT/cognitive_plane/venv/bin:$ROCM_PATH/bin:$PATH"
 
-# 5. Hardware Masquerade (Strix Halo Identity - CRITICAL)
-# Forces the RDNA 3 driver to treat this chip as a supported 11.5.1 target
-export HSA_OVERRIDE_GFX_VERSION=11.5.1
-export PYTORCH_ROCM_ARCH=gfx1151
-export HIP_VISIBLE_DEVICES=0
-export HIPBLASLT_DISABLE=1 # [PHASE 2 FIX: Suppress datacenter library warnings]
-# 6. Memory Optimization (Unified Memory / APU)
-# [STEP 10: STRICT COHERENCY FLAGS & SUBSTRATE ENFORCEMENT]
-# Guarantees the AMD Strix Halo's Unified Memory Architecture (UMA) routes the IMEX 
-# and Liquid-S4 tensors through L2/L3 cache symmetrically, bypassing the PCIe bottleneck entirely.
-export HSA_ENABLE_SDMA=0 # Disable System DMA (CPU/GPU share RAM)
-export HIP_HOST_COHERENT=1 # Enable Coherent Access
+unset HSA_OVERRIDE_GFX_VERSION HIP_HOST_COHERENT HIPBLASLT_DISABLE HSA_XNACK
 
-# [FIX: SVA / XNACK FRACTURE]
-# Required for PyTorch and ROCm to share page tables with CPU without hanging the GPU
-export HSA_XNACK=1
+export PYTORCH_ROCM_ARCH="gfx1151"
+export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
+export HSA_ENABLE_INTERRUPT="1"
+export HSA_ENABLE_SDMA="${HSA_ENABLE_SDMA:-0}"
+export GPU_MAX_HW_QUEUES="4"
+export GGML_HIP_NO_VMM="ON"
+export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL="1"
+export MIOPEN_FIND_MODE="FAST"
+export MIOPEN_USER_DB_PATH="$TALOS_ROOT/state/miopen_db"
+export PYTORCH_HIP_ALLOC_CONF="garbage_collection_threshold:0.8,max_split_size_mb:512"
+export PYTHON_GIL="0"
+export OMP_NUM_THREADS="4"
+export OMP_MAX_ACTIVE_LEVELS="1"
+export OMP_WAIT_POLICY="PASSIVE"
+export FLEXIBLAS_NUM_THREADS="4"
+export OPENBLAS_NUM_THREADS="4"
 
-# [FIX: HARDWARE QUEUE BACKPRESSURE]
-# Prevent PyTorch from starving llama.cpp of VMIDs on the Strix Halo
-export GPU_MAX_HW_QUEUES=4
-export HSA_ENABLE_INTERRUPT=0 # Replace PCIe interrupts with memory polling
-
-# 7. Wavefront Control (Native RDNA 3.5)
-export AMDR_WAVEFRONT_SIZE=32
-
-echo "[TALOS] Neural Link Active. Connected to Substrate at $ROCM_PATH"
+echo "[TALOS] Native gfx1151 environment active (ROCM_PATH=$ROCM_PATH; zero LD_LIBRARY_PATH llvm pollution)."
