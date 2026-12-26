@@ -33,6 +33,7 @@ unset HSA_OVERRIDE_GFX_VERSION HIP_HOST_COHERENT HIPBLASLT_DISABLE HSA_XNACK
 export PYTORCH_ROCM_ARCH="gfx1151"
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
 export HSA_ENABLE_INTERRUPT="1"          # Non-spinning KFD interrupts (0.0% idle CPU verified)
+export TALOS_HIP_BLOCKING_SYNC="${TALOS_HIP_BLOCKING_SYNC:-1}"  # Phase 8C Track 1: cures ROCR 1.21 idle spin
 export HSA_ENABLE_SDMA="${HSA_ENABLE_SDMA:-0}"
 export GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-4}"
 export GGML_HIP_NO_VMM="ON"              # Avoid gfx1151 HIP VMM instability
