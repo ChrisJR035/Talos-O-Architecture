@@ -74,7 +74,7 @@ NotifyAccess=all
 KillMode=process
 User=$USER_NAME
 Group=$USER_NAME
-RuntimeDirectory=talos
+# [Phase 8B Fix: /run/talos owned exclusively by talos-npu-brainstem.service] RuntimeDirectory=talos
 
 # [FIX: SYSTEMD HARDWARE PRIVILEGE INJECTION]
 # Elevate execution boundaries to manage physical hardware registers and SCHED_FIFO 99 without crashing.

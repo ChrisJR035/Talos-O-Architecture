@@ -102,13 +102,8 @@ def prepare_source(use_ghost_kineto: bool, run_hipify: bool, clean: bool) -> Non
         log("NUCLEUS", "Running HIPIFY translation matrix...", YELLOW)
         subprocess.run([str(VENV_PY), str(build_amd)], cwd=str(SOURCE_DIR), check=True)
 
-    # Targeted surgical fixes only (never global -Werror deletion)
-    setup_py = SOURCE_DIR / "setup.py"
-    if setup_py.is_file():
-        txt = setup_py.read_text(encoding="utf-8")
-        new_txt = re.sub(r'^(?!\s*#)(\s*torch_package_data \+= aks2_files)', r'# \1  # Bypassed by Talos Forge', txt, flags=re.M)
-        if new_txt != txt:
-            setup_py.write_text(new_txt, encoding="utf-8")
+    # Phase 8B Fix: NEVER strip aks2_files from setup.py — .aks2 archives contain
+    # the compiled AOTriton gfx11xx Flash/Efficient Attention GPU kernels.
 
     ir_cpp = SOURCE_DIR / "torch/csrc/jit/ir/ir.cpp"
     if ir_cpp.is_file():
@@ -134,8 +129,10 @@ def build_env(rocm_root: Path, max_jobs: int, use_kineto: bool) -> dict[str, str
     for banned in ("HSA_OVERRIDE_GFX_VERSION", "HIP_HOST_COHERENT", "HIPBLASLT_DISABLE", "HSA_XNACK"):
         env.pop(banned, None)
 
-    site_paths = resolve_venv_site_paths()
-    env["PYTHONPATH"] = ":".join([*site_paths, env.get("PYTHONPATH", "")]).strip(":")
+    # Axiom 8: Never export python3.13t site-packages into global PYTHONPATH.
+    # VENV_PY resolves its own site-packages natively via pyvenv.cfg, whereas
+    # exported PYTHONPATH poisons CMake sub-venvs (e.g. aotriton_runtime on py3.15).
+    env.pop("PYTHONPATH", None)
     env["ROCM_PATH"] = str(rocm_root)
     env["HIP_PATH"] = str(rocm_root)
     env["PYTORCH_PYTHON"] = str(VENV_PY)
@@ -159,11 +156,11 @@ def build_env(rocm_root: Path, max_jobs: int, use_kineto: bool) -> dict[str, str
     env["AMDGPU_TARGETS"] = "gfx1151"
     env["MAX_JOBS"] = str(max_jobs)
     env["USE_ROCM_CK"] = "1"
+    env["USE_ROCM_CK_GEMM"] = "1"
     env["USE_ROCM_CK_SDPA"] = "1"
     env["USE_FLASH_ATTENTION"] = "1"
     env["USE_MEM_EFF_ATTENTION"] = "1"
     env["USE_KINETO"] = "1" if use_kineto else "0"
-    env["TORCH_ROCM_FA_PREFER_CK"] = "1"
     env["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
 
     # Single-node UMA amputations (zero multi-node comms bloat)
@@ -224,7 +221,6 @@ print(f"[PASS] Axiom 8.9 SDPA Flash Attention (2048-ctx FP16): {dt_ms:.2f} ms | 
     env = os.environ.copy()
     for banned in ("HSA_OVERRIDE_GFX_VERSION", "HIP_HOST_COHERENT", "HIPBLASLT_DISABLE", "HSA_XNACK"):
         env.pop(banned, None)
-    env["TORCH_ROCM_FA_PREFER_CK"] = "1"
     env["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
     env["PYTORCH_HIP_ALLOC_CONF"] = "garbage_collection_threshold:0.8,max_split_size_mb:512"
     env["PYTHON_GIL"] = "0"
