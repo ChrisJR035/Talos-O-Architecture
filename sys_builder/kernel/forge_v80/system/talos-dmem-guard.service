@@ -1,0 +1,12 @@
+[Unit]
+Description=Talos-O Linux 7.3 dmem Cgroup VRAM Isolation Guard (GNOME 512MiB Floor / Cognitive Cap)
+After=systemd-user-sessions.service talos-npu-brainstem.service
+Wants=talos.slice
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/talos-dmem-guard.sh
+
+[Install]
+WantedBy=multi-user.target
