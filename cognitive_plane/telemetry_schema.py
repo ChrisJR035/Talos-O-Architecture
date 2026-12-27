@@ -4,7 +4,11 @@ Preserves legacy offsets 0..175 and Phase 3B eBPF telemetry (176..223) identical
 mapping the 32-byte NpuBrainstemOverlay union onto bytes 224..255 (certx_padding).
 """
 import ctypes
+import json
+import math
 import struct
+import sys
+from datetime import datetime, timezone
 
 NPU_ABI_MAGIC = 0x544C5332  # "TLS2"
 
@@ -106,3 +110,87 @@ def read_telemetry_seqlock(mm, max_retries: int = 32):
         if s1 == s2:
             return BiophysicalState.from_buffer_copy(raw), False
     return BiophysicalState.from_buffer_copy(mm[:256]), True
+
+
+DEFCON_LEVELS = {
+    1: "SURVIVAL_MOTOR_SEVERED",
+    2: "THERMAL_CRISIS",
+    3: "MECHANIC_NOMINAL",
+    4: "ELEVATED_EFFICIENCY",
+    5: "ARCHITECT_SURPLUS",
+}
+
+
+def emit_structured_log(level: str, subsystem: str, message: str, **kwargs) -> None:
+    """Unified, injection-safe JSON-lines logger for governance & cortex (Axioms 6 & 8)."""
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "level": str(level),
+        "subsystem": str(subsystem),
+        "message": str(message),
+    }
+    record.update(kwargs)
+    try:
+        line = json.dumps(record, default=str, separators=(",", ":"), allow_nan=False)
+    except Exception as exc:
+        fallback = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": "CRITICAL",
+            "subsystem": "LOGGER",
+            "message": "emit_structured_log serialization failure",
+            "orig_subsystem": str(subsystem),
+            "error": str(exc),
+        }
+        line = json.dumps(fallback, separators=(",", ":"), ensure_ascii=True)
+    try:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def read_biophysical_state_safe(mm, max_retries: int = 32):
+    """Strictly read-only 256B TLS2 seqlock reader (never mutates SHM from a reader).
+
+    Returns (state_or_None, torn: bool, abi_ok: bool).
+    """
+    if mm is None or len(mm) < 256:
+        return None, True, False
+    st, torn = read_telemetry_seqlock(mm, max_retries=max_retries)
+    if torn:
+        return None, True, False
+    abi_ok = (int(st.npu_ext.abi_magic) == NPU_ABI_MAGIC)
+    if not (0.0 <= float(st.kuramoto_r) <= 1.0) or math.isnan(float(st.kuramoto_r)):
+        return None, True, abi_ok
+    return st, False, abi_ok
+
+
+def verify_abi_against_talos_core(talos_core_mod) -> dict:
+    """Assert byte-for-byte parity between Python BiophysicalState and C++ talos_core.so."""
+    cpp_size = int(talos_core_mod.get_telemetry_size())
+    py_size = ctypes.sizeof(BiophysicalState)
+    assert cpp_size == 256 and py_size == 256, f"TLS2 size mismatch: cpp={cpp_size} py={py_size}"
+
+    cpp_offs = dict(talos_core_mod.get_telemetry_offsets())
+    checks = {
+        "sequence": BiophysicalState.sequence.offset,
+        "step_count": BiophysicalState.step_count.offset,
+        "thermal_state": BiophysicalState.thermal_state.offset,
+        "gradient_dvdt": BiophysicalState.gradient_dvdt.offset,
+        "satisfaction": BiophysicalState.satisfaction.offset,
+        "kuramoto_r": BiophysicalState.kuramoto_r.offset,
+        "entropy": BiophysicalState.entropy.offset,
+        "certx_drift_d": BiophysicalState.certx_drift_d.offset,
+        "t_cpu": BiophysicalState.t_cpu.offset,
+        "dT_dt": BiophysicalState.dT_dt.offset,
+        "gbnf_friction_index": BiophysicalState.gbnf_friction_index.offset,
+        "ebpf_psi_mem_some_us": BiophysicalState.ebpf_psi_mem_some_us.offset,
+        "ebpf_pkg_power_mw": BiophysicalState.ebpf_pkg_power_mw.offset,
+        "abi_magic": BiophysicalState.npu_ext.offset + NpuBrainstemOverlay.abi_magic.offset,
+    }
+    mismatches = {}
+    for field, py_off in checks.items():
+        if field in cpp_offs and int(cpp_offs[field]) != int(py_off):
+            mismatches[field] = (int(cpp_offs[field]), int(py_off))
+    assert not mismatches, f"TLS2 ABI offset drift (cpp, py): {mismatches}"
+    return {"size": py_size, "verified_fields": len(checks), "mismatches": 0}

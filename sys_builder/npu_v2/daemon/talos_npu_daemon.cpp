@@ -729,11 +729,30 @@ public:
                       ",\"prime_hdl\":" + std::to_string(prime_hdl));
             return true;
         } catch (const std::exception& e) {
-            munmap(mapped, static_cast<size_t>(st.st_size));
-            if (prime_hdl && accel_fd_ >= 0) {
-                struct drm_gem_close gc { .handle = prime_hdl, .pad = 0 };
-                (void)ioctl(accel_fd_, DRM_IOCTL_GEM_CLOSE, &gc);
+            // Wave 10 Fix: amdgpu PRIME dma-bufs map as VM_PFNMAP, which amdxdna userptr
+            // xrt::bo(device, mapped, ...) rejects with -EFAULT (err=-14). When kernel
+            // DRM_IOCTL_PRIME_FD_TO_HANDLE already imported prime_hdl > 0 cleanly, retain
+            // the zero-copy PRIME GEM handle + mmap directly without userptr re-pinning.
+            if (prime_hdl != 0) {
+                uint32_t hdr_magic = 0;
+                if (st.st_size >= static_cast<off_t>(sizeof(hdr_magic))) {
+                    std::memcpy(&hdr_magic, mapped, sizeof(hdr_magic));
+                }
+                slots_[idx].fd           = received_fd;
+                slots_[idx].gem_handle   = prime_hdl;
+                slots_[idx].mapped       = mapped;
+                slots_[idx].size         = static_cast<size_t>(st.st_size);
+                slots_[idx].last_used_ns = mono_now_ns();
+                slots_[idx].bo.reset();
+                active_dmabuf_slot_      = idx;
+                log_.emit("INFO", "dmabuf_bound",
+                          "\"mode\":\"prime_dmabuf_direct\",\"slot\":" + std::to_string(idx) +
+                          ",\"bytes\":" + std::to_string(st.st_size) +
+                          ",\"prime_hdl\":" + std::to_string(prime_hdl) +
+                          ",\"hdr_magic\":" + std::to_string(hdr_magic));
+                return true;
             }
+            munmap(mapped, static_cast<size_t>(st.st_size));
             close(received_fd);
             log_.emit("ERROR", "dmabuf_xrt_wrap_failed", std::string("\"what\":\"") + e.what() + "\"");
             return false;
