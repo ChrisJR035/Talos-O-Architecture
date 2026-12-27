@@ -637,6 +637,53 @@ class DaydreamDaemon(threading.Thread):
                     _perform_lora_consolidation(self.cortex, self)
                     # S4 CONSTITUTIONAL LAW: NEVER rebase self.ltn_ref.projector_frozen!
                 _perform_vicreg_alignment(self.ltn_ref, current_t_cpu, self, current_r=current_r, dE_dt_current=current_dE_dt)
+                _perform_cool_valley_trauma_extinction(self.ham_instance, self.ltn_ref, current_t_cpu, self)
+
+
+def _perform_cool_valley_trauma_extinction(
+    ham_instance,
+    ltn_ref,
+    t_cpu: float,
+    daemon_state,
+    min_t_die_c: float = 85.0,
+) -> Dict[str, int]:
+    """
+    Q-38 Cool-Valley Counterfactual Trauma Extinction (strictly T_die < 55.0C):
+    Replays non-Tier-0 scars encoded under thermal stress (>= 85C) through Wave 12.1 12D
+    floor validation (min_i >= 0.55) and decrements confirmed benign thermal artifacts via
+    purge_resolved_trauma(), leaving immutable Tier-0/1 safety scars 100% intact.
+    """
+    stats = {"evaluated": 0, "extinguished": 0, "retained": 0}
+    if ham_instance is None or ltn_ref is None:
+        return stats
+    if float(t_cpu) >= COOL_VALLEY_TEMP_C or daemon_state._update_thermal_lockout(t_cpu):
+        return stats
+    if not hasattr(ham_instance, "get_extinction_candidates"):
+        return stats
+
+    candidates = ham_instance.get_extinction_candidates(min_t_die_c=min_t_die_c)
+    for cand in candidates:
+        stats["evaluated"] += 1
+        vec = np.asarray(cand["latent_vector"], dtype=np.float32).reshape(-1)
+        if vec.shape != (ltn_ref.latent_dim,) or not np.all(np.isfinite(vec)):
+            stats["retained"] += 1
+            continue
+        try:
+            with ltn_ref.lock:
+                perc, _, _, _ = ltn_ref._compute_perception(vec, t_cpu=45.0, is_critical=False)
+            min_v = float(np.min(perc))
+            if min_v >= 0.55:
+                if ham_instance.purge_resolved_trauma(vec):
+                    stats["extinguished"] += 1
+                    emit_log("INFO", "DREAM_EXTINCTION", "Extinguished benign thermal-stress trauma artifact (Q-38)", engram_hash=cand["engram_hash"], min_v=round(min_v, 4))
+                else:
+                    stats["retained"] += 1
+            else:
+                stats["retained"] += 1
+        except Exception as exc:
+            stats["retained"] += 1
+            emit_log("WARNING", "DREAM_EXTINCTION", "Counterfactual trauma evaluation skipped", error=str(exc))
+    return stats
 
 
 def _perform_vicreg_alignment(

@@ -30,8 +30,19 @@ DIM_COMPLEX = DIM_HYPER // 2  # 5120 complex64 modes
 DIM_LATENT = 1024
 SHADOW_BUFFER_MAXLEN = 1024
 SHADOW_BUFFER_TTL_NS = 60_000_000_000  # 60 s retention cap (A03xV07)
+DEFERRAL_RING_MAXLEN = 256             # Q-32: 256 x 4 KiB FP16 concept/value pairs == 1.00 MiB exact cap
+DEFERRAL_COMMIT_TEMP_C = 80.0          # Q-32: drain benign deferred engrams once T_die <= 80.0C
+TRAUMA_SIDECAR_MAXLEN = 512            # Q-38: bounded provenance sidecar for cool-valley extinction
 HRR_REM_SNR_WARN_DB = 16.14            # N ~ 250 items (99.7% recall)
 HRR_REM_SNR_TRIGGER_DB = 15.60         # N ~ 280 items (ahead of N ~ 340 cliff)
+
+
+class InteroceptiveProvenance:
+    """Two-Channel Interoceptive Calculus causal tags (Wave 14F / Q-32)."""
+    METABOLIC_PACING = "METABOLIC_PACING"
+    EPISTEMIC_FRACTURE = "EPISTEMIC_FRACTURE"
+    CONSTITUTIONAL_BREACH = "CONSTITUTIONAL_BREACH"
+    VALID = frozenset({METABOLIC_PACING, EPISTEMIC_FRACTURE, CONSTITUTIONAL_BREACH})
 
 
 class _ReadOnlyTLS2Telemetry:
@@ -145,7 +156,10 @@ class HolographicAssociativeMemory:
             "rem_aborted": 0,
             "shadow_expired": 0,
             "aletheia_committed": 0,
+            "aletheia_deferred": 0,
             "aletheia_rejected": 0,
+            "metabolic_trauma_blocked": 0,
+            "tier0_purge_blocked": 0,
         }
 
         # Unitary Complex Manifold working trace (40 KiB) + P0-3/Q-50 40 KiB 4-bit Counting SBC Trauma Filter
@@ -156,6 +170,9 @@ class HolographicAssociativeMemory:
         self.trauma_registry = np.zeros((self.trauma_sbc_blocks * self.trauma_sbc_slots) // 2, dtype=np.uint8)
         self.trauma_active_count = 0
         self._trauma_proj = np.random.default_rng(0x54524155).standard_normal((DIM_LATENT, self.trauma_sbc_blocks * 16)).astype(np.float32)
+        # Q-32 <= 1.00 MiB cool-down deferral ring & Q-38 trauma provenance sidecar
+        self.thermal_deferral_ring: collections.deque = collections.deque(maxlen=DEFERRAL_RING_MAXLEN)
+        self.trauma_sidecar: collections.OrderedDict = collections.OrderedDict()
 
         # Thermodynamic constants
         self.gamma_opt = 0.999
@@ -504,6 +521,8 @@ class HolographicAssociativeMemory:
 
             self.shadow_buffer.append({
                 "fractal_node": fractal_node,
+                "concept_fp16": concept_v.astype(np.float16),
+                "value_fp16": npu_v.astype(np.float16),
                 "step_admitted": self.cognitive_step_clock,
                 "admitted_ns": time.monotonic_ns(),
                 "t_cpu": float(t_cpu),
@@ -515,23 +534,73 @@ class HolographicAssociativeMemory:
             self.metrics["remember_accepted"] += 1
             return True
 
-    def verify_aletheia(self, posix_exit_code: int, thermal_stable: bool, causal_hash: Optional[str] = None) -> int:
+    def _commit_fractal_node_unlocked(self, fractal_node: np.ndarray, dT_dt: float):
+        gamma_t = min(0.999, max(0.1, self.gamma_opt * math.exp(-self.beta * max(0.0, float(dT_dt)))))
+        lambda_decay = 0.995
+        proposed = (np.float32(lambda_decay * gamma_t) * self.trace) + fractal_node
+        proposed = self.normalize(proposed, track_energy=True)
+        if float(np.std(proposed)) < 1e-6:
+            frac = (
+                self.rng.standard_normal(self.dim_complex)
+                + 1j * self.rng.standard_normal(self.dim_complex)
+            ).astype(np.complex64) * np.float32(0.05)
+            self.trace = self.normalize(proposed + frac, track_energy=True)
+        else:
+            self.trace = proposed
+        self.episodic_count += 1
+        self.metrics["aletheia_committed"] += 1
+
+    def drain_deferred_engrams(self, t_cpu: float = 70.0) -> int:
+        """Q-32: Lift and commit deferred benign 1024-D latents once T_die <= 80.0C."""
+        if float(t_cpu) > DEFERRAL_COMMIT_TEMP_C:
+            return 0
+        drained = 0
+        with self._lock:
+            while self.thermal_deferral_ring:
+                item = self.thermal_deferral_ring.popleft()
+                c_v = item["concept_fp16"].astype(np.float32)
+                v_v = item["value_fp16"].astype(np.float32)
+                h_c = self._project_to_hypercomplex(c_v)
+                h_v = self._project_to_hypercomplex(v_v)
+                bound_pair = self.bind(h_c, h_v, float(t_cpu), 0.0)
+                if not item.get("is_physical", True):
+                    watermark = np.complex64(math.cos(math.pi / 4.0) + 1j * math.sin(math.pi / 4.0))
+                    bound_pair = self.normalize(bound_pair * watermark)
+                fractal_node = self._epoch_rotate(bound_pair, self.epoch_vector)
+                self._commit_fractal_node_unlocked(fractal_node, 0.0)
+                drained += 1
+        if drained > 0:
+            emit_log("INFO", "ALETHEIA_DEFER", "Committed cool-down deferred engrams", count=drained, t_cpu=round(float(t_cpu), 2))
+        return drained
+
+    def deferral_ring_bytes(self) -> int:
+        """Exact byte residency of Q-32 thermal_deferral_ring (strictly <= 1.00 MiB)."""
+        with self._lock:
+            return sum(int(it["concept_fp16"].nbytes + it["value_fp16"].nbytes) for it in self.thermal_deferral_ring)
+
+    def verify_aletheia(
+        self,
+        posix_exit_code: int,
+        thermal_stable: bool,
+        causal_hash: Optional[str] = None,
+        t_cpu: Optional[float] = None,
+    ) -> int:
         """
-        Drain all matured or causal-hash-matched engrams from shadow_buffer (A03xV07 / A06xV01).
-        Drops expired (>60s TTL) and failed engrams immediately with zero pow*0 compute theater.
+        Drain matured shadow engrams (A03xV07 / A06xV01 / Q-32):
+        - Valid posix_exit_code == 0 engrams encountering hot silicon (not thermal_stable)
+          are deferred into the <= 1.00 MiB cool-down ring instead of discarded.
+        - Once silicon cools (thermal_stable and T_die <= 80.0C), deferred engrams commit cleanly.
         """
         committed = 0
         with self._lock:
             self.cognitive_step_clock += 1
             now_ns = time.monotonic_ns()
 
-            # 1. Evict TTL-expired entries from head
             while self.shadow_buffer and (now_ns - self.shadow_buffer[0]["admitted_ns"]) > SHADOW_BUFFER_TTL_NS:
                 expired = self.shadow_buffer.popleft()
                 self.metrics["shadow_expired"] += 1
                 emit_log("WARNING", "ALETHEIA", "Expired unverified shadow engram (>60s TTL)", step=expired["step_admitted"])
 
-            # 2. Collect all matured entries (Step-0 genesis OR age >= 500 OR matching causal_hash)
             to_process = []
             remaining = collections.deque(maxlen=SHADOW_BUFFER_MAXLEN)
             for item in self.shadow_buffer:
@@ -545,23 +614,19 @@ class HolographicAssociativeMemory:
 
             for engram in to_process:
                 if posix_exit_code == 0 and thermal_stable:
-                    gamma_t = min(0.999, max(0.1, self.gamma_opt * math.exp(-self.beta * max(0.0, engram["dT_dt"]))))
-                    lambda_decay = 0.995
-                    proposed = (np.float32(lambda_decay * gamma_t) * self.trace) + engram["fractal_node"]
-                    proposed = self.normalize(proposed, track_energy=True)
-                    if float(np.std(proposed)) < 1e-6:
-                        frac = (
-                            self.rng.standard_normal(self.dim_complex)
-                            + 1j * self.rng.standard_normal(self.dim_complex)
-                        ).astype(np.complex64) * np.float32(0.05)
-                        self.trace = self.normalize(proposed + frac, track_energy=True)
-                    else:
-                        self.trace = proposed
-                    self.episodic_count += 1
-                    self.metrics["aletheia_committed"] += 1
+                    self._commit_fractal_node_unlocked(engram["fractal_node"], engram["dT_dt"])
                     committed += 1
+                elif posix_exit_code == 0 and (not thermal_stable):
+                    # Q-32: Benign engram under METABOLIC_PACING -> defer into <= 1.00 MiB ring
+                    self.thermal_deferral_ring.append({
+                        "concept_fp16": engram["concept_fp16"],
+                        "value_fp16": engram["value_fp16"],
+                        "is_physical": engram.get("is_physical", True),
+                        "causal_hash": engram.get("causal_hash"),
+                    })
+                    self.metrics["aletheia_deferred"] += 1
+                    emit_log("INFO", "ALETHEIA_DEFER", "Deferred benign engram under metabolic pacing", pending=len(self.thermal_deferral_ring))
                 else:
-                    # Immediate rejection (zero wasted pow*0 compute theater, A06xV01)
                     self.metrics["aletheia_rejected"] += 1
                     emit_log(
                         "WARNING",
@@ -571,6 +636,9 @@ class HolographicAssociativeMemory:
                         thermal_stable=bool(thermal_stable),
                         causal_hash=engram.get("causal_hash"),
                     )
+
+        if thermal_stable and (t_cpu is None or float(t_cpu) <= DEFERRAL_COMMIT_TEMP_C):
+            committed += self.drain_deferred_engrams(t_cpu=float(t_cpu) if t_cpu is not None else 70.0)
         return committed
 
     def purge_false_engram(self, concept_latent: np.ndarray, value_latent: Optional[np.ndarray] = None) -> bool:
@@ -633,9 +701,27 @@ class HolographicAssociativeMemory:
             nxt = max(0, min(15, cur + delta))
             self.trauma_registry[b_idx] = (byte_val & 0xF0) | nxt
 
-    def encode_trauma(self, failed_latent: np.ndarray, t_cpu: float, dT_dt: float):
-        """P0-3 / Q-50: Encode trauma into 40 KiB 4-bit Counting SBC Filter (zero older-scar amnesia)."""
+    def encode_trauma(
+        self,
+        failed_latent: np.ndarray,
+        t_cpu: float,
+        dT_dt: float,
+        provenance: str = InteroceptiveProvenance.EPISTEMIC_FRACTURE,
+        immutable_tier0: bool = False,
+    ) -> bool:
+        """
+        P0-3 / Q-32 / Q-38 / Q-50:
+        - Hard-blocks METABOLIC_PACING transients from polluting trauma_registry (anti-agoraphobia).
+        - Encodes genuine EPISTEMIC_FRACTURE / CONSTITUTIONAL_BREACH into 40 KiB 4-bit Counting SBC
+          with a provenance sidecar forbidding purge of immutable Tier-0/1 safety scars.
+        """
         with self._lock:
+            prov = str(provenance) if str(provenance) in InteroceptiveProvenance.VALID else InteroceptiveProvenance.EPISTEMIC_FRACTURE
+            if prov == InteroceptiveProvenance.METABOLIC_PACING:
+                self.metrics["metabolic_trauma_blocked"] += 1
+                emit_log("INFO", "HAM_TRAUMA", "Blocked METABOLIC_PACING event from trauma_registry (Q-32)", t_die=round(float(t_cpu), 2))
+                return False
+
             self.metrics["trauma_events"] += 1
             failed_v = self._validate_latent("failed_latent", failed_latent)
             block_slots = self._trauma_sbc_indices(failed_v)
@@ -643,7 +729,43 @@ class HolographicAssociativeMemory:
                 self._add_4bit_counter(b * self.trauma_sbc_slots + int(s), +1)
             self.trauma_active_count += 1
             self.episodic_count += 1
-            emit_log("CRITICAL", "HAM_TRAUMA", "Trauma engram encoded into 40 KiB 4-bit Counting SBC", t_die=round(float(t_cpu), 2), active_count=self.trauma_active_count)
+
+            is_tier0 = bool(immutable_tier0) or (prov == InteroceptiveProvenance.CONSTITUTIONAL_BREACH)
+            engram_hash = hashlib.sha256(failed_v.tobytes()).hexdigest()[:16]
+            self.trauma_sidecar[engram_hash] = {
+                "engram_hash": engram_hash,
+                "t_die_at_encoding": float(t_cpu),
+                "provenance_class": prov,
+                "immutable_tier0_flag": is_tier0,
+                "latent_fp16": failed_v.astype(np.float16),
+            }
+            while len(self.trauma_sidecar) > TRAUMA_SIDECAR_MAXLEN:
+                self.trauma_sidecar.popitem(last=False)
+
+            emit_log(
+                "CRITICAL",
+                "HAM_TRAUMA",
+                "Trauma engram encoded into 40 KiB 4-bit Counting SBC",
+                t_die=round(float(t_cpu), 2),
+                provenance=prov,
+                immutable_tier0=is_tier0,
+                active_count=self.trauma_active_count,
+            )
+            return True
+
+    def get_extinction_candidates(self, min_t_die_c: float = 85.0) -> List[Dict[str, Any]]:
+        """Q-38: Return non-Tier-0 thermal-stress scars eligible for cool-valley counterfactual replay."""
+        with self._lock:
+            return [
+                {
+                    "engram_hash": rec["engram_hash"],
+                    "t_die_at_encoding": rec["t_die_at_encoding"],
+                    "provenance_class": rec["provenance_class"],
+                    "latent_vector": rec["latent_fp16"].astype(np.float32),
+                }
+                for rec in self.trauma_sidecar.values()
+                if (not rec["immutable_tier0_flag"]) and (rec["t_die_at_encoding"] >= float(min_t_die_c))
+            ]
 
     def retrieve_trauma_similarity(self, query_latent: np.ndarray) -> float:
         """
@@ -663,18 +785,28 @@ class HolographicAssociativeMemory:
             sim_corr = (raw_overlap - p_fill) / denom
             return float(max(0.0, min(1.0, sim_corr)))
 
-    def purge_resolved_trauma(self, resolved_latent: np.ndarray) -> bool:
-        """Exact 4-bit counter decrement for resolved trauma (preserves all other K-1 scars 100%)."""
+    def purge_resolved_trauma(self, resolved_latent: np.ndarray, force_tier0: bool = False) -> bool:
+        """
+        Exact 4-bit counter decrement for resolved trauma (Q-38 / Q-50).
+        Refuses to purge scars marked immutable_tier0_flag == True unless force_tier0 is explicitly set.
+        """
         with self._lock:
             if self.trauma_active_count <= 0:
                 return False
             res_v = self._validate_latent("resolved_latent", resolved_latent)
+            engram_hash = hashlib.sha256(res_v.tobytes()).hexdigest()[:16]
+            sidecar_rec = self.trauma_sidecar.get(engram_hash)
+            if sidecar_rec is not None and sidecar_rec.get("immutable_tier0_flag", False) and not force_tier0:
+                self.metrics["tier0_purge_blocked"] += 1
+                emit_log("CRITICAL", "HAM_TRAUMA", "Blocked extinction of immutable Tier-0/1 safety scar (Q-38)", engram_hash=engram_hash)
+                return False
             block_slots = self._trauma_sbc_indices(res_v)
             if not all(self._get_4bit_counter(b * self.trauma_sbc_slots + int(s)) > 0 for b, s in enumerate(block_slots)):
                 return False
             for b, s in enumerate(block_slots):
                 self._add_4bit_counter(b * self.trauma_sbc_slots + int(s), -1)
             self.trauma_active_count = max(0, self.trauma_active_count - 1)
+            self.trauma_sidecar.pop(engram_hash, None)
             self.metrics["trauma_purges"] += 1
             return True
 

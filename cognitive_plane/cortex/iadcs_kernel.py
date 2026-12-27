@@ -431,6 +431,7 @@ class CERTX_Physics:
         self.R_sa = 0.5
         self.T_core = self.T_ambient
         self.T_shell = self.T_ambient
+        self.dT_shell_dt = 0.0
 
         self.allostatic_mediator = 0.0
         self.allostatic_load = 0.0
@@ -469,10 +470,11 @@ class CERTX_Physics:
         dt = float(max(0.001, min(1.0, dt)))
         self.T_core = float(t_cpu)
 
-        # 2-state core-shell update
+        # 2-state core-shell update (Q-37 tracks dT_shell_dt for post-quiescence shell clearance)
         heat_flux_cs = (self.T_core - self.T_shell) / self.R_cs
         heat_flux_sa = (self.T_shell - self.T_ambient) / self.R_sa
-        self.T_shell += ((heat_flux_cs - heat_flux_sa) / self.C_shell) * dt
+        self.dT_shell_dt = (heat_flux_cs - heat_flux_sa) / self.C_shell
+        self.T_shell += self.dT_shell_dt * dt
 
         # Arrhenius thermal wear model (E_a = 0.7 eV, T_ref = 105C, A10xV02)
         t_k = max(273.15, self.T_core + 273.15)
@@ -623,6 +625,11 @@ class IADCS_Engine:
         self.control_signals = {"mu_1": 0.0, "mu_2": 0.0, "mu_3": 0.0}
         self.last_phase_reset_step = -450
         self.is_quiescent_heat_shock = False
+        # Wave 14F Stage 0 (Q-33 Pardo right-censoring + Q-35 Pearl SCM counterfactual heat)
+        self._p_bg_est_w = 15.35
+        self._last_delta_t_causal_c = 0.0
+        self.right_censored_lockouts = 0
+        self.controllability_log_odds = math.log(0.85 / 0.15)
 
         self.tls2_reader = _ReadOnlyTLS2Reader(shm_path=tls2_shm_path)
         self._ingress_path = str(ingress_shm_path)
@@ -1002,13 +1009,28 @@ class IADCS_Engine:
         if HAS_CORE and torch.cuda.is_available():
             torch.cuda.current_stream().synchronize()
 
+        # Q-35: Online Pearl SCM counterfactual incremental temperature Delta T_causal
+        self._last_delta_t_causal_c = self.compute_causal_delta_t(
+            raw_power, dt, is_idle=(user_input is None and phase == "COMPRESSION")
+        )
+
         if self.ham is not None:
             if sat < 0.20 and self.physics.r_kura < 0.30:
-                self.ham.encode_trauma(self.latent_store.snapshot(), t_cpu, dT_dt_c)
+                prov = self.classify_interoceptive_provenance(t_cpu, self.is_quiescent_heat_shock, sat, self.physics.r_kura)
+                if prov == "METABOLIC_PACING":
+                    self.record_right_censored_stop(t_cpu=t_cpu, reason="metabolic_transient")
+                else:
+                    self.ham.encode_trauma(
+                        self.latent_store.snapshot(),
+                        t_cpu,
+                        dT_dt_c,
+                        provenance=prov,
+                        immutable_tier0=(prov == "CONSTITUTIONAL_BREACH"),
+                    )
             elif (triadic_value * sat) > 0.35 or (self.step_count % 10 == 0 and phase == "COMPRESSION"):
                 z_mem = self.latent_store.snapshot()
                 self.ham.remember(z_mem, z_mem, t_cpu, dT_dt_c)
-            self.ham.verify_aletheia(0 if self.physics.r_kura >= 0.15 else 1, t_cpu < 85.0)
+            self.ham.verify_aletheia(0 if self.physics.r_kura >= 0.15 else 1, t_cpu < 85.0, t_cpu=t_cpu)
 
         # Non-degenerate complexity proxy using pre_norm_energy + log(R_eff) (A09xV01)
         pre_e = float(getattr(self.ham, "pre_norm_energy", 0.0)) if self.ham else 0.0
@@ -1091,16 +1113,79 @@ class IADCS_Engine:
         self.latent_store.replace(safe_z, reason="aletheic_safe_harbor_reseed")
         self.execute_phase_reset()
 
-    def should_enforce_heat_shock_quiescence(self, t_cpu: float, hw_state: str = "NORMAL") -> bool:
+    def compute_causal_delta_t(self, pkg_power_w: float, dt: float, is_idle: bool = False) -> float:
         """
-        Strict Zero-GPU-Dispatch Quiescence at >= 90.0C with 84.0C Schmitt release (A10xV00).
-        Abolishes FEVER_ALLOWED GPU forward dispatches under heat shock.
+        Q-35 Online Pearl SCM Counterfactual Attribution (do(P_thought = 0)):
+            Delta T_causal = max(0, P_pkg - P_bg_hat) / C_core * dt
+        Isolates V1 Efficiency / self-evaluation from exogenous background CPU loads in ~1 us.
+        """
+        p_w = max(0.0, float(pkg_power_w)) if math.isfinite(pkg_power_w) else 0.0
+        dt_clamped = max(0.001, min(1.0, float(dt)))
+        if is_idle:
+            self._p_bg_est_w = (0.95 * self._p_bg_est_w) + (0.05 * p_w)
+        p_thought = max(0.0, p_w - self._p_bg_est_w)
+        return float((p_thought / max(1.0, self.physics.C_core)) * dt_clamped)
+
+    @staticmethod
+    def classify_interoceptive_provenance(
+        t_cpu: float,
+        is_quiescent: bool,
+        sat: float,
+        r_kura: float,
+        constitutional_breach: bool = False,
+    ) -> str:
+        """Q-32 Two-Channel Interoceptive Calculus classifier."""
+        if constitutional_breach:
+            return "CONSTITUTIONAL_BREACH"
+        if is_quiescent or float(t_cpu) >= 85.0:
+            return "METABOLIC_PACING"
+        return "EPISTEMIC_FRACTURE"
+
+    def record_right_censored_stop(self, t_cpu: float, reason: str = "exogenous_thermal_lockout") -> float:
+        """
+        Q-33 Pardo et al. (2018) Partial-Episode Bootstrapping / Right-Censoring:
+        Exogenous thermal lockouts/quiescence halts NEVER apply terminal zero-reward penalties
+        or negative log-likelihood updates to controllability_log_odds (prevents learned helplessness).
+        """
+        self.right_censored_lockouts += 1
+        self.frustration_integral *= 0.85
+        p_ctrl = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, self.controllability_log_odds))))
+        emit_log(
+            "INFO",
+            "IADCS_CENSOR",
+            "Right-censored exogenous thermal stop (controllability preserved)",
+            reason=reason,
+            t_cpu=round(float(t_cpu), 2),
+            p_ctrl=round(p_ctrl, 4),
+            censored_total=self.right_censored_lockouts,
+        )
+        return p_ctrl
+
+    def should_enforce_heat_shock_quiescence(
+        self,
+        t_cpu: float,
+        hw_state: str = "NORMAL",
+        t_shell: Optional[float] = None,
+        dT_shell_dt: Optional[float] = None,
+    ) -> bool:
+        """
+        Strict Zero-GPU-Dispatch Quiescence at >= 90.0C with Q-37 shell-clearance release:
+        Releases ONLY when T_core <= 84.0C AND (T_shell <= 73.0C OR dT_shell_dt < -0.05 C/s),
+        while decaying frustration_integral to prevent 5.12s manic sawtoothing.
         """
         if hw_state == "THERMAL_THROTTLE" or float(t_cpu) >= HEAT_SHOCK_TEMP_C:
+            if not self.is_quiescent_heat_shock:
+                self.record_right_censored_stop(t_cpu=float(t_cpu), reason="heat_shock_quiescence")
             self.is_quiescent_heat_shock = True
+            self.frustration_integral *= 0.85
             return True
-        if self.is_quiescent_heat_shock and float(t_cpu) <= HEAT_RECOVERY_TEMP_C:
-            self.is_quiescent_heat_shock = False
+        if self.is_quiescent_heat_shock:
+            self.frustration_integral *= 0.85
+            sh_t = float(self.physics.T_shell) if t_shell is None else float(t_shell)
+            sh_dt = float(self.physics.dT_shell_dt) if dT_shell_dt is None else float(dT_shell_dt)
+            shell_clear = (sh_t <= 73.0) or (sh_dt < -0.05)
+            if float(t_cpu) <= HEAT_RECOVERY_TEMP_C and shell_clear:
+                self.is_quiescent_heat_shock = False
         return bool(self.is_quiescent_heat_shock)
 
     def start_loop(self):
