@@ -71,13 +71,26 @@ class WatchdogSnapshot:
     parasitic_spin: bool = False
 
 
+_LAST_ABI_REJECT_TS = 0.0
+
+
 def read_biophysical_state_seqlock(shm_buf) -> Optional[BiophysicalState]:
     """
-    Strictly read-only 256B TLS2 seqlock reader (Matrix A03xV03, A06xV02).
-    Never mutates shared memory from a reader thread.
+    Strictly read-only 256B TLS2 seqlock reader (Matrix A03xV03, A06xV02, Wave 14A).
+    Never mutates shared memory from a reader thread; rejects forged/invalid ABI magic.
     """
-    state, torn, _abi_ok = read_biophysical_state_safe(shm_buf, max_retries=64)
-    if torn or state is None:
+    global _LAST_ABI_REJECT_TS
+    state, torn, abi_ok = read_biophysical_state_safe(shm_buf, max_retries=64)
+    if torn or (not abi_ok) or state is None:
+        if (not torn) and (not abi_ok):
+            now = time.monotonic()
+            if (now - _LAST_ABI_REJECT_TS) >= 5.0:
+                _LAST_ABI_REJECT_TS = now
+                emit_log(
+                    "CRITICAL",
+                    "CERBERUS_TLS2",
+                    "Rejected BiophysicalState frame: invalid TLS2 ABI magic or out-of-range fields.",
+                )
         return None
     return state
 

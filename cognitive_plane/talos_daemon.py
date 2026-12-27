@@ -234,11 +234,21 @@ def resolve_allowed_uids():
         valid_uids.add(operator_uid)
     return valid_uids
 
-# [FIX: ABI DRIFT - SOURCE FROM IADCS KERNEL]
-try:
-    from cortex.iadcs_kernel import BiophysicalState
-except ImportError:
-    raise RuntimeError("[FATAL] talos_daemon requires BiophysicalState from cortex.iadcs_kernel.")
+# [WAVE 14A: CANONICAL 256B TLS2 ABI & LEAST-PRIVILEGE SHM HELPER]
+WAVE14A_SHM_HARDENED = True
+from telemetry_schema import BiophysicalState, NPU_ABI_MAGIC, read_biophysical_state_safe
+
+
+def _harden_shm_permissions(shm_name: str, mode: int = 0o640) -> None:
+    """Align SHM owner to service user when root and lock permissions to least-privilege mode."""
+    shm_path = f"/dev/shm/{shm_name}"
+    if os.geteuid() == 0:
+        try:
+            pw = pwd.getpwnam(os.environ.get("TALOS_USER", "croudabush"))
+            os.chown(shm_path, pw.pw_uid, pw.pw_gid)
+        except KeyError:
+            pass
+    os.chmod(shm_path, mode)
 
 def unregister_shared_memory_from_tracker(shm):
     """[FIX: RESOURCE TRACKER VULNERABILITY] Safely bypasses aggressive OS unlink behavior without failing the boot loop."""
@@ -340,45 +350,24 @@ class NerveCenter(threading.Thread):
         self.MAX_NONCES = 4096
 
     def _read_seqlock_telemetry(self):
-        """Read telemetry through seqlock without accepting torn writes."""
+        """Strictly read-only 256B TLS2 seqlock reader (Wave 14A: enforces abi_ok, never mutates SHM)."""
         if not self.shm_telemetry:
             return None
 
-        struct_size = ctypes.sizeof(BiophysicalState)
-        max_retries = 100
+        snap, torn, abi_ok = read_biophysical_state_safe(self.shm_telemetry.buf, max_retries=64)
+        if torn or (not abi_ok) or snap is None:
+            if (not torn) and (not abi_ok):
+                emit_log("CRITICAL", "TELEMETRY", "NerveCenter rejected frame: invalid TLS2 ABI magic or range.")
+            else:
+                emit_log("WARNING", "TELEMETRY", "Seqlock max retries exceeded. Torn read avoided.")
+            return None
 
-        for _ in range(max_retries):
-            seq1 = int.from_bytes(self.shm_telemetry.buf[:8], byteorder="little")
-            if seq1 % 2 != 0:
-                # [FIX: YIELD THREAD QUANTUM] Prevent instant spin-out during concurrent writes
-                time.sleep(0.001) 
-                continue
-
-            raw_data = bytearray(self.shm_telemetry.buf[:struct_size])
-            seq2 = int.from_bytes(self.shm_telemetry.buf[:8], byteorder="little")
-
-            if seq1 == seq2:
-                snap = BiophysicalState.from_buffer_copy(raw_data)
-
-                now = time.monotonic()
-                self.last_telemetry_ok = now
-
-                if self.last_step_count is None or snap.step_count > self.last_step_count:
-                    self.last_step_count = snap.step_count
-                    self.last_step_advance = now
-
-                return snap
-
-        # [PHASE 3.5 FIX: THALAMIC SEQLOCK BREAKER]
-        # If we exhausted max_retries without returning, the C++ writer died holding the lock.
-        # Autopoietically heal the memory block by forcing the sequence to an EVEN number.
-        dead_seq = int.from_bytes(self.shm_telemetry.buf[:8], byteorder="little")
-        if dead_seq % 2 != 0:
-            self.shm_telemetry.buf[:8] = (dead_seq + 1).to_bytes(8, byteorder="little")
-            emit_log("CRITICAL", "SEQLOCK", "NerveCenter broke stalled Sequence Lock to prevent Thalamic ischemia.")
-
-        emit_log("WARNING", "TELEMETRY", "Seqlock max retries exceeded. Torn read avoided.")
-        return None
+        now = time.monotonic()
+        self.last_telemetry_ok = now
+        if self.last_step_count is None or snap.step_count > self.last_step_count:
+            self.last_step_count = snap.step_count
+            self.last_step_advance = now
+        return snap
 
     def run(self):
         import asyncio
@@ -976,6 +965,8 @@ if __name__ == "__main__":
         # Python's memoryview cannot be cast directly to c_void_p for memset. 
         # We use native slice assignment to inject a null-byte array of exact structural length.
         master_shm.buf[:struct_size] = b'\x00' * struct_size
+        if struct_size >= 256:
+            master_shm.buf[252:256] = struct.pack('<I', NPU_ABI_MAGIC)
         
         # [PHASE 28 FIX: SHM PRIVILEGE HANDOFF]
         # Because systemd boots this script as root, the newly forged SHM block 
@@ -983,7 +974,7 @@ if __name__ == "__main__":
         # BEFORE SpriteKerberos drops the daemon's privileges to 'croudabush', otherwise 
         # the IADCS_Engine will hit Errno 13 and violently fracture the core loop.
         try:
-            os.chmod(f"/dev/shm/{TELEMETRY_SHM_NAME}", 0o666)
+            _harden_shm_permissions(TELEMETRY_SHM_NAME, 0o640)
         except OSError as e:
             emit_log("CRITICAL", "BOOTSTRAP", f"Failed to align SHM permissions for privilege handoff: {e}")
             
@@ -995,7 +986,7 @@ if __name__ == "__main__":
         phase_shm = shared_memory.SharedMemory(name="talos_phase_flag", create=True, size=1, track=False)
         phase_shm.buf[0] = 0 # Default to Prompt Processing (PP)
         try:
-            os.chmod(f"/dev/shm/talos_phase_flag", 0o666)
+            _harden_shm_permissions("talos_phase_flag", 0o640)
         except OSError as e:
             emit_log("WARNING", "BOOTSTRAP", f"Failed to align Phase SHM permissions: {e}")
 
@@ -1013,7 +1004,7 @@ if __name__ == "__main__":
             flag_shm.buf[0] = 1 # Initialize to Green/Open state
             unregister_shared_memory_from_tracker(flag_shm) # Prevents Python from nuking it
             try:
-                os.chmod(f"/dev/shm/{flag_name}", 0o666) # Essential for unprivileged Motor Cortex access
+                _harden_shm_permissions(flag_name, 0o640) # Essential for unprivileged Motor Cortex access
             except OSError as e:
                 emit_log("WARNING", "BOOTSTRAP", f"Failed to align permissions for {flag_name}: {e}")
             epistemic_shms.append(flag_shm)

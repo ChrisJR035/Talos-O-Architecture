@@ -18,10 +18,7 @@ from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 import numpy as np
 
-try:
-    import posix_ipc
-except ImportError:
-    posix_ipc = None
+import fcntl  # Wave 14A: pure-stdlib kernel-auto-released flock (keeps PEP 703 GIL_ENABLED=False)
 
 WAVE13_EMBODIMENT_HARDENED = True
 
@@ -813,13 +810,16 @@ class EmbodimentLattice:
             emit_log("CRITICAL", "BODY", f"Model manifest validation failed: {exc}")
             raise RuntimeError(f"Halting. Unverified model manifest: {exc}") from exc
 
-        self.in_utero_sem = None
-        if posix_ipc:
-            try:
-                self.in_utero_sem = posix_ipc.Semaphore("/IN_UTERO", flags=posix_ipc.O_CREAT, initial_value=0)
-                emit_log("INFO", "BODY", "/IN_UTERO Semaphore Acquired.")
-            except Exception as exc:
-                self.faults.record("BODY", "in_utero_sem_create", exc, level="ERROR")
+        self.in_utero_lock_fd = None
+        try:
+            in_utero_dir = _resolve_private_monologue_fifo().parent
+            lock_path = in_utero_dir / "in_utero.lock"
+            fd_lock = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fcntl.flock(fd_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.in_utero_lock_fd = fd_lock
+            emit_log("INFO", "BODY", "Crash-safe /IN_UTERO flock acquired (auto-released on SIGKILL).", path=str(lock_path))
+        except Exception as exc:
+            self.faults.record("BODY", "in_utero_flock_create", exc, level="WARNING")
 
         max_ctx = 8192
         try:
@@ -879,7 +879,7 @@ class EmbodimentLattice:
         if len(self.codebook) == 0:
             raise RuntimeError("FATAL: Codebook is empty. The embeddings backend has collapsed.")
 
-        if self.in_utero_sem:
+        if self.in_utero_lock_fd is not None:
             emit_log("INFO", "BODY", "Matrices crystallized. Awaiting Substrate Homeostasis (< 55.0C)...")
             deadline = time.monotonic() + 180.0
             t_die = 90.0
@@ -892,10 +892,12 @@ class EmbodimentLattice:
             if t_die >= 55.0:
                 emit_log("WARNING", "BODY", f"Homeostasis wait timed out at {t_die:.1f}C. Proceeding under thermal stress.")
             try:
-                self.in_utero_sem.release()
-                self.in_utero_sem.close()
+                fcntl.flock(self.in_utero_lock_fd, fcntl.LOCK_UN)
+                os.close(self.in_utero_lock_fd)
             except Exception as exc:
-                self.faults.record("BODY", "in_utero_sem_release", exc)
+                self.faults.record("BODY", "in_utero_flock_release", exc)
+            finally:
+                self.in_utero_lock_fd = None
 
     @property
     def toolbelt(self) -> Optional[ToolExecutor]:

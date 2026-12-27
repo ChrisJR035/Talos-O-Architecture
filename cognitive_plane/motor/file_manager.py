@@ -310,9 +310,26 @@ class SafeLoader:
             # [PHASE 6.1 FIX: CONTINUOUS-TIME MIXED-PRECISION SHIELD]
             # Jamba matrices use 'ssm_dt.weight'. Since we are forcing a Q4_0 boot,
             # we relax the hard rejection to a warning so the organism can live with minor temporal drift.
+            quantized_ssm_dt = []
+            quantized_ssm_types = set()
             for tensor in reader.tensors:
                 if "ssm_dt.weight" in tensor.name and tensor.tensor_type not in (0, 1):
-                    logger.warning("kl_fidelity_breach", extra={"tensor": tensor.name, "type": tensor.tensor_type, "details": "Operating with quantized temporal resolution."})
+                    quantized_ssm_dt.append(tensor.name)
+                    quantized_ssm_types.add(str(tensor.tensor_type))
+            if quantized_ssm_dt:
+                try:
+                    from telemetry_schema import emit_structured_log
+                    emit_structured_log(
+                        "WARNING",
+                        "FILE_MANAGER",
+                        "quantized_ssm_dt_weights_detected",
+                        count=len(quantized_ssm_dt),
+                        tensor_types=sorted(quantized_ssm_types),
+                        sample_tensors=quantized_ssm_dt[:3],
+                        details="Operating with quantized temporal resolution.",
+                    )
+                except Exception as log_exc:
+                    logger.warning("quantized_ssm_dt_weights_detected count=%d err=%s", len(quantized_ssm_dt), log_exc)
 
             embedding_tensor = None
             
