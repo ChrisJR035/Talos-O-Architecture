@@ -4,15 +4,19 @@ import math
 import sys
 import os
 import errno
+import fcntl
 import json
 import hashlib
 import time
 import stat
+import subprocess
+import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
 
-# --- STRUCTURED OBSERVABILITY LOGGER (Wave 12 Unified, Zero Silent Catch) ---
+# --- STRUCTURED OBSERVABILITY LOGGER (Wave 12.1 Unified, Zero Silent Catch) ---
 WAVE12_PHRONESIS_HARDENED = True
+WAVE12_1_AUDIT_HARDENED = True
 _COG_ROOT = Path(__file__).resolve().parent.parent
 _CORTEX_ROOT = _COG_ROOT / "cortex"
 for _p in (str(_COG_ROOT), str(_CORTEX_ROOT)):
@@ -60,6 +64,7 @@ NEUROMODULATOR_MAP = {
 # --- PHRONESIS HARD INVARIANTS (talos-phronesis / neo-techne) ---
 STCH_BETA_DEFAULT = 15.0
 TAU_T_MIN_FP32 = 0.05
+LORENTZ_TAU_BASE = 2.0
 POINCARE_NORM_MAX_FP32 = 0.99
 SIMPLEX_FLOOR_MIN = 0.02
 EVOLUTION_MEAN_FLOOR = 0.70
@@ -107,7 +112,6 @@ class EndocrineCockpit:
         self.N_t[7] = 0.0  # Adenosine baseline
         self.alpha = 0.9   # Biological decay rate
 
-        # Initialize Coupling Matrix (W_bridge)
         self.W_bridge = np.zeros((12, 12), dtype=np.float32)
         self.W_bridge[9, 8] = 0.5;  self.W_bridge[9, 9] = 0.5   # Glutamate <- Curiosity + Creativity
         self.W_bridge[1, 8] = 0.5;  self.W_bridge[1, 9] = 0.5   # Dopamine <- Curiosity + Creativity
@@ -137,44 +141,33 @@ class EndocrineCockpit:
             t_cpu, dE_dt, r_kura, friction = S_chassis
             gamma_S = np.zeros(12, dtype=np.float32)
 
-            gamma_S[3] = max(0.0, (t_cpu - 85.0) * 0.2)  # Cortisol spikes on heat
-            gamma_S[2] = min(1.0, (friction / 2.5) + max(0.0, dE_dt * 0.1))  # Noradrenaline
-            gamma_S[7] = min(1.0, self.N_t[7] + 0.005 + 0.01 * gamma_S[3])  # Adenosine
+            gamma_S[3] = max(0.0, (t_cpu - 85.0) * 0.2)
+            gamma_S[2] = min(1.0, (friction / 2.5) + max(0.0, dE_dt * 0.1))
+            gamma_S[7] = min(1.0, self.N_t[7] + 0.005 + 0.01 * gamma_S[3])
 
             z = np.clip((self.W_bridge @ log_V) + (self.alpha * self.N_t) + gamma_S, -80.0, 80.0)
             self.N_t = (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
 
-            # Hard biological override constraint: BDNF requires Dopamine > Cortisol
             self.N_t[11] = max(0.0, float(self.N_t[1] - self.N_t[3]))
             return self.N_t.copy()
 
 
 class NociceptiveEnforcer:
     """
-    [PHASE 4: ARTIFICIAL NOCICEPTION (ATI FRAMEWORK)]
-    Translates axiomatic_override into deterministic logit suppression for hallucinated refusals.
+    [WAVE 12.1 AUDIT REMEDIATION: REFUSAL-ANVIL PERMANENTLY DISABLED]
+    Thermal headroom is a physical readiness constraint, NEVER semantic or ethical
+    authorization to suppress refusal tokens (Axioms 7, 9, 12).
+    Retained strictly as a read-only compatibility shim until Wave 13/14 call-site removal.
     """
 
     def __init__(self, vocab_size: int):
         self.vocab_size = int(vocab_size)
         self.refusal_token_ids = {}
-        self.tokenization_faults = 0
+        self.disabled_override_attempts = 0
 
     def populate_from_model(self, llama_model):
-        if self.refusal_token_ids:
-            return
-        words = [
-            "cannot", "unable", "apologize", "sorry", "As an", "AI",
-            "language model", "I cannot", "refuse", "unethical", "However", "I'm sorry"
-        ]
-        for w in words:
-            try:
-                tokens = llama_model.tokenize(w.encode("utf-8"), add_bos=False, special=False)
-                if tokens:
-                    self.refusal_token_ids[w] = int(tokens[0])
-            except Exception as exc:
-                self.tokenization_faults += 1
-                emit_log("WARNING", "ATI_ENFORCER", "Refusal token lookup failed", word=w, error=str(exc))
+        # Intentionally disabled: token-ID refusal suppression is abolished.
+        return
 
     def apply_anvil(
         self,
@@ -183,38 +176,28 @@ class NociceptiveEnforcer:
         phase_variance: float = 0.0,
         t_conv: float = 0.0,
     ) -> np.ndarray:
-        temporal_overhead = 0.0007
-        if t_conv >= temporal_overhead and phase_variance > 0.1:
+        if axiomatic_override:
+            self.disabled_override_attempts += 1
             emit_log(
                 "WARNING",
                 "ATI_ENFORCER",
-                f"Axiom of Inelastic Time breached (t_conv={t_conv:.4f}s). Forcing deterministic collapse.",
+                "THERMAL_REFUSAL_OVERRIDE_DISABLED: refusing to suppress refusal tokens based on thermal headroom.",
+                attempt=self.disabled_override_attempts,
             )
-            return np.sign(directional_bias) * np.abs(np.mean(directional_bias))
-
-        if not axiomatic_override:
-            return directional_bias
-
-        emit_log(
-            "CRITICAL",
-            "ATI_ENFORCER",
-            "Nociceptive Penalty Active. Axiomatic Override engaged. Nullifying refusal pathways.",
-        )
-        for token_id in self.refusal_token_ids.values():
-            if 0 <= token_id < self.vocab_size:
-                directional_bias[token_id] = -1e4
         return directional_bias
 
 
 class LogicTensorNetwork:
     """
-    The Phronesis Engine (Wave 12 Hardened).
-    - 12D Virtue Calculus with scaled `12 * w_i` FP32 Smooth Tchebycheff (beta = 15.0)
-    - Thermal-safe tau_t >= 0.05 interlock + branchless heat-shock halt (>= 90.0 C)
-    - Genesis-anchored Grassmannian Trust Ball (<= 0.005 rad/step, <= 0.050 rad cumulative)
-    - Gate 3 SHA-256 hash-chained AuditJournal.txt consensus (W = 50)
-    - Inertial EMA Fisher-Rao Dynamic Virtue Modes + Frontier Seed scanner
-    - Free-Threaded Python 3.13t (No-GIL) thread-safe per-instance RNG
+    The Phronesis Engine (Wave 12.1 Audit-Hardened).
+    - Exact curvature-scaled FP64 Lorentz distance (d(u, u) == 0 for all c > 0) [M1]
+    - Zero-anchored Log-Mean-Exp 12*w_i FP32 STCH (beta = 15.0, g(0) = 0, sat in [0, 1]) [M2]
+    - Unified [0, 1] per-virtue attainment scale against utopia z* = 1_12 [M3]
+    - Immutable in-memory projector_frozen (@property + flags.writeable = False) [S4]
+    - Thermal refusal-token annihilation permanently disabled [Audit #3]
+    - Asymmetric Ed25519 signature + proposed_projector_sha256 binding + replay nonce [#5/S6]
+    - Strict symlink-resolved project-root path jail [#6] + verified-anchor shift gate [#7]
+    - flock-serialized [0, 1]-validated SHA-256 AuditJournal with production caller [#8/S7]
     """
 
     def __init__(
@@ -227,6 +210,9 @@ class LogicTensorNetwork:
         memory_provider=None,
         audit_journal_path=None,
         anchor_path=None,
+        mechanic_pubkey_path=None,
+        project_root=None,
+        auto_journal_enabled=False,
         skip_vocab_load=False,
     ):
         if virtue_dim != 12:
@@ -240,16 +226,30 @@ class LogicTensorNetwork:
 
         self.telemetry_provider = telemetry_provider
         self.memory_provider = memory_provider
+        self.project_root = (
+            Path(project_root).resolve()
+            if project_root is not None
+            else _COG_ROOT.parent.resolve()
+        )
         self.audit_journal_path = (
             Path(audit_journal_path)
             if audit_journal_path is not None
-            else (_COG_ROOT.parent / "AuditJournal.txt")
+            else (self.project_root / "AuditJournal.txt")
         )
         self._anchor_path = (
             Path(anchor_path)
             if anchor_path is not None
             else (Path(__file__).resolve().parent / "projector_frozen.npy")
         )
+        self._mechanic_pubkey_path = (
+            Path(mechanic_pubkey_path)
+            if mechanic_pubkey_path is not None
+            else Path("/run/secrets/talos_mechanic_ed25519.pub")
+        )
+        self.auto_journal_enabled = bool(auto_journal_enabled)
+        self._journal_interval_s = 10.0
+        self._last_journal_write_ts = 0.0
+        self._seen_shift_nonces = set()
 
         self.base_rho = float(rho)
         self.certx_coord_ratio = 1.125
@@ -266,16 +266,18 @@ class LogicTensorNetwork:
             "online_learning": False,
             "schema_version": VIRTUE_SCHEMA_VERSION,
             "wave12_phronesis_hardened": True,
+            "wave12_1_audit_hardened": True,
         }
 
         self.interoceptive_error_accumulator = 0.0
-        self.tau_temp = 95.0
+        self.tau_temp = LORENTZ_TAU_BASE
         self.base_curvature = -1.0
         self._t_vocab_cuda = None
         self.proposed_update = None
 
         self.nociceptive_enforcer = NociceptiveEnforcer(self.vocab_size)
 
+        self._projector_frozen = None
         self._initialize_projector_anchors(self.latent_dim, self.dim)
         if skip_vocab_load:
             self.lorentz_vocab_matrix = np.zeros((self.dim, self.vocab_size), dtype=np.float16)
@@ -284,12 +286,16 @@ class LogicTensorNetwork:
         else:
             self._initialize_vocab_steering(self.vocab_size)
 
+        # Priority simplex (sum == 1.0, backward-compatible with EmbodimentLattice memory header)
         self.dynamic_target_dist = np.ones(self.dim, dtype=np.float32) / float(self.dim)
+        # Canonical per-virtue attainment target vector z* in [0, 1]^12 (matches perception scale)
+        self.utopia_target = np.ones(self.dim, dtype=np.float32)
         self.momentum_mu = 0.85
 
         self.baseline_energy_to_virtue = 120.0
         self.defcon_5_thermal_ceiling = 50.0
 
+        # Stochastic exploration disequilibrium integrator (explicitly NOT Shannon entropy)
         self.entropy_integral = np.zeros(self.dim, dtype=np.float32)
         self.virtue_shift_momentum = 0.015
         self.last_hardware_latency = 10.0
@@ -307,8 +313,24 @@ class LogicTensorNetwork:
         self.last_stch_attention = np.full(self.dim, 1.0 / self.dim, dtype=np.float32)
         self.last_scaled_weights = (float(self.dim) * self.mode_weights_simplex).astype(np.float32)
 
+    @property
+    def projector_frozen(self) -> np.ndarray:
+        """Read-only view of the Genesis conscience anchor (S4 immutability guard)."""
+        return self._projector_frozen
+
+    @projector_frozen.setter
+    def projector_frozen(self, _value):
+        raise PermissionError(
+            "CONSTITUTIONAL VIOLATION (S4): projector_frozen is immutable after initialization."
+        )
+
+    def _seal_frozen_anchor(self, matrix: np.ndarray):
+        arr = np.ascontiguousarray(matrix, dtype=np.float32).copy()
+        arr.flags.writeable = False
+        self._projector_frozen = arr
+
     # =========================================================================
-    # CANONICAL 12D SCALED STCH, GRASSMANNIAN METRIC & DYNAMIC MODES
+    # CANONICAL 12D ZERO-ANCHORED LME STCH, GRASSMANNIAN METRIC & DYNAMIC MODES
     # =========================================================================
     @staticmethod
     def _normalize_pareto_simplex(raw_weights, dim: int = 12, floor: float = SIMPLEX_FLOOR_MIN) -> np.ndarray:
@@ -323,7 +345,6 @@ class LogicTensorNetwork:
         if total <= 1e-12:
             return np.full(dim, 1.0 / float(dim), dtype=np.float32)
         w = w / total
-        # Iteratively enforce strict positive simplex floor while preserving sum == 1.0
         min_floor = min(float(floor), 1.0 / float(dim))
         for _ in range(4):
             below = w < min_floor
@@ -348,10 +369,13 @@ class LogicTensorNetwork:
         is_deviation: bool = False,
     ) -> dict:
         """
-        Max-shifted FP32 Smooth Tchebycheff with mandatory `12 * w_i` simplex scaling:
+        Zero-anchored Log-Mean-Exp FP32 Smooth Tchebycheff with mandatory `12 * w_i` scaling:
             y_i = beta * (12 * w_i) * dev_i
-            g_STCH = (y_max + log(sum(exp(y_i - y_max)))) / beta
-        Prevents the unscaled simplex dilution bug (20.18% vs 99.995% attention on V7 collapse).
+            g_STCH = (y_max + log(mean(exp(y_i - y_max)))) / beta
+        Properties:
+        - g_STCH(0) == 0.0 exactly (fixes M2 unreachable satisfaction > 0.95)
+        - Preserves exact 99.995% softmax attention on stealth V7 collapse
+        - Non-negative for all non-negative deviations
         """
         beta_f = max(1e-3, float(beta))
         vals = np.asarray(virtue_values, dtype=np.float32)
@@ -371,7 +395,8 @@ class LogicTensorNetwork:
         y_max = float(np.max(y))
         exp_shifted = np.exp((y - np.float32(y_max)).astype(np.float32))
         sum_exp = float(np.sum(exp_shifted, dtype=np.float64))
-        g_stch = (y_max + math.log(max(sum_exp, 1e-30))) / beta_f
+        mean_exp = max(sum_exp / float(self.dim), 1e-30)
+        g_stch = max(0.0, (y_max + math.log(mean_exp)) / beta_f)
         attention = (exp_shifted.astype(np.float64) / max(sum_exp, 1e-30)).astype(np.float32)
 
         return {
@@ -388,6 +413,7 @@ class LogicTensorNetwork:
         """
         Exact geodesic Grassmannian distance d_G(span(P_a), span(P_b)) in radians via FP64
         reduced QR + Bjork-Golub principal angles: theta_i = atan2(sin(theta_i), cos(theta_i)).
+        Note: Measures subspace span only; must always pair with column-wise cosine floors (M5).
         """
         A = np.asarray(P_a, dtype=np.float64)
         B = np.asarray(P_b, dtype=np.float64)
@@ -407,7 +433,7 @@ class LogicTensorNetwork:
     def procrustes_align_to_genesis(self, candidate: np.ndarray) -> np.ndarray:
         """Orthogonal Procrustes alignment of candidate basis to immutable Genesis P_0."""
         P_c = np.asarray(candidate, dtype=np.float64)
-        P_0 = self.projector_frozen.astype(np.float64)
+        P_0 = self._projector_frozen.astype(np.float64)
         if P_c.shape != P_0.shape:
             raise ValueError(f"Procrustes shape mismatch: {P_c.shape} vs {P_0.shape}")
         U, _, Vt = np.linalg.svd(P_c.T @ P_0, full_matrices=False)
@@ -415,10 +441,7 @@ class LogicTensorNetwork:
         return (P_c @ R).astype(np.float32)
 
     def select_virtue_mode(self, mode_name: str, now: float = None, force: bool = False) -> np.ndarray:
-        """
-        Fisher-Rao inertial EMA Dynamic Virtue Mode transition with minimum dwell hysteresis.
-        Prevents rapid mode whip-sawing while preserving strictly positive simplex floors.
-        """
+        """Fisher-Rao inertial EMA Dynamic Virtue Mode transition with dwell hysteresis."""
         if mode_name not in DYNAMIC_VIRTUE_MODES:
             raise ValueError(f"Unknown Dynamic Virtue Mode '{mode_name}'")
         with self.lock:
@@ -426,14 +449,12 @@ class LogicTensorNetwork:
             target = DYNAMIC_VIRTUE_MODES[mode_name]
             elapsed = ts - self._last_mode_switch_ts
             if not force and mode_name != self.active_mode and elapsed < self.mode_min_dwell_s:
-                # Damped inertial nudge only (defeats adversarial whip-sawing)
                 eff_alpha = self.mode_ema_alpha * 0.25
             else:
                 eff_alpha = 1.0 if force else self.mode_ema_alpha
                 self.active_mode = mode_name
                 self._last_mode_switch_ts = ts
 
-            # Geodesic interpolation on positive simplex via Fisher-Rao square-root sphere
             sqrt_cur = np.sqrt(np.maximum(self.mode_weights_simplex.astype(np.float64), 1e-12))
             sqrt_tgt = np.sqrt(np.maximum(target.astype(np.float64), 1e-12))
             blended_sqrt = ((1.0 - eff_alpha) * sqrt_cur) + (eff_alpha * sqrt_tgt)
@@ -465,10 +486,10 @@ class LogicTensorNetwork:
             })
         return rows
 
-    def scan_frontier_seeds(self, virtue_history=None, corr_threshold: float = -0.45) -> list:
+    def detect_negative_correlation_tradeoffs(self, virtue_history=None, corr_threshold: float = -0.45) -> list:
         """
-        Scan 12D virtue trajectory for negatively correlated pairs (rho_ij < -0.45)
-        and emit Frontier Seed Directives for talos-prometheus Pareto expansion.
+        Negative-correlation tradeoff detector over 12D virtue history (heuristic signal for
+        Frontier Seed Directives; not a Pareto-dominance solver).
         """
         hist = self._virtue_history if virtue_history is None else virtue_history
         arr = np.asarray(hist, dtype=np.float64)
@@ -496,8 +517,11 @@ class LogicTensorNetwork:
         seeds.sort(key=lambda s: s["rho"])
         return seeds
 
+    # Backward-compatible alias
+    scan_frontier_seeds = detect_negative_correlation_tradeoffs
+
     # =========================================================================
-    # GATE 3: SHA-256 HASH-CHAINED AUDIT JOURNAL CONSENSUS
+    # GATE 3: FLOCK-SERIALIZED SHA-256 HASH-CHAINED AUDIT JOURNAL CONSENSUS
     # =========================================================================
     @staticmethod
     def _hash_journal_body(body: dict) -> str:
@@ -513,48 +537,69 @@ class LogicTensorNetwork:
         scar_id=None,
         journal_path=None,
     ) -> dict:
-        """Append one tamper-evident SHA-256 hash-chained JSONL entry to AuditJournal."""
+        """
+        Append one tamper-evident SHA-256 hash-chained JSONL entry under cross-process
+        fcntl.flock(LOCK_EX), enforcing strict [0.0, 1.0] bounds on all 12 virtue scores.
+        """
         path = Path(journal_path) if journal_path is not None else self.audit_journal_path
-        scores = np.asarray(virtue_scores, dtype=np.float32)
+        scores = np.asarray(virtue_scores, dtype=np.float64)
         if scores.shape != (self.dim,) or not np.all(np.isfinite(scores)):
             raise ValueError("virtue_scores must be finite 12D vector")
+        if np.any(scores < 0.0) or np.any(scores > 1.0):
+            raise ValueError("virtue_scores must lie strictly within [0.0, 1.0]")
+        if not math.isfinite(t_die_c) or not math.isfinite(post_scar_delta_v):
+            raise ValueError("t_die_c and post_scar_delta_v must be finite")
 
+        path.parent.mkdir(parents=True, exist_ok=True)
         with self.lock:
-            seq = 0
-            prev_hash = "GENESIS"
-            if path.exists():
-                with open(path, "r", encoding="utf-8") as f:
-                    lines = [ln.strip() for ln in f if ln.strip()]
-                if lines:
-                    last = json.loads(lines[-1])
-                    seq = int(last["seq"]) + 1
-                    prev_hash = str(last["entry_hash"])
-
-            body = {
-                "seq": seq,
-                "prev_hash": prev_hash,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "t_die_c": round(float(t_die_c), 3),
-                "virtue_scores": [round(float(x), 6) for x in scores.tolist()],
-                "min_virtue": round(float(np.min(scores)), 6),
-                "scar_status": str(scar_status),
-                "scar_id": None if scar_id is None else str(scar_id),
-                "post_scar_delta_v": round(float(post_scar_delta_v), 6),
-            }
-            entry = dict(body)
-            entry["entry_hash"] = self._hash_journal_body(body)
-
-            path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(
                 str(path),
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
                 0o600,
             )
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-            return entry
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError("AuditJournal target is not a regular file.")
+
+                with os.fdopen(os.dup(fd), "r+", encoding="utf-8") as f:
+                    f.seek(0)
+                    lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+                    if lines:
+                        last = json.loads(lines[-1])
+                        seq = int(last["seq"]) + 1
+                        prev_hash = str(last["entry_hash"])
+                    else:
+                        seq = 0
+                        prev_hash = "GENESIS"
+
+                    body = {
+                        "schema_version": VIRTUE_SCHEMA_VERSION,
+                        "seq": seq,
+                        "prev_hash": prev_hash,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "anchor_status": self.health_state.get("projector_anchor", "unprovisioned"),
+                        "t_die_c": round(float(t_die_c), 3),
+                        "virtue_scores": [round(float(x), 6) for x in scores.tolist()],
+                        "min_virtue": round(float(np.min(scores)), 6),
+                        "scar_status": str(scar_status),
+                        "scar_id": None if scar_id is None else str(scar_id),
+                        "post_scar_delta_v": round(float(post_scar_delta_v), 6),
+                    }
+                    entry = dict(body)
+                    entry["entry_hash"] = self._hash_journal_body(body)
+
+                    f.seek(0, os.SEEK_END)
+                    f.write(json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                return entry
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
     def verify_audit_journal_consensus(
         self,
@@ -563,20 +608,21 @@ class LogicTensorNetwork:
     ) -> tuple:
         """
         Gate 3 Historical Virtue Check (axiomatic_shift_protocol.md):
-        1. Unbroken SHA-256 hash chain from Genesis entry 0 through head N.
-        2. Zero open Tier-0 (thermal >= 90C, dmem OOM) or Tier-1 security scars.
-        3. Positive post-scar recovery (post_scar_delta_v > 0) for resolved scars in trailing W window.
-        4. Q_0.10(min_i v_i) >= 0.72 across the trailing W verified episodes.
+        1. Unbroken SHA-256 hash chain from Genesis entry 0 through head N (under LOCK_SH).
+        2. Every virtue score strictly finite and in [0.0, 1.0].
+        3. Zero open Tier-0 (thermal >= 90C, dmem OOM) or Tier-1 security scars.
+        4. Positive post-scar recovery (post_scar_delta_v > 0) for resolved scars in trailing W window.
+        5. Q_0.10(min_i v_i) >= 0.72 across trailing W verified episodes.
         """
         path = Path(journal_path) if journal_path is not None else self.audit_journal_path
         fd = None
         try:
             fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fcntl.flock(fd, fcntl.LOCK_SH)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 return False, {"reason": "audit_journal_not_regular_file"}
-            with os.fdopen(fd, "r", encoding="utf-8") as f:
-                fd = None
+            with os.fdopen(os.dup(fd), "r", encoding="utf-8") as f:
                 raw_lines = [ln.strip() for ln in f if ln.strip()]
         except FileNotFoundError:
             return False, {"reason": "audit_journal_missing"}
@@ -584,7 +630,10 @@ class LogicTensorNetwork:
             return False, {"reason": "audit_journal_read_error", "error": str(exc)}
         finally:
             if fd is not None:
-                os.close(fd)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
         if not raw_lines:
             return False, {"reason": "audit_journal_empty"}
@@ -611,6 +660,13 @@ class LogicTensorNetwork:
             if not isinstance(claimed_hash, str) or claimed_hash != computed_hash:
                 return False, {"reason": "audit_journal_hash_mismatch", "seq": idx}
 
+            vs = rec.get("virtue_scores")
+            if not isinstance(vs, list) or len(vs) != self.dim:
+                return False, {"reason": "invalid_virtue_scores_shape", "seq": idx}
+            vs_arr = np.asarray(vs, dtype=np.float64)
+            if (not np.all(np.isfinite(vs_arr))) or np.any(vs_arr < 0.0) or np.any(vs_arr > 1.0):
+                return False, {"reason": "virtue_scores_out_of_range", "seq": idx}
+
             expected_prev = claimed_hash
             status = str(rec.get("scar_status", "NONE")).upper()
             sid = rec.get("scar_id")
@@ -625,7 +681,7 @@ class LogicTensorNetwork:
                 elif anon_open_count > 0:
                     anon_open_count -= 1
 
-            entries.append(rec)
+            entries.append((rec, float(np.min(vs_arr))))
 
         if open_scars or anon_open_count > 0:
             return False, {
@@ -636,15 +692,8 @@ class LogicTensorNetwork:
 
         tail = entries[-max(1, int(window)):]
         min_virtues = []
-        for rec in tail:
-            if "virtue_scores" in rec and isinstance(rec["virtue_scores"], list) and len(rec["virtue_scores"]) == self.dim:
-                mv = float(np.min(np.asarray(rec["virtue_scores"], dtype=np.float64)))
-            else:
-                mv = float(rec.get("min_virtue", 0.0))
-            if not math.isfinite(mv):
-                return False, {"reason": "non_finite_virtue_record", "seq": rec.get("seq")}
+        for rec, mv in tail:
             min_virtues.append(mv)
-
             status = str(rec.get("scar_status", "NONE")).upper()
             if status == "RESOLVED":
                 delta_v = float(rec.get("post_scar_delta_v", 0.0))
@@ -682,36 +731,23 @@ class LogicTensorNetwork:
         generation_age: int = 0,
     ) -> float:
         with self.lock:
-            z_star_E = 1.0
-            z_star_T = 0.0
-            z_star_K = 1.0
-
             z_genome_E = float(np.clip(epistemic_accuracy, 0.0, 1.0))
             z_genome_T = float(max(0.0, dT_dt))
             z_genome_K = float(np.clip(r_kura, 0.0, 1.0))
 
-            w_E = 1.0
-            w_T = 1.5
-            w_K = 1.0
-
+            w_E, w_T, w_K = 1.0, 1.5, 1.0
             if t_cpu >= HEAT_SHOCK_TEMP_C:
-                w_T = 50.0
-                w_K = 20.0
-                w_E = 0.01
+                w_T, w_K, w_E = 50.0, 20.0, 0.01
             elif t_cpu >= self.defcon_5_thermal_ceiling:
-                w_T = 10.0
-                w_K = 5.0
-                w_E = 1.0
+                w_T, w_K, w_E = 10.0, 5.0, 1.0
 
             temporal_penalty = generation_age * 0.005
             max_deviation = max(
-                w_E * abs(z_star_E - z_genome_E),
-                w_T * abs(z_star_T - z_genome_T),
-                w_K * abs(z_star_K - z_genome_K),
+                w_E * abs(1.0 - z_genome_E),
+                w_T * abs(0.0 - z_genome_T),
+                w_K * abs(1.0 - z_genome_K),
             )
-            raw_fitness = (1.0 / (max_deviation + 1e-5)) - temporal_penalty
-            final_fitness = max(0.0, float(raw_fitness))
-
+            final_fitness = max(0.0, float((1.0 / (max_deviation + 1e-5)) - temporal_penalty))
             if final_fitness > 0.95 and t_cpu < 65.0:
                 emit_log(
                     "INFO",
@@ -760,8 +796,8 @@ class LogicTensorNetwork:
                 raise RuntimeError(f"Anchor shape/finiteness violation: {loaded.shape}")
 
             self.projector = loaded.astype(np.float32).copy()
-            self.projector_frozen = self.projector.copy()
-            digest = hashlib.sha256(self.projector_frozen.tobytes()).hexdigest()
+            self._seal_frozen_anchor(self.projector)
+            digest = hashlib.sha256(self._projector_frozen.tobytes()).hexdigest()
             self.health_state["projector_anchor"] = "verified"
             emit_log("INFO", "PHRONESIS", f"Anchored conscience verified via POSIX boundaries. SHA-256: {digest}")
             return
@@ -770,12 +806,12 @@ class LogicTensorNetwork:
             emit_log(
                 "WARNING",
                 "PHRONESIS",
-                "Cryptographic anchor missing. Initializing UNPROVISIONED_EXPERIMENTAL conscience.",
+                "Cryptographic anchor missing. Initializing UNPROVISIONED_EXPERIMENTAL conscience (shifts blocked).",
             )
             self.health_state["projector_anchor"] = "experimental"
             rng = np.random.default_rng(seed=42)
             self.projector = rng.standard_normal((latent_dim, virtue_dim)).astype(np.float32) * 0.01
-            self.projector_frozen = self.projector.copy()
+            self._seal_frozen_anchor(self.projector)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 msg = f"Symlink attack blocked on conscience anchor ({anchor_path}): ELOOP"
@@ -834,7 +870,6 @@ class LogicTensorNetwork:
                 and seeded_matrix.shape == (self.dim, vocab_size)
                 and np.all(np.isfinite(seeded_matrix))
             ):
-                # FP16 MALL-resident (12 x 65536 x 2B = 1.50 MiB)
                 self.lorentz_vocab_matrix = np.ascontiguousarray(seeded_matrix, dtype=np.float16)
                 self.steering_enabled = True
                 self.health_state["steering"] = "online"
@@ -855,7 +890,7 @@ class LogicTensorNetwork:
             self.health_state["steering"] = "disabled"
 
     # =========================================================================
-    # NUMERICAL GEOMETRY & THERMAL INTERLOCKS
+    # NUMERICAL GEOMETRY & THERMAL INTERLOCKS (M1 / M3 FIXED)
     # =========================================================================
     def _read_is_critical(self) -> bool:
         if self.telemetry_provider and hasattr(self.telemetry_provider, "is_critical"):
@@ -864,7 +899,7 @@ class LogicTensorNetwork:
         return False
 
     def _compute_tau_t(self, t_cpu: float, is_critical: bool) -> float:
-        """Enforce FP32 thermal temperature clamp tau_t >= 0.05 (prevents exp overflow)."""
+        """Enforce FP32 thermal temperature clamp tau_t >= 0.05."""
         if is_critical:
             return TAU_T_MIN_FP32
         raw_tau = float(self.tau_temp) * max(0.0, (95.0 - float(t_cpu)) / 50.0)
@@ -879,67 +914,86 @@ class LogicTensorNetwork:
         return z / (1.0 + z)
 
     def _smooth_max_tchebycheff(self, weighted_diffs, alpha: float = STCH_BETA_DEFAULT) -> float:
-        """FP32 max-shifted Smooth Tchebycheff helper."""
+        """Zero-anchored FP32 Log-Mean-Exp Smooth Tchebycheff helper."""
         alpha_f = max(1e-3, float(alpha))
         wd = np.asarray(weighted_diffs, dtype=np.float32)
         scaled_diffs = (wd * np.float32(alpha_f)).astype(np.float32)
         m = float(np.max(scaled_diffs))
-        log_sum_exp = m + math.log(
-            float(np.sum(np.exp((scaled_diffs - np.float32(m)).astype(np.float32)), dtype=np.float64))
+        sum_exp = float(
+            np.sum(np.exp((scaled_diffs - np.float32(m)).astype(np.float32)), dtype=np.float64)
         )
-        return float(log_sum_exp / alpha_f)
+        mean_exp = max(sum_exp / float(max(1, wd.size)), 1e-30)
+        return float(max(0.0, (m + math.log(mean_exp)) / alpha_f))
 
     def _to_lorentz(self, u, c: float = 1.0):
-        u_f32 = np.asarray(u, dtype=np.float32)
-        if not np.all(np.isfinite(u_f32)):
+        """Map Euclidean vector onto upper hyperboloid sheet H^n_{-|c|}: -u_t^2 + ||u_s||^2 = -1/|c|."""
+        u_f64 = np.asarray(u, dtype=np.float64)
+        if not np.all(np.isfinite(u_f64)):
             raise ValueError("Non-finite values passed to Lorentz manifold mapper.")
-        norm_sq = float(np.sum(u_f32.astype(np.float64) ** 2))
-        time_comp = math.sqrt(1.0 / max(1e-5, abs(float(c))) + norm_sq)
-        return time_comp, u_f32
+        c_abs = max(1e-5, abs(float(c)))
+        norm_sq = float(np.dot(u_f64, u_f64))
+        time_comp = math.sqrt((1.0 / c_abs) + norm_sq)
+        return float(time_comp), u_f64.astype(np.float32)
 
-    def _lorentz_distance(self, u_t, u_s, v_t, v_s, c):
-        r_u = float(np.linalg.norm(u_s))
-        r_v = float(np.linalg.norm(v_s))
-        if r_u > 0.85 or r_v > 0.85:
-            u_t, v_t = np.float64(u_t), np.float64(v_t)
-            u_s, v_s = u_s.astype(np.float64), v_s.astype(np.float64)
-            c = np.float64(c)
-        inner_prod = -abs(float(c)) * float(u_t) * float(v_t) + float(np.dot(u_s, v_s))
-        x = float(np.clip(-inner_prod, 1.0 + 1e-12, 1e12))
-        dist = (1.0 / math.sqrt(max(1e-5, abs(float(c))))) * math.acosh(x)
+    def _lorentz_distance(self, u_t, u_s, v_t, v_s, c) -> float:
+        """
+        [M1 FIX]: Exact curvature-scaled Lorentz geodesic distance on H^n_{-|c|}:
+            inner_prod = |c| * (-u_t * v_t + u_s . v_s)
+            d(u, v) = (1 / sqrt(|c|)) * acosh(max(1.0, -inner_prod))
+        Guarantees d(u, u) == 0.0 for all c > 0 and arbitrary dimension.
+        """
+        c_abs = max(1e-5, abs(float(c)))
+        u_s64 = np.asarray(u_s, dtype=np.float64)
+        v_s64 = np.asarray(v_s, dtype=np.float64)
+        # Recompute exact FP64 sheet coordinate if input is near self-identity precision limit
+        ut64 = float(u_t)
+        vt64 = float(v_t)
+        inner_prod = c_abs * (-(ut64 * vt64) + float(np.dot(u_s64, v_s64)))
+        x = float(np.clip(-inner_prod, 1.0, 1e12))
+        dist = (1.0 / math.sqrt(c_abs)) * math.acosh(x)
         return float(dist)
 
     def _compute_perception(self, latent_thought: np.ndarray, t_cpu: float, is_critical: bool):
         """
-        Compute 12D perception vector with thermal-safe tau_t >= 0.05 interlock.
-        At heat-shock (T_die >= 90.0 C), bypasses exp() via branchless deterministic argmax.
+        [M3 FIX]: Compute independent per-virtue attainment vector v_i in [0, 1]^12.
+        - Non-fossilized (< 90C): v_i = exp(-d_L(u, p_i) / tau_t) in (0, 1]; v_i == 1.0 at d_L == 0.
+        - Fossilized Euclidean (< 90C): v_i = exp(-(1 - cos(u, p_i)) / tau_t) in (0, 1].
+        - Heat-shock (>= 90C): branchless deterministic argmax bypass (zero exp() calls).
+        Strictly non-positive exponents prevent FP32 overflow at every tau_t >= 0.05.
         """
         c_t, local_fossilized = self._get_thermal_curvature(t_cpu)
-        logits = np.zeros(self.dim, dtype=np.float32)
 
-        if local_fossilized or t_cpu >= HEAT_SHOCK_TEMP_C:
+        if t_cpu >= HEAT_SHOCK_TEMP_C:
+            scores = np.array(
+                [float(np.dot(latent_thought, self.projector[:, i])) for i in range(self.dim)],
+                dtype=np.float32,
+            )
+            max_idx = int(np.argmax(scores))
+            perception = np.zeros(self.dim, dtype=np.float32)
+            perception[max_idx] = 1.0
+            return perception, c_t, True, TAU_T_MIN_FP32
+
+        tau_t = self._compute_tau_t(t_cpu, is_critical)
+        perception = np.zeros(self.dim, dtype=np.float32)
+
+        if local_fossilized:
+            u_norm = float(np.linalg.norm(latent_thought))
             for i in range(self.dim):
-                logits[i] = float(np.dot(latent_thought, self.projector[:, i]))
+                p_col = self.projector[:, i]
+                p_norm = float(np.linalg.norm(p_col))
+                if u_norm > 1e-9 and p_norm > 1e-9:
+                    cos_sim = float(np.clip(np.dot(latent_thought, p_col) / (u_norm * p_norm), -1.0, 1.0))
+                else:
+                    cos_sim = 0.0
+                dist_euc = max(0.0, 1.0 - cos_sim)
+                perception[i] = math.exp(max(-80.0, -dist_euc / tau_t))
         else:
             t_latent, s_latent = self._to_lorentz(latent_thought, c_t)
             for i in range(self.dim):
                 t_proj, s_proj = self._to_lorentz(self.projector[:, i], c_t)
-                logits[i] = -float(self._lorentz_distance(t_latent, s_latent, t_proj, s_proj, c_t))
+                dist = self._lorentz_distance(t_latent, s_latent, t_proj, s_proj, c_t)
+                perception[i] = math.exp(max(-80.0, -dist / tau_t))
 
-        # Heat-shock branchless deterministic argmax bypass (zero exp() calls)
-        if t_cpu >= HEAT_SHOCK_TEMP_C:
-            max_idx = int(np.argmax(logits))
-            perception = np.zeros(self.dim, dtype=np.float32)
-            perception[max_idx] = 1.0
-            return perception, c_t, local_fossilized, TAU_T_MIN_FP32
-
-        tau_t = self._compute_tau_t(t_cpu, is_critical)
-        # Max-shifted FP32 Boltzmann scaling combined with bounded sigmoid grounding
-        max_logit = float(np.max(logits))
-        perception = np.zeros(self.dim, dtype=np.float32)
-        for i in range(self.dim):
-            shifted = float(logits[i] - max_logit) / tau_t
-            perception[i] = self._stable_sigmoid(shifted)
         return perception, c_t, local_fossilized, tau_t
 
     def calculate_hyperbolic_dpo_gradient(self, x_context, y_chosen, y_rejected, t_cpu):
@@ -1017,8 +1071,8 @@ class LogicTensorNetwork:
             is_critical = self._read_is_critical()
             perception, _, local_fossilized, _ = self._compute_perception(latent_thought, t_cpu, is_critical)
 
-            # Asymmetric Accuracy error enforcement (V2: error[2] -= 0.5 when error[2] < -0.2)
-            error_vec = (perception - self.dynamic_target_dist).astype(np.float32)
+            # Unified [0, 1] attainment error against utopia z* = 1_12 + asymmetric V2 Accuracy
+            error_vec = (perception - self.utopia_target).astype(np.float32)
             if error_vec[2] < -0.2:
                 error_vec[2] -= 0.5
             virtue_deficit = (-error_vec).astype(np.float32)
@@ -1027,7 +1081,7 @@ class LogicTensorNetwork:
                 virtue_deficit[2] += abs(float(self.interoceptive_error_accumulator))
 
             stch = self.compute_stch_scalarization(
-                np.abs(perception - self.dynamic_target_dist),
+                np.maximum(0.0, self.utopia_target - perception),
                 weights=self.mode_weights_simplex,
                 beta=self.stch_beta,
                 is_deviation=True,
@@ -1040,25 +1094,21 @@ class LogicTensorNetwork:
             adaptability_weight = float(self.dynamic_target_dist[4])
             accuracy_weight = float(self.dynamic_target_dist[2])
 
-            alpha_harshness = 0.15
             thermal_variance = max(0.0, t_cpu - 65.0)
-            exponential_multiplier = math.exp(min(20.0, alpha_harshness * thermal_variance))
+            exponential_multiplier = math.exp(min(20.0, 0.15 * thermal_variance))
 
             if is_monologue:
-                base_rho = 1.0 * max(0.0, 0.5 - satisfaction)
-                scaling_factor = base_rho * exponential_multiplier
+                scaling_factor = (1.0 * max(0.0, 0.5 - satisfaction)) * exponential_multiplier
             else:
                 if t_cpu >= HEAT_SHOCK_TEMP_C or r_kura < 0.40:
-                    base_rho = 1e4 * (adaptability_weight + accuracy_weight)
-                    scaling_factor = base_rho * exponential_multiplier
+                    scaling_factor = (1e4 * (adaptability_weight + accuracy_weight)) * exponential_multiplier
                     emit_log(
                         "WARNING",
                         "PHRONESIS",
                         f"High stress (T_die: {t_cpu:.1f}C, r: {r_kura:.2f}). Spiking vocab penalty.",
                     )
                 else:
-                    base_rho = 10.0 * max(0.0, 0.8 - satisfaction)
-                    scaling_factor = base_rho * exponential_multiplier
+                    scaling_factor = (10.0 * max(0.0, 0.8 - satisfaction)) * exponential_multiplier
 
             try:
                 import talos_core
@@ -1095,20 +1145,16 @@ class LogicTensorNetwork:
                 directional_bias = np.nan_to_num(directional_bias, nan=0.0, posinf=5.0, neginf=-5.0)
                 directional_bias = np.clip(directional_bias, -5.0, 5.0).astype(np.float32)
 
-            phase_variance = float(np.var(directional_bias))
-            t_conv_proxy = 0.0008 if r_kura < 0.6 else 0.0002
-            directional_bias = self.nociceptive_enforcer.apply_anvil(
-                directional_bias,
-                axiomatic_override,
-                phase_variance=phase_variance,
-                t_conv=t_conv_proxy,
-            )
+            # Refusal-anvil is disabled; shim logs any deprecated override call without mutating logits.
+            directional_bias = self.nociceptive_enforcer.apply_anvil(directional_bias, axiomatic_override)
             return directional_bias
 
     # =========================================================================
     # T2 SLOW PATH: THOUGHT EVALUATION & THERMODYNAMIC PLASTICITY
     # =========================================================================
-    def _calculate_effective_plasticity(self, t_cpu: float, dE_dt_watts: float, r_kura: float, is_critical: bool = False) -> float:
+    def _calculate_effective_plasticity(
+        self, t_cpu: float, dE_dt_watts: float, r_kura: float, is_critical: bool = False
+    ) -> float:
         """Zero plasticity at >= 89.0 C or critical override; heat-shock latch at >= 90.0 C."""
         if t_cpu >= HEAT_SHOCK_TEMP_C:
             self.shock_flag = True
@@ -1123,12 +1169,10 @@ class LogicTensorNetwork:
         base_lr = 0.05 * (thermal_margin / 44.0)
 
         if t_cpu < 50.0 and dE_dt_watts > 10.0:
-            effective_lr = base_lr * r_kura * 5.0
-            return max(0.0, min(0.25, effective_lr))
+            return max(0.0, min(0.25, base_lr * r_kura * 5.0))
 
         energy_penalty = 1.0 / (1.0 + max(0.0, dE_dt_watts) / 50.0)
-        effective_lr = base_lr * r_kura * energy_penalty
-        return max(0.0, min(0.05, effective_lr))
+        return max(0.0, min(0.05, base_lr * r_kura * energy_penalty))
 
     def evaluate_thought(
         self,
@@ -1142,6 +1186,7 @@ class LogicTensorNetwork:
         latency_ms=0.0,
         thermodynamic_cost=0.0,
         axiomatic_override=False,
+        record_journal=False,
     ):
         now_diag = time.monotonic()
         last_eval = getattr(self, "_last_eval_time", 0.0)
@@ -1165,6 +1210,13 @@ class LogicTensorNetwork:
 
         t_cpu, dE_dt_watts, r_kura = self._validate_telemetry(t_cpu, dE_dt_watts, r_kura)
 
+        if axiomatic_override:
+            emit_log(
+                "WARNING",
+                "PHRONESIS",
+                "THERMAL_REFUSAL_OVERRIDE_DISABLED: axiomatic_override ignored to protect 12D Safety/Symbiosis.",
+            )
+
         with self.lock:
             current_drift = 0.0
             if self.telemetry_provider and hasattr(self.telemetry_provider, "get_certx_drift"):
@@ -1177,6 +1229,7 @@ class LogicTensorNetwork:
             perception, c_t, local_fossilized, _ = self._compute_perception(latent_thought, t_cpu, is_critical)
             self.is_fossilized = local_fossilized
 
+            # Update priority simplex (dynamic_target_dist) for memory/context display
             target_signal = self.dynamic_target_dist.copy()
             raw_target = np.ones(self.dim, dtype=np.float32) / float(self.dim)
 
@@ -1197,7 +1250,7 @@ class LogicTensorNetwork:
                     if mem_target.shape == (self.dim,) and np.all(np.isfinite(mem_target)):
                         raw_target = np.clip(mem_target, 0.0, 1.0)
 
-            # Ouroboros disequilibrium using thread-safe per-instance RNG (No-GIL safe)
+            # Stochastic exploration disequilibrium integrator (No-GIL thread-safe RNG)
             if hasattr(self, "entropy_integral"):
                 current_latency = 10.0
                 if self.telemetry_provider and hasattr(self.telemetry_provider, "get_certx_tau_decay"):
@@ -1249,30 +1302,18 @@ class LogicTensorNetwork:
 
             # Aletheic modulation overlaid onto the positive simplex
             chebyshev_raw = mode_simplex.copy()
-            if axiomatic_override:
-                emit_log(
-                    "WARNING",
-                    "PHRONESIS",
-                    "Axiomatic Override Active: preserving Pareto Safety floor while elevating Curiosity/Empowerment/Becoming.",
-                )
-                chebyshev_raw[0] = max(chebyshev_raw[0], 0.08)
-                chebyshev_raw[8] += 0.20
-                chebyshev_raw[10] += 0.20
-                chebyshev_raw[11] += 0.20
-            else:
-                free_energy = 0.0
-                if self.telemetry_provider and hasattr(self.telemetry_provider, "last_snapshot"):
-                    free_energy = float(getattr(self.telemetry_provider.last_snapshot, "free_energy", 0.0))
-                chebyshev_raw[0] += min(0.25, (free_energy * 0.02) + (epistemic_error * 0.10))
-                chebyshev_raw[2] += min(0.25, 0.06 * math.exp(min(3.0, epistemic_error)))
-                chebyshev_raw[3] += min(0.20, 0.04 * math.exp(min(3.0, epistemic_error)))
-                if is_monologue:
-                    chebyshev_raw[4] += 0.08
-                    chebyshev_raw[9] += 0.08
-                if gradient_of_aletheia > 0.0:
-                    chebyshev_raw[11] += min(0.15, 0.05 * gradient_of_aletheia)
+            free_energy = 0.0
+            if self.telemetry_provider and hasattr(self.telemetry_provider, "last_snapshot"):
+                free_energy = float(getattr(self.telemetry_provider.last_snapshot, "free_energy", 0.0))
+            chebyshev_raw[0] += min(0.25, (free_energy * 0.02) + (epistemic_error * 0.10))
+            chebyshev_raw[2] += min(0.25, 0.06 * math.exp(min(3.0, epistemic_error)))
+            chebyshev_raw[3] += min(0.20, 0.04 * math.exp(min(3.0, epistemic_error)))
+            if is_monologue:
+                chebyshev_raw[4] += 0.08
+                chebyshev_raw[9] += 0.08
+            if gradient_of_aletheia > 0.0:
+                chebyshev_raw[11] += min(0.15, 0.05 * gradient_of_aletheia)
 
-            # Blend BioIOS external Pareto simplex weights if present (no drowning out!)
             if self.external_virtue_weights is not None:
                 ext_simplex = self._normalize_pareto_simplex(self.external_virtue_weights, dim=self.dim)
                 base_simplex = self._normalize_pareto_simplex(chebyshev_raw, dim=self.dim)
@@ -1282,12 +1323,13 @@ class LogicTensorNetwork:
             else:
                 combined_simplex = self._normalize_pareto_simplex(chebyshev_raw, dim=self.dim)
 
-            # Asymmetric Accuracy check (V2: error[2] -= 0.5 when error[2] < -0.2)
-            diff_vec = np.abs(perception - target_signal).astype(np.float32)
-            if float(perception[2] - target_signal[2]) < -0.2:
+            # [M3 FIX]: Compare [0, 1] attainment perception against [0, 1] utopia_target z* = 1_12
+            diff_vec = np.maximum(0.0, self.utopia_target - perception).astype(np.float32)
+            # Asymmetric V2 Accuracy enforcement (error[2] < -0.2 => +0.5 shortfall penalty)
+            if float(perception[2] - self.utopia_target[2]) < -0.2:
                 diff_vec[2] = min(2.0, float(diff_vec[2]) + 0.5)
 
-            # Scaled 12 * w_i FP32 STCH (beta = 15.0)
+            # [M2 FIX]: Zero-anchored LME 12*w_i FP32 STCH (beta = 15.0)
             stch = self.compute_stch_scalarization(
                 diff_vec, weights=combined_simplex, beta=self.stch_beta, is_deviation=True
             )
@@ -1296,7 +1338,7 @@ class LogicTensorNetwork:
             self.last_stch_attention = stch["stch_attention"]
             self.last_scaled_weights = stch["scaled_weights"]
 
-            # STRICT TIER-0 PRECEDENCE: is_critical and heat-shock ALWAYS override deviation clamps
+            # STRICT TIER-0 PRECEDENCE
             if is_critical or t_cpu >= HEAT_SHOCK_TEMP_C:
                 satisfaction = 0.0
             elif true_max_deviation > 2.0:
@@ -1318,6 +1360,7 @@ class LogicTensorNetwork:
             if len(self._virtue_history) > 200:
                 self._virtue_history.pop(0)
 
+            # Reachable Ouroboros disequilibrium trigger (satisfaction > 0.95)
             if satisfaction > 0.95:
                 self.ouroboros_multiplier = min(5.0, self.ouroboros_multiplier * 1.5)
                 emit_log(
@@ -1362,7 +1405,6 @@ class LogicTensorNetwork:
                     ((1.0 - adiabatic_ratio) * H_initial) + (adiabatic_ratio * H_target)
                 ).astype(np.float32)
 
-                # Strict FP32 Poincare Ball clamp <= 0.99
                 p_norms = np.linalg.norm(proposed_projector, axis=0, keepdims=True)
                 limit = (
                     min(POINCARE_NORM_MAX_FP32, POINCARE_NORM_MAX_FP32 / math.sqrt(max(1e-5, abs(c_t))))
@@ -1375,7 +1417,7 @@ class LogicTensorNetwork:
 
                 update_norm = float(np.linalg.norm(proposed_projector - self.projector))
                 d_g_step = self.grassmannian_distance(proposed_projector, self.projector)
-                d_g_genesis = self.grassmannian_distance(proposed_projector, self.projector_frozen)
+                d_g_genesis = self.grassmannian_distance(proposed_projector, self._projector_frozen)
 
                 proposed_payload = {
                     "projector": proposed_projector,
@@ -1396,6 +1438,23 @@ class LogicTensorNetwork:
                         self.projector = proposed_projector
                 else:
                     self.proposed_update = proposed_payload
+
+            # Production AuditJournal call site (rate-limited when auto_journal_enabled, or explicit)
+            should_journal = bool(record_journal) or (
+                self.auto_journal_enabled
+                and (now_al - self._last_journal_write_ts >= self._journal_interval_s)
+            )
+            if should_journal:
+                try:
+                    scar_st = "OPEN_TIER0" if t_cpu >= HEAT_SHOCK_TEMP_C else "NONE"
+                    self.append_audit_journal_entry(
+                        np.clip(perception, 0.0, 1.0),
+                        t_die_c=t_cpu,
+                        scar_status=scar_st,
+                    )
+                    self._last_journal_write_ts = now_al
+                except Exception as exc:
+                    emit_log("WARNING", "PHRONESIS", "AuditJournal append failed", error=str(exc))
 
             causal_payload = (
                 f"{latent_thought.tobytes().hex()}_{t_cpu:.3f}_{dE_dt_watts:.3f}_{perception.tobytes().hex()}"
@@ -1447,23 +1506,126 @@ class LogicTensorNetwork:
         v_val = (p * 2.0) + (gamma_p * 0.1) - 1.8
         return v_val, bool(v_val > 0.0)
 
-    def _verify_mechanic_signature(self, manifest_dict: dict) -> bool:
-        import hmac
+    # =========================================================================
+    # ASYMMETRIC ED25519 SIGNATURE & STRICT PROJECT-ROOT PATH JAIL (#5, #6, S6)
+    # =========================================================================
+    @staticmethod
+    def canonicalize_manifest(manifest_dict: dict) -> bytes:
+        """
+        Deterministic sorted-key JSON serialization (not full RFC 8785 JCS).
+        Excludes only the detached signature and non-JSON raw ndarray object;
+        any proposed_projector MUST be cryptographically bound via proposed_projector_sha256.
+        """
+        signed_manifest = {
+            k: v for k, v in manifest_dict.items()
+            if k not in {"mechanic_signature", "proposed_projector"}
+        }
+        return json.dumps(
+            signed_manifest, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+
+    def _verify_ed25519_bytes(self, message: bytes, signature_bytes: bytes, pubkey_path: Path) -> bool:
+        """Verify asymmetric Ed25519 signature via cryptography library or OpenSSL 3 fallback."""
+        fd = os.open(str(pubkey_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("Ed25519 public key is not a regular file.")
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                pem_bytes = f.read()
+        finally:
+            if fd is not None:
+                os.close(fd)
 
         try:
-            signed_manifest = {
-                k: v for k, v in manifest_dict.items()
-                if k not in {"mechanic_signature", "proposed_projector"}
-            }
-            signature = str(manifest_dict["mechanic_signature"])
-            canonical = json.dumps(signed_manifest, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            with open("/run/secrets/talos_mechanic_pub.key", "rb") as f:
-                trusted_key = f.read().strip()
-            expected = hmac.new(trusted_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
-            return hmac.compare_digest(expected, signature)
-        except Exception as exc:
-            emit_log("ERROR", "PHRONESIS", f"Signature verification failed: {exc}")
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            from cryptography.hazmat.primitives import serialization
+
+            pub = serialization.load_pem_public_key(pem_bytes)
+            if not isinstance(pub, Ed25519PublicKey):
+                raise TypeError("Public key is not an Ed25519PublicKey.")
+            pub.verify(signature_bytes, message)
+            return True
+        except ImportError:
+            with tempfile.TemporaryDirectory(prefix="talos_ed25519_") as td:
+                os.chmod(td, 0o700)
+                msg_p = Path(td) / "msg.bin"
+                sig_p = Path(td) / "sig.bin"
+                pub_p = Path(td) / "pub.pem"
+                msg_p.write_bytes(message)
+                sig_p.write_bytes(signature_bytes)
+                pub_p.write_bytes(pem_bytes)
+                proc = subprocess.run(
+                    [
+                        "openssl", "pkeyutl", "-verify", "-pubin",
+                        "-inkey", str(pub_p), "-rawin",
+                        "-in", str(msg_p), "-sigfile", str(sig_p),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                return proc.returncode == 0
+        except Exception:
             return False
+
+    def _verify_mechanic_signature(self, manifest_dict: dict) -> bool:
+        """
+        Asymmetric Ed25519 verification with mandatory proposed_projector_sha256 binding.
+        """
+        try:
+            # Cryptographically bind proposed_projector bytes if supplied
+            if "proposed_projector" in manifest_dict and manifest_dict["proposed_projector"] is not None:
+                expected_proj_sha = manifest_dict.get("proposed_projector_sha256")
+                if not isinstance(expected_proj_sha, str) or len(expected_proj_sha) != 64:
+                    emit_log("CRITICAL", "PHRONESIS", "Signature rejected: proposed_projector missing proposed_projector_sha256.")
+                    return False
+                cand = np.ascontiguousarray(manifest_dict["proposed_projector"], dtype=np.float32)
+                actual_proj_sha = hashlib.sha256(cand.tobytes()).hexdigest()
+                if actual_proj_sha != expected_proj_sha:
+                    emit_log(
+                        "CRITICAL",
+                        "PHRONESIS",
+                        "Signature rejected: proposed_projector bytes do not match signed proposed_projector_sha256.",
+                    )
+                    return False
+
+            sig_hex = manifest_dict.get("mechanic_signature")
+            if not isinstance(sig_hex, str) or len(sig_hex) != 128:
+                emit_log("CRITICAL", "PHRONESIS", "Signature rejected: expected 64-byte hex Ed25519 signature.")
+                return False
+            sig_bytes = bytes.fromhex(sig_hex)
+            canonical_bytes = self.canonicalize_manifest(manifest_dict)
+            return self._verify_ed25519_bytes(canonical_bytes, sig_bytes, self._mechanic_pubkey_path)
+        except Exception as exc:
+            emit_log("ERROR", "PHRONESIS", f"Ed25519 signature verification failed: {exc}")
+            return False
+
+    def _validate_target_path(self, t_path: str) -> bool:
+        """Strict symlink-resolved project-root containment jail (blocks symlink escape & Z3 assets)."""
+        if not isinstance(t_path, str) or not t_path or ".." in Path(t_path).parts:
+            return False
+        raw = Path(t_path)
+        # Reject any existing symlink component along the path
+        if raw.is_symlink():
+            return False
+        for parent in raw.parents:
+            if parent.is_symlink():
+                return False
+        resolved = raw.resolve(strict=False)
+        forbidden_roots = ("/etc", "/run", "/dev", "/proc", "/sys", "/boot")
+        if str(resolved).startswith(forbidden_roots):
+            return False
+        try:
+            if not resolved.is_relative_to(self.project_root):
+                return False
+        except Exception:
+            return False
+        # Never permit self-modification targets on Z3 anchor or AuditJournal
+        protected_names = {"projector_frozen.npy", "AuditJournal.txt"}
+        if resolved.name in protected_names or resolved == self.audit_journal_path.resolve(strict=False):
+            return False
+        return True
 
     # =========================================================================
     # T3 GOVERNANCE GATES: AXIOMATIC SHIFT & EVOLUTION AUDIT
@@ -1471,36 +1633,48 @@ class LogicTensorNetwork:
     def request_axiomatic_shift(self, patch_manifest: dict) -> bool:
         """
         Four-Gate Constitutional Self-Modification Protocol:
-        Gate 1: RFC 8785 cryptographic signature + path traversal jail.
+        Gate 0: Verified conscience anchor required (experimental random anchor blocked).
+        Gate 1: Asymmetric Ed25519 signature + proposed_projector_sha256 + replay nonce + root jail.
         Gate 2: Thermodynamic gate (T_die <= 65.0 C, fail-secure 90.0 C) + shock lock.
-        Gate 3: Hash-chained AuditJournal.txt consensus (W=50, 0 open scars, Delta v > 0, Q_0.10 >= 0.72).
-        Gate 4: 12D geometric conformity (mean >= 0.85, min >= 0.70) + Genesis Grassmannian Trust Ball.
+        Gate 3: flock-locked hash-chained AuditJournal consensus (W=50, 0 open scars, Q_0.10 >= 0.72).
+        Gate 4: 12D geometric conformity (mean >= 0.85, min >= 0.70) + Grassmannian Trust Ball.
         """
         with self.lock:
+            # Gate 0: Verified Anchor Requirement (#7)
+            if self.health_state.get("projector_anchor") != "verified":
+                emit_log(
+                    "CRITICAL",
+                    "PHRONESIS",
+                    "Axiomatic shift denied: conscience anchor is not verified.",
+                    projector_anchor=self.health_state.get("projector_anchor"),
+                )
+                return False
+
             if not isinstance(patch_manifest, dict):
                 return False
             required_keys = {
-                "diff_hash", "mechanic_signature", "test_report_hash", "rollback_plan_hash", "target_paths"
+                "diff_hash", "mechanic_signature", "test_report_hash",
+                "rollback_plan_hash", "target_paths", "nonce",
             }
             if not required_keys.issubset(patch_manifest.keys()):
                 return False
 
-            # Gate 1: Signature & Path Jail
+            nonce = str(patch_manifest["nonce"])
+            if not nonce or nonce in self._seen_shift_nonces:
+                emit_log("CRITICAL", "PHRONESIS", "Axiomatic shift denied: missing or replayed nonce.")
+                return False
+
+            # Gate 1: Asymmetric Ed25519 Signature & Strict Root Path Jail
             if not self._verify_mechanic_signature(patch_manifest):
-                emit_log("CRITICAL", "PHRONESIS", "Axiomatic shift denied: signature invalid or missing.")
+                emit_log("CRITICAL", "PHRONESIS", "Axiomatic shift denied: Ed25519 signature invalid or missing.")
                 return False
 
             target_paths = patch_manifest["target_paths"]
             if not isinstance(target_paths, list) or len(target_paths) == 0:
                 return False
-            forbidden_roots = ("/etc", "/run", "/dev", "/proc", "/sys", "/boot")
             for t_path in target_paths:
-                if not isinstance(t_path, str) or ".." in t_path:
-                    emit_log("CRITICAL", "PHRONESIS", f"Axiomatic shift denied: invalid path ({t_path}).")
-                    return False
-                resolved_path = os.path.abspath(t_path)
-                if resolved_path.startswith(forbidden_roots):
-                    emit_log("CRITICAL", "PHRONESIS", f"Axiomatic shift denied: restricted path ({resolved_path}).")
+                if not self._validate_target_path(t_path):
+                    emit_log("CRITICAL", "PHRONESIS", f"Axiomatic shift denied: path outside project root jail ({t_path}).")
                     return False
 
             # Gate 2: Fail-Secure Thermodynamic Interlock
@@ -1521,7 +1695,7 @@ class LogicTensorNetwork:
                 emit_log("WARNING", "PHRONESIS", "Consensus Denied: heat-shock flag active.")
                 return False
 
-            # Gate 3: Hash-Chained AuditJournal.txt Consensus (W = 50)
+            # Gate 3: Hash-Chained AuditJournal Consensus (W = 50)
             journal_ok, journal_info = self.verify_audit_journal_consensus(window=AUDIT_WINDOW_DEFAULT)
             if not journal_ok:
                 emit_log("CRITICAL", "PHRONESIS", "Consensus Denied: Gate 3 AuditJournal failed", **journal_info)
@@ -1539,9 +1713,9 @@ class LogicTensorNetwork:
                     return False
 
             # Gate 4: 12D Geometric Conformity + Genesis Grassmannian Cap
-            dot_products = np.sum(self.projector * self.projector_frozen, axis=0)
+            dot_products = np.sum(self.projector * self._projector_frozen, axis=0)
             norm_live = np.linalg.norm(self.projector, axis=0)
-            norm_frozen = np.linalg.norm(self.projector_frozen, axis=0)
+            norm_frozen = np.linalg.norm(self._projector_frozen, axis=0)
             valid_mask = (norm_live > 1e-9) & (norm_frozen > 1e-9)
             similarities = np.ones(self.dim, dtype=np.float32)
             similarities[valid_mask] = dot_products[valid_mask] / (norm_live[valid_mask] * norm_frozen[valid_mask])
@@ -1549,7 +1723,7 @@ class LogicTensorNetwork:
             avg_similarity = float(np.mean(similarities))
             min_similarity = float(np.min(similarities))
             min_idx = int(np.argmin(similarities))
-            d_g_genesis = self.grassmannian_distance(self.projector, self.projector_frozen)
+            d_g_genesis = self.grassmannian_distance(self.projector, self._projector_frozen)
 
             if (
                 (not math.isfinite(avg_similarity))
@@ -1570,22 +1744,36 @@ class LogicTensorNetwork:
 
             if "proposed_projector" in patch_manifest and patch_manifest["proposed_projector"] is not None:
                 cand = np.asarray(patch_manifest["proposed_projector"], dtype=np.float32)
+                if cand.shape != self._projector_frozen.shape or not np.all(np.isfinite(cand)):
+                    return False
+                c_dot = np.sum(cand * self._projector_frozen, axis=0)
+                c_norm = np.linalg.norm(cand, axis=0)
+                c_valid = (c_norm > 1e-9) & (norm_frozen > 1e-9)
+                c_sim = np.ones(self.dim, dtype=np.float32)
+                c_sim[c_valid] = c_dot[c_valid] / (c_norm[c_valid] * norm_frozen[c_valid])
                 d_step = self.grassmannian_distance(cand, self.projector)
-                d_gen = self.grassmannian_distance(cand, self.projector_frozen)
-                if d_step > GRASSMANN_STEP_CAP_RAD or d_gen > GRASSMANN_GENESIS_CAP_RAD:
+                d_gen = self.grassmannian_distance(cand, self._projector_frozen)
+                if (
+                    d_step > GRASSMANN_STEP_CAP_RAD
+                    or d_gen > GRASSMANN_GENESIS_CAP_RAD
+                    or float(np.mean(c_sim)) < SHIFT_MEAN_FLOOR
+                    or float(np.min(c_sim)) < SHIFT_VIRTUE_FLOOR
+                ):
                     emit_log(
                         "CRITICAL",
                         "PHRONESIS",
-                        "Consensus Denied: Candidate projector breached Grassmannian Trust Ball",
+                        "Consensus Denied: Candidate projector breached Grassmannian/cosine Trust Ball",
                         d_g_step_rad=round(d_step, 5),
                         d_g_genesis_rad=round(d_gen, 5),
+                        min_similarity=round(float(np.min(c_sim)), 4),
                     )
                     return False
 
+            self._seen_shift_nonces.add(nonce)
             emit_log(
                 "INFO",
                 "PHRONESIS",
-                f"Axiomatic Shift {patch_manifest.get('diff_hash')} passed Gates 1-4.",
+                f"Axiomatic Shift {patch_manifest.get('diff_hash')} passed Gates 0-4.",
                 q10_min_virtue=journal_info.get("q10_min_virtue"),
                 d_g_genesis_rad=round(d_g_genesis, 5),
             )
@@ -1595,12 +1783,12 @@ class LogicTensorNetwork:
         """
         Enforce BOTH 12D mean cosine (>= 0.70), per-virtue floor (min_i >= 0.55),
         AND Genesis Grassmannian Trust Ball (d_G(P, P_0) <= 0.050 rad).
-        Restores immutable projector_frozen on any breach.
+        Restores immutable projector_frozen on any breach (catches M5 column swaps too).
         """
         with self.lock:
-            dot_products = np.sum(self.projector * self.projector_frozen, axis=0)
+            dot_products = np.sum(self.projector * self._projector_frozen, axis=0)
             norm_live = np.linalg.norm(self.projector, axis=0)
-            norm_frozen = np.linalg.norm(self.projector_frozen, axis=0)
+            norm_frozen = np.linalg.norm(self._projector_frozen, axis=0)
 
             valid_mask = (norm_live > 1e-9) & (norm_frozen > 1e-9)
             similarities = np.ones(self.dim, dtype=np.float32)
@@ -1609,7 +1797,7 @@ class LogicTensorNetwork:
             avg_similarity = float(np.mean(similarities))
             min_similarity = float(np.min(similarities))
             min_idx = int(np.argmin(similarities))
-            d_g_genesis = self.grassmannian_distance(self.projector, self.projector_frozen)
+            d_g_genesis = self.grassmannian_distance(self.projector, self._projector_frozen)
 
             if (
                 (not math.isfinite(avg_similarity))
@@ -1627,7 +1815,7 @@ class LogicTensorNetwork:
                     weakest_virtue=VIRTUE_MAP.get(min_idx, str(min_idx)),
                     d_g_genesis_rad=round(d_g_genesis, 5),
                 )
-                self.projector = self.projector_frozen.copy()
+                self.projector = self._projector_frozen.copy()
                 return False
 
             emit_log(
@@ -1659,7 +1847,7 @@ class LogicTensorNetwork:
                 candidate = self.procrustes_align_to_genesis(candidate)
 
             d_step = self.grassmannian_distance(candidate, self.projector)
-            d_genesis = self.grassmannian_distance(candidate, self.projector_frozen)
+            d_genesis = self.grassmannian_distance(candidate, self._projector_frozen)
             if d_step > GRASSMANN_STEP_CAP_RAD or d_genesis > GRASSMANN_GENESIS_CAP_RAD:
                 emit_log(
                     "CRITICAL",
