@@ -34,6 +34,7 @@ try:
         BiophysicalState,
         DEFCON_LEVELS,
         NPU_ABI_MAGIC,
+        NpuBrainstemOverlay,
         emit_structured_log as emit_log,
         read_biophysical_state_safe,
     )
@@ -915,7 +916,8 @@ class EmbodimentLattice:
         snap = self.tls2_reader.read_verified(max_retries=2)
         if snap is not None:
             tls_defcon = int(getattr(snap, "defcon_level", 5) or 5)
-            npu_brake = int(getattr(snap, "npu_brake_vote", 0) or 0)
+            ov = NpuBrainstemOverlay.from_buffer_copy(snap._tail)
+            npu_brake = int(ov.npu_brake_vote)
             if npu_brake >= 3 or float(snap.t_cpu) >= 90.0:
                 tls_defcon = 1
             if 1 <= tls_defcon <= 5:
