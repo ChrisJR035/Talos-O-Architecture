@@ -8,16 +8,99 @@ import uuid
 from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
+import sys
+from html.parser import HTMLParser
 from typing import Literal, Optional, List
-from lxml import html as lxml_html
 
-# Try to import the robust library first.
-try:
-    # [FIX: UPSTREAM PACKAGE RENAME]
-    from ddgs import DDGS as LibDDGS
-    HAS_LIB = True
-except ImportError:
+# Wave 14E: Guard optional third-party ddgs package under PEP 703 No-GIL
+# so C/Rust scraping extensions cannot silently re-enable the GIL process-wide.
+if getattr(sys, "_is_gil_enabled", lambda: True)():
+    try:
+        # [FIX: UPSTREAM PACKAGE RENAME]
+        from ddgs import DDGS as LibDDGS
+        HAS_LIB = True
+    except ImportError:
+        HAS_LIB = False
+else:
     HAS_LIB = False
+
+
+class _DDGResultHTMLParser(HTMLParser):
+    """Pure-stdlib PEP 703 No-GIL HTML parser matching DuckDuckGo result__body DOM."""
+
+    _VOID_TAGS = frozenset({
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr",
+    })
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.nodes: List[dict] = []
+        self._stack: List[str] = []
+        self._current: Optional[dict] = None
+        self._title_idx: Optional[int] = None
+        self._snippet_idx: Optional[int] = None
+
+    def handle_starttag(self, tag: str, attrs):
+        if tag in self._VOID_TAGS:
+            return
+        attr_map = dict(attrs)
+        cls_val = attr_map.get("class") or ""
+
+        if not self._stack:
+            if tag == "div" and "result__body" in cls_val:
+                self._current = {"href": None, "title_parts": [], "snippet_parts": []}
+                self._stack = ["div"]
+                self._title_idx = None
+                self._snippet_idx = None
+            return
+
+        idx = len(self._stack)
+        self._stack.append(tag)
+
+        if self._title_idx is None and tag == "a" and ("h2" in self._stack) and ("result__a" in cls_val):
+            href = attr_map.get("href")
+            if self._current is not None and self._current["href"] is None and href:
+                self._current["href"] = href
+            self._title_idx = idx
+
+        if self._snippet_idx is None and ("result__snippet" in cls_val):
+            self._snippet_idx = idx
+
+    def handle_data(self, data: str):
+        if self._current is None:
+            return
+        if self._title_idx is not None:
+            self._current["title_parts"].append(data)
+        if self._snippet_idx is not None:
+            self._current["snippet_parts"].append(data)
+
+    def handle_endtag(self, tag: str):
+        if not self._stack or tag in self._VOID_TAGS:
+            return
+        if tag not in self._stack:
+            return
+        while self._stack:
+            idx = len(self._stack) - 1
+            popped = self._stack.pop()
+            if self._title_idx is not None and idx <= self._title_idx:
+                self._title_idx = None
+            if self._snippet_idx is not None and idx <= self._snippet_idx:
+                self._snippet_idx = None
+            if popped == tag:
+                break
+        if not self._stack and self._current is not None:
+            self.nodes.append(self._current)
+            self._current = None
+
+    def close(self):
+        super().close()
+        if self._current is not None:
+            self.nodes.append(self._current)
+            self._current = None
+            self._stack.clear()
+            self._title_idx = None
+            self._snippet_idx = None
 
 logger = logging.getLogger("talos.vision.ddgs")
 
@@ -255,55 +338,57 @@ class CandidateSearchProvider:
 
     def _parse_html(self, content, limit, backend, query) -> SearchResponse:
         """
-        Topological DOM Analysis (lxml). 
-        Eradicates the brittleness of regular expressions.
+        Pure-stdlib DOM analysis via HTMLParser (Wave 14E: preserves PEP 703 GIL_ENABLED=False).
         """
         results = []
         q_hash = self._hash_query(query)
         raw_result_count = 0
-        
+
         try:
-            tree = lxml_html.fromstring(content)
-            result_nodes = tree.xpath('//div[contains(@class, "result__body")]')
+            html_text = content.decode("utf-8", errors="replace") if isinstance(content, (bytes, bytearray)) else str(content)
+            parser = _DDGResultHTMLParser()
+            parser.feed(html_text)
+            parser.close()
+            result_nodes = parser.nodes
             raw_result_count = len(result_nodes)
-            
+
             if not result_nodes:
                 raise SearchParseError("No result nodes found; DOM may have changed or captcha returned")
-            
+
             for node in result_nodes:
-                if len(results) >= limit: 
+                if len(results) >= limit:
                     break
-                
-                href = node.xpath('.//h2/a[contains(@class, "result__a")]/@href')
-                title = node.xpath('string(.//h2/a[contains(@class, "result__a")])')
-                snippet = node.xpath('string(.//*[contains(@class, "result__snippet")])')
-                
-                if href and title:
-                    clean_href = self._normalize_url(href[0].strip())
+
+                href_raw = node.get("href")
+                title_raw = "".join(node.get("title_parts", []))
+                snippet_raw = "".join(node.get("snippet_parts", []))
+
+                if href_raw and title_raw.strip():
+                    clean_href = self._normalize_url(href_raw.strip())
                     if not clean_href:
                         continue
-                        
-                    snippet_text = snippet.strip() if snippet else ""
-                    
+
+                    snippet_text = snippet_raw.strip()
+
                     results.append(SearchCandidate(
-                        title=title.strip(),
+                        title=title_raw.strip(),
                         url=clean_href,
                         snippet=snippet_text,
                         snippet_present=bool(snippet_text),
                         rank=len(results),
-                        backend=backend
+                        backend=backend,
                     ))
         except SearchParseError as e:
             logger.error("search_parse_error", extra={"backend": backend, "query_hash": q_hash, "error": str(e)})
-            return SearchResponse(ok=False, status="parse_error", backend=backend, query=query, results=[], error=str(e))
+            return SearchResponse(ok=False, status="parse_error", backend=backend, query=query, results=[], error=str(e), parser_version="stdlib-html-parser-nogil")
         except Exception as e:
             logger.error("search_parse_failed", extra={"backend": backend, "query_hash": q_hash, "error": str(e)})
-            return SearchResponse(ok=False, status="parse_error", backend=backend, query=query, results=[], error=str(e))
-            
+            return SearchResponse(ok=False, status="parse_error", backend=backend, query=query, results=[], error=str(e), parser_version="stdlib-html-parser-nogil")
+
         status: Literal["ok", "empty", "filtered_empty"] = "empty"
         if results:
             status = "ok"
         elif raw_result_count > 0 and not results:
             status = "filtered_empty"
-            
-        return SearchResponse(ok=bool(results), status=status, backend=backend, query=query, results=results)
+
+        return SearchResponse(ok=bool(results), status=status, backend=backend, query=query, results=results, parser_version="stdlib-html-parser-nogil")
