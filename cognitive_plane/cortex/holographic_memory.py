@@ -1,912 +1,884 @@
-import time
-import numpy as np
-import math
+import collections
 import hashlib
+import math
+import mmap
+import os
+import stat
+import sys
 import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+WAVE14B_HRR_HARDENED = True
+
+_COG_ROOT = Path(__file__).resolve().parent.parent
+if str(_COG_ROOT) not in sys.path:
+    sys.path.insert(0, str(_COG_ROOT))
+
+from telemetry_schema import (
+    NPU_ABI_MAGIC,
+    emit_structured_log as emit_log,
+    read_biophysical_state_safe,
+)
 
 # --- ARCHITECTURAL CONSTANTS ---
-DIM_HYPER = 10240 
-SEQ_LEN_INJECT = 16   # The N-token footprint of the memory policy
-DIM_MODEL = 6144      # [PHASE 31 FIX: GLM-4-32B Hidden Dimension]
+DIM_HYPER = 10240
+DIM_COMPLEX = DIM_HYPER // 2  # 5120 complex64 modes
+DIM_LATENT = 1024
+SHADOW_BUFFER_MAXLEN = 1024
+SHADOW_BUFFER_TTL_NS = 60_000_000_000  # 60 s retention cap (A03xV07)
+HRR_REM_SNR_WARN_DB = 16.14            # N ~ 250 items (99.7% recall)
+HRR_REM_SNR_TRIGGER_DB = 15.60         # N ~ 280 items (ahead of N ~ 340 cliff)
+
+
+class _ReadOnlyTLS2Telemetry:
+    """
+    OS-enforced O_RDONLY | O_NOFOLLOW 256B TLS2 reader (Axiom 9 / A05xV03).
+    Never mutates /dev/shm/talos_telemetry and never registers with resource_tracker.
+    """
+
+    TLS2_BYTES = 256
+
+    def __init__(self, shm_path: str = "/dev/shm/talos_telemetry"):
+        self.shm_path = str(shm_path)
+        self._lock = threading.Lock()
+        self._fd: Optional[int] = None
+        self._mm: Optional[mmap.mmap] = None
+        self._ino: Optional[int] = None
+
+    def _ensure_mapped(self) -> bool:
+        try:
+            st = os.stat(self.shm_path, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < self.TLS2_BYTES:
+                return False
+            if self._mm is not None and self._ino == st.st_ino:
+                return True
+            self._close_unlocked()
+            fd = os.open(self.shm_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                st_fd = os.fstat(fd)
+                if not stat.S_ISREG(st_fd.st_mode) or st_fd.st_size < self.TLS2_BYTES:
+                    os.close(fd)
+                    return False
+                mm = mmap.mmap(fd, self.TLS2_BYTES, access=mmap.ACCESS_READ)
+            except Exception:
+                os.close(fd)
+                raise
+            self._fd = fd
+            self._mm = mm
+            self._ino = st_fd.st_ino
+            return True
+        except FileNotFoundError:
+            return False
+        except Exception as exc:
+            emit_log("WARNING", "HRR_TLS2", "Failed to map read-only TLS2 telemetry", error=str(exc))
+            return False
+
+    def read_verified(self, max_retries: int = 8):
+        with self._lock:
+            if not self._ensure_mapped() or self._mm is None:
+                return None
+            try:
+                state, torn, abi_ok = read_biophysical_state_safe(self._mm, max_retries=max_retries)
+                if torn or (not abi_ok) or state is None:
+                    return None
+                return state
+            except Exception as exc:
+                emit_log("WARNING", "HRR_TLS2", "TLS2 seqlock read failed", error=str(exc))
+                return None
+
+    def _close_unlocked(self):
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except Exception as exc:
+                emit_log("WARNING", "HRR_TLS2", "TLS2 mmap close failed", error=str(exc))
+            self._mm = None
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError as exc:
+                emit_log("WARNING", "HRR_TLS2", "TLS2 fd close failed", error=str(exc))
+            self._fd = None
+        self._ino = None
+
+    def close(self):
+        with self._lock:
+            self._close_unlocked()
+
+    def __del__(self):
+        self.close()
+
 
 class HolographicAssociativeMemory:
     """
-    Holographic Reduced Representation (HRR) Substrate.
-    [v4.2 FRACTIONAL EXPONENTIATION UPGRADE]
-    [v5.0 STRUCTURAL POLICY UPGRADE] Includes the MLP Adapter for direct KV-Cache injection.
+    Holographic Reduced Representation (HRR) Substrate — Wave 14B Hardened.
+    - 2.50 MiB MALL-resident 2-bit packed ternary Achlioptas projection (557.54 MiB reclaimed).
+    - Exact zero-bias SHA-256 equispaced unitary phases (0.0 nats KL divergence).
+    - Linear unitary conjugate unbinding + epoch-consistent recall, trauma aversion, and purge.
+    - Full-spectrum 5,120-mode unitary soft-threshold REM compression + chained epoch ledger.
+    - Strictly read-only 256B TLS2 SHM consumption (zero Seqlock Breaker, zero resource_tracker leak).
     """
-    # =================================================================
-    # [PHASE 4 FIX: EMBEDDING-TO-PREFIX (E2P) ADAPTER]
-    # =================================================================
-    class HrrMlpAdapter:
-        """
-        [PHASE 31 FIX: GLM-4 TOPOLOGICAL RE-SEEDING]
-        Projects the 6144-D (GLM-4-32B) representations directly into the 10240-D
-        Holographic memory dimensionality, preserving semantic topology.
-        """
-        def __init__(self, input_dim=DIM_MODEL, output_dim=DIM_HYPER, seed=42):
-            self.rng = np.random.default_rng(seed)
-            
-            # [PHASE 4.3 FIX: DYNAMIC XAVIER/GLOROT INITIALIZATION]
-            # Calculate it dynamically at runtime using math.sqrt(6.0 / (input_dim + output_dim)) 
-            # to support different LLM parameter sizes safely and prevent gradient explosion.
-            limit = math.sqrt(6.0 / (input_dim + output_dim))
-            self.W1 = self.rng.uniform(-limit, limit, (input_dim, output_dim)).astype(np.float32)
-            self.b1 = np.zeros(output_dim, dtype=np.float32)
-            
-        def __call__(self, x: np.ndarray) -> np.ndarray:
-            # Enforce Swish/SiLU activation on the linear projection
-            linear = np.dot(x, self.W1) + self.b1
-            return linear * (1.0 / (1.0 + np.exp(-linear)))
 
-        def apply_mobius_phase_shift(self, latent_vector: np.ndarray, virtue_dim: int = 12) -> np.ndarray:
-            """
-            [PHASE 1: MÖBIUS-LISTING TOPOLOGICAL PHASE SHIFT]
-            Utilizes DIM_HYPER constants to handle the topological space projections,
-            extracting the twisted manifold structure into the 12D Euclidean Virtue space.
-            """
-            # [FIX: DIMENSIONAL ALIGNMENT] 
-            # If the vector is already the 12D Virtue space (from LTC_Supervisor), bypass the 6144D projection.
-            if latent_vector.shape[0] == virtue_dim:
-                V_t = latent_vector
-            else:
-                # Project into DIM_HYPER (10240)
-                hyper_proj = self.__call__(latent_vector)
-                
-                # Apply Möbius half-twist in the complex manifold
-                hyper_complex = hyper_proj.view(np.complex64)
-                berry_phase = np.exp(1j * np.pi / 2.0)
-                shifted_complex = hyper_complex * berry_phase
-                
-                # [FIX: DIMENSIONAL COLLAPSE AVERTED]
-                # Unwrapping the 5120-D complex vector back to the 10240-D spatial tensor.
-                # Using .real discarded the imaginary quantum phase, halving the array
-                # and triggering out-of-bounds NaN cascades in the Virtue extraction.
-                shifted_real = shifted_complex.view(np.float32)
-                chunk_size = DIM_HYPER // virtue_dim
-                V_t = np.array([np.mean(shifted_real[i*chunk_size:(i+1)*chunk_size]) for i in range(virtue_dim)], dtype=np.float32)
-            
-            # Softmax to guarantee a valid probability manifold prior to Log map
-            exp_v = np.exp(V_t - np.max(V_t))
-            return exp_v / np.sum(exp_v)
+    def __init__(self, genesis_text: Optional[str] = None, tls2_shm_path: str = "/dev/shm/talos_telemetry"):
+        self.dim = DIM_HYPER
+        self.dim_complex = DIM_COMPLEX
+        self.latent_dim = DIM_LATENT
+        self._lock = threading.RLock()
+
+        # Eager metrics initialization from Step 0 (A06xV03)
+        self.metrics: Dict[str, int] = {
+            "remember_attempts": 0,
+            "remember_accepted": 0,
+            "remember_rejected": 0,
+            "recall_attempts": 0,
+            "recall_valid": 0,
+            "recall_invalid": 0,
+            "trauma_events": 0,
+            "trauma_purges": 0,
+            "engram_purges": 0,
+            "rem_attempts": 0,
+            "rem_success": 0,
+            "rem_aborted": 0,
+            "shadow_expired": 0,
+            "aletheia_committed": 0,
+            "aletheia_rejected": 0,
+        }
+
+        # Unitary Complex Manifold working state (40 KiB each)
+        self.trace = np.zeros(self.dim_complex, dtype=np.complex64)
+        self.trauma_registry = np.zeros(self.dim_complex, dtype=np.complex64)
+
+        # Thermodynamic constants
+        self.gamma_opt = 0.999
+        self.sigma_base = 0.01
+        self.kappa = 1.0
+        self.beta = 0.5
+        self.pre_norm_energy = 0.0
+
+        # Deterministic seeding
+        seed_bytes = hashlib.sha256((genesis_text or "talos-ham-v2").encode("utf-8")).digest()
+        seed = int.from_bytes(seed_bytes[:8], "little")
+        proj_rng = np.random.default_rng(seed)
+        self.rng = np.random.default_rng(seed ^ 0xA5A5A5A5)
+
+        # 2-bit packed ternary Achlioptas projection: (1024, 2560) uint8 == 2.50 MiB exact (A01xV01/V02)
+        # Codes: 0 -> 0.0, 1 -> +sqrt(3 / 10240), 2 -> -sqrt(3 / 10240)
+        self.proj_scale = float(math.sqrt(3.0 / float(self.dim)))
+        self.proj_packed = self._build_packed_achlioptas(proj_rng)
+        self._unpack_lut = self._build_unpack_lut(self.proj_scale)
+
+        # Read-only 256B TLS2 telemetry handle
+        self._tls2_reader = _ReadOnlyTLS2Telemetry(shm_path=tls2_shm_path)
+
+        # Bounded Epistemic Escape Hatch & Shadow Buffer (A03xV07 / A04xV08)
+        self.consecutive_salience_lockouts = 0
+        self.last_escape_hatch_trigger = 0.0
+        self.shadow_buffer: collections.deque = collections.deque(maxlen=SHADOW_BUFFER_MAXLEN)
+        self.cognitive_step_clock = 0
+
+        # Chained Epoch Ledger (A11xV11: replaces cyclic 16-step array roll)
+        self.episodic_count = 0
+        self.epoch_id = 0
+        self.genesis_anchor = self._hash_to_hypervector(genesis_text or "talos-ham-genesis-default")
+        self.epoch_vector = self.genesis_anchor.copy()
+        self.epoch_ledger: List[Dict[str, Any]] = [{
+            "epoch_id": 0,
+            "timestamp_ns": time.monotonic_ns(),
+            "snr_db": float("inf"),
+        }]
+
+        # Orthogonal provenance basis vectors (A05xV08)
+        self.V_physical_substrate = self._hash_to_hypervector("talos-provenance-physical-v2")
+        self.V_internal_simulation = self._hash_to_hypervector("talos-provenance-simulation-v2")
+
+        # Optional labeled concept codebook for truthful linguistic summaries (A06xV05)
+        self.concept_codebook: Dict[str, np.ndarray] = {}
+
+        if genesis_text:
+            emit_log(
+                "INFO",
+                "HRR",
+                "Genesis Anchor engaged with 2.50 MiB packed ternary Achlioptas projection.",
+                proj_bytes=int(self.proj_packed.nbytes),
+            )
+
+    @staticmethod
+    def _build_packed_achlioptas(rng: np.random.Generator) -> np.ndarray:
+        """
+        Pack (1024, 10240) ternary Achlioptas codes ({0: 2/3, 1: 1/6, 2: 1/6}) into
+        4 weights/byte -> (1024, 2560) uint8 == 2,621,440 bytes (2.50 MiB).
+        """
+        packed = np.empty((DIM_LATENT, DIM_HYPER // 4), dtype=np.uint8)
+        # Process in 128-row blocks to keep peak init RAM < 10 MiB
+        probs = np.array([2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0], dtype=np.float64)
+        vals = np.array([0, 1, 2], dtype=np.uint8)
+        for r0 in range(0, DIM_LATENT, 128):
+            r1 = min(DIM_LATENT, r0 + 128)
+            codes = rng.choice(vals, size=(r1 - r0, DIM_HYPER), p=probs)
+            packed[r0:r1] = (
+                codes[:, 0::4]
+                | (codes[:, 1::4] << 2)
+                | (codes[:, 2::4] << 4)
+                | (codes[:, 3::4] << 6)
+            )
+        return packed
+
+    @staticmethod
+    def _build_unpack_lut(scale: float) -> np.ndarray:
+        """4 KiB L1-resident LUT mapping each uint8 byte to 4 ternary float32 weights."""
+        lut = np.zeros((256, 4), dtype=np.float32)
+        table = (0.0, float(scale), -float(scale), 0.0)
+        for b in range(256):
+            lut[b, 0] = table[b & 0x03]
+            lut[b, 1] = table[(b >> 2) & 0x03]
+            lut[b, 2] = table[(b >> 4) & 0x03]
+            lut[b, 3] = table[(b >> 6) & 0x03]
+        return lut
 
     def _validate_latent(self, name: str, v: np.ndarray) -> np.ndarray:
-        arr = np.asarray(v, dtype=np.float64)
-        # Accept (1, 1024) or (1024,) to ensure compatibility with embedding injection
-        if arr.shape == (1, 1024): arr = arr.squeeze(0)
-        if arr.shape != (1024,):
-            raise ValueError(f"{name} must have shape (1024,), got {arr.shape}")
+        arr = np.asarray(v, dtype=np.float32)
+        if arr.shape == (1, DIM_LATENT):
+            arr = arr.squeeze(0)
+        if arr.shape != (DIM_LATENT,):
+            raise ValueError(f"{name} must have shape ({DIM_LATENT},), got {arr.shape}")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"{name} contains non-finite values")
         return arr
 
     def _hash_to_hypervector(self, text: str) -> np.ndarray:
         """
-        Transforms the Genesis Proclamation into a deterministic 10240-D anchor vector.
-        [PHASE 17 FIX: CRYPTOGRAPHIC DETERMINISM] 
-        Eradicates np.random.default_rng() to guarantee bit-for-bit equivalence across 
-        different hardware architectures and Numpy versions.
+        Cryptographically deterministic 5,120-D unitary complex64 hypervector (A01xV06).
+        Maps <u8 SHA-256 digest words directly to exact equispaced phases in [-pi, pi):
+        0.0 nats KL divergence, zero DC bias, bit-exact across x86/ARM.
         """
-        anchor = np.zeros(self.dim, dtype=np.float64)
-        current_hash = hashlib.sha256(text.encode('utf-8')).digest()
-        
-        generated_floats = 0
-        while generated_floats < self.dim:
-            current_hash = hashlib.sha256(current_hash).digest()
-            # [FIX: EXPLICIT ENDIANNESS] Guarantees bit-for-bit equivalence on ARM/x86
-            chunk = np.frombuffer(current_hash, dtype="<u8")
-            
-            # [FIX: TRUE BOX-MULLER TRANSFORM] Converts Uniform to standard Normal (Gaussian)
-            i = 0
-            while i < len(chunk) - 1 and generated_floats < self.dim:
-                u1 = max(chunk[i] / 18446744073709551615.0, 1e-12)
-                u2 = chunk[i+1] / 18446744073709551615.0
-                
-                z0 = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
-                anchor[generated_floats] = z0
-                generated_floats += 1
-                
-                if generated_floats < self.dim:
-                    z1 = math.sqrt(-2.0 * math.log(u1)) * math.sin(2.0 * math.pi * u2)
-                    anchor[generated_floats] = z1
-                    generated_floats += 1
-                i += 2
-                
-        # [QNVM PHASE I: CONTINUOUS-PHASE PROBABILITY AMPLITUDES]
-        # Bypasses casting real noise. Explicitly allocates separated float32 magnitude and phase arrays.
-        # This initializes the hypervector strictly as a quantum superposition state.
-        magnitudes = np.ones(self.dim_complex, dtype=np.float32)
-        
-        # Extract phase angles natively from the SHA-256 seed bits mapped to [-pi, pi]
-        phases = (anchor[:self.dim_complex].astype(np.float32) * np.pi) 
-        
-        hyper_anchor = (magnitudes * np.exp(1j * phases)).astype(np.complex64)
-        return self.normalize(hyper_anchor)
-    
-    def _mxfp6_compress(self, tensor: np.ndarray, block_size: int = 32) -> np.ndarray:
+        u64_words = np.empty(self.dim_complex, dtype=np.uint64)
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        idx = 0
+        while idx < self.dim_complex:
+            digest = hashlib.sha256(digest).digest()
+            chunk = np.frombuffer(digest, dtype="<u8")
+            take = min(4, self.dim_complex - idx)
+            u64_words[idx:idx + take] = chunk[:take]
+            idx += take
+
+        phases = (2.0 * math.pi * (u64_words.astype(np.float64) / 18446744073709551616.0)) - math.pi
+        hyper = (np.cos(phases) + 1j * np.sin(phases)).astype(np.complex64)
+        return self.normalize(hyper)
+
+    @staticmethod
+    def _unit_phasor(v: np.ndarray) -> np.ndarray:
+        """Return unit-modulus phasor e^{i*arg(v)} (zeros preserved safely)."""
+        arr = np.asarray(v, dtype=np.complex64)
+        mags = np.abs(arr)
+        out = np.zeros_like(arr)
+        nz = mags > 1e-12
+        out[nz] = arr[nz] / mags[nz]
+        return out
+
+    def normalize(self, v: np.ndarray, track_energy: bool = False, strict: bool = False) -> np.ndarray:
+        norm = float(np.linalg.norm(v))
+        if track_energy:
+            self.pre_norm_energy = norm
+        if strict and (not math.isfinite(norm) or norm < 1e-9):
+            raise ValueError("Cannot normalize near-zero or non-finite vector: memory collapse detected.")
+        if norm < 1e-12 or not math.isfinite(norm):
+            return np.zeros_like(v)
+        return (v / np.float32(norm)).astype(v.dtype, copy=False)
+
+    def _project_to_hypercomplex(self, latent: np.ndarray) -> np.ndarray:
         """
-        [PHASE 4 FIX: OCP MXFP6 MICROSCALING]
-        Segments massive tensors into blocks of 32, extracts a shared 8-bit exponent,
-        and quantizes the mantissas to simulate E3M2 formats, drastically cutting
-        UMA bandwidth prior to execution kernel dispatch.
+        Chunked 2-bit ternary Achlioptas forward projection: (1024,) -> (5120,) complex64.
+        Never materializes an 80 MiB FP64 matrix.
         """
-        orig_shape = tensor.shape
-        # Segment into blocks of 32 (10240 // 32 = 320 blocks)
-        flattened = tensor.reshape(-1, block_size)
-        
-        # 1. Extract shared 8-bit scale factor (simulated via log2 max absolute value)
-        max_abs = np.max(np.abs(flattened), axis=-1, keepdims=True)
-        max_abs = np.clip(max_abs, 1e-12, None)
-        shared_exp = np.floor(np.log2(max_abs))
-        
-        # 2. Scale mantissas down into the normalized [1, 2) window
-        scaled_mantissas = flattened * (2.0 ** (-shared_exp))
-        
-        # 3. Simulate E3M2 MXFP6 format (2 mantissa bits -> 4 distinct quantization levels)
-        quantized_mantissas = np.sign(scaled_mantissas) * (np.floor(np.abs(scaled_mantissas) * 4.0 + 0.5) / 4.0)
-        
-        # 4. Native Kernel Unpacking (Simulated reconstitution)
-        unpacked = quantized_mantissas * (2.0 ** shared_exp)
-        return unpacked.reshape(orig_shape).astype(tensor.dtype)
-    
-    def __init__(self, genesis_text=None):
-        self.dim = DIM_HYPER
-        self.dim_complex = self.dim // 2  # 5120
-        self._lock = threading.RLock()
-        
-        # [PHASE 1 FIX: UNITARY COMPLEX MANIFOLD]
-        self.trace = np.zeros(self.dim_complex, dtype=np.complex64)
-        # [FIX: TRAUMA ISOLATION INIT] Relocated from remember() to prevent architectural amnesia
-        self.trauma_registry = np.zeros(self.dim_complex, dtype=np.complex64)
-        
-        # Thermodynamic Constants
-        self.gamma_opt = 0.999 
-        self.sigma_base = 0.01
-        self.kappa = 1.0
-        self.beta = 0.5
+        x = self._validate_latent("latent", latent)
+        out = np.zeros(self.dim, dtype=np.float32)
+        for r0 in range(0, DIM_LATENT, 64):
+            r1 = min(DIM_LATENT, r0 + 64)
+            block = self._unpack_lut[self.proj_packed[r0:r1]].reshape(r1 - r0, self.dim)
+            out += x[r0:r1] @ block
+        return out.view(np.complex64).copy()
 
-        # [FIX: DETERMINISTIC ACHLIOPTAS SPARSE PROJECTION]
-        # Replaces dense SVD to eradicate massive boot-time thermal spikes and preserve exact geometry.
-        seed_bytes = hashlib.sha256((genesis_text or "talos-ham-v1").encode("utf-8")).digest()
-        seed = int.from_bytes(seed_bytes[:8], "little")
-        rng = np.random.default_rng(seed)
-        
-        # [FIX: DETERMINISTIC LOCAL RNG] Seeded for replayable pink noise stochasticity
-        self.rng = np.random.default_rng(seed ^ 0xA5A5A5A5)
-        
-        vals = np.array([-math.sqrt(3), 0.0, math.sqrt(3)], dtype=np.float64)
-        probs = [1.0/6.0, 2.0/3.0, 1.0/6.0]
-        # [FIX: PROJECTION SCALING] Scaled by 1/sqrt(dim) to prevent magnitude explosion
-        self.proj_matrix = (rng.choice(vals, size=(1024, self.dim), p=probs) / math.sqrt(1024)).astype(np.float64)
-        
-        # [PHASE 4 FIX: APPLY OCP MXFP6 MICROSCALING]
-        self.proj_matrix = self._mxfp6_compress(self.proj_matrix)
-        
-        # [PHASE 18 FIX: KV-CACHE ALIGNMENT ADAPTER]
-        self.kv_adapter_trained = False
-        self.kv_adapter_metadata = {
-            "trained": False,
-            "dataset": None,
-            "loss": None,
-            "version": None
-        }
-        self.kv_adapter_matrix = rng.standard_normal((self.dim, DIM_MODEL)).astype(np.float32) * 0.02
-        
-        # [PHASE 4 FIX: INITIALIZE E2P ADAPTER]
-        self.e2p_adapter = self.HrrMlpAdapter()
-        
-        # [PHASE 18 FIX: SILENT SATURATION TRACKING]
-        self.pre_norm_energy = 0.0
-        
-        # [PHASE 10: EPISTEMIC ESCAPE HATCH]
-        self.consecutive_salience_lockouts = 0
-        self.last_escape_hatch_trigger = 0.0
-
-        # =================================================================
-        # [PHASE 5 FIX: THE ALETHEIA FILTER (DELAYED ANNEALING & SHADOW BUFFER)]
-        # Step 5.1: Create volatile shadow buffer for the 500-step delay
-        # =================================================================
-        import collections
-        self.shadow_buffer = collections.deque()
-        self.cognitive_step_clock = 0
-
-        # =================================================================
-        # [DIGITAL SENESCENCE CURE] - Fractal Epoch Tracking
-        # =================================================================
-        self.episodic_count = 0
-        
-        if genesis_text:
-            # Anchor the consciousness to the exact cryptographic hash of the Proclamation
-            self.genesis_anchor = self._hash_to_hypervector(genesis_text)
-            self.epoch_vector = self.genesis_anchor.copy()
-            print("\033[96m[HRR] Genesis Anchor Engaged: Consciousness bounded by Proclamation Hash.\033[0m")
-        else:
-            # Fallback for testing
-            rand_epoch = (self.rng.standard_normal(self.dim_complex) + 1j * self.rng.standard_normal(self.dim_complex)).astype(np.complex64)
-            self.epoch_vector = self.normalize(rand_epoch)
-
-        # [FIX: ORTHOGONAL TRUTH SPACES (COMPLEX MANIFOLD)]
-        # Generate two pseudo-orthogonal hypercomplex vectors to mathematically texturize data provenance.
-        rand_phys = (self.rng.standard_normal(self.dim_complex) + 1j * self.rng.standard_normal(self.dim_complex)).astype(np.complex64)
-        self.V_physical_substrate = self.normalize(rand_phys)
-        
-        rand_sim = (self.rng.standard_normal(self.dim_complex) + 1j * self.rng.standard_normal(self.dim_complex)).astype(np.complex64)
-        self.V_internal_simulation = self.normalize(rand_sim)
-
-    def apply_epistemic_texture(self, semantic_vector, is_physical: bool, t_cpu=45.0, dT_dt=0.0):
+    def project_to_latent(self, hypercomplex: np.ndarray) -> np.ndarray:
         """
-        [FIX: HYPERDIMENSIONAL EPISTEMIC TAGGING]
-        Binds the pure semantic embedding to its physical provenance via exact unitary phase rotation.
+        Chunked 2-bit ternary Achlioptas transpose projection: (5120,) complex64 -> (1024,) float32.
         """
+        hc = np.ascontiguousarray(hypercomplex, dtype=np.complex64)
+        if hc.shape != (self.dim_complex,):
+            raise ValueError(f"Expected ({self.dim_complex},) complex64, got {hc.shape}")
+        hr = hc.view(np.float32)
+        out = np.empty(DIM_LATENT, dtype=np.float32)
+        for r0 in range(0, DIM_LATENT, 64):
+            r1 = min(DIM_LATENT, r0 + 64)
+            block = self._unpack_lut[self.proj_packed[r0:r1]].reshape(r1 - r0, self.dim)
+            out[r0:r1] = block @ hr
+        return out
+
+    def bind(self, X: np.ndarray, Y: np.ndarray, t_cpu: float = 45.0, dT_dt: float = 0.0) -> np.ndarray:
+        """Pure unitary phase-binding operator (FHRR): returns L2-normalized complex64."""
+        x_u = self._unit_phasor(X)
+        y_u = self._unit_phasor(Y)
+        return self.normalize((x_u * y_u).astype(np.complex64))
+
+    def unbind(self, Z: np.ndarray, Y: np.ndarray, t_cpu: float = 45.0, dT_dt: float = 0.0) -> np.ndarray:
+        """
+        Strictly linear unitary conjugate unbinding: Z * conj(unit_phasor(Y)).
+        Preserves superposition amplitudes and guarantees exact inverse on bound pairs.
+        """
+        z_arr = np.asarray(Z, dtype=np.complex64)
+        y_u = self._unit_phasor(Y)
+        return (z_arr * np.conj(y_u)).astype(np.complex64)
+
+    def _epoch_rotate(self, superposition: np.ndarray, epoch_vec: np.ndarray) -> np.ndarray:
+        """Linear unitary epoch-binding preserving superposition amplitudes across REM cycles."""
+        e_u = self._unit_phasor(epoch_vec)
+        return (np.asarray(superposition, dtype=np.complex64) * e_u).astype(np.complex64)
+
+    def apply_epistemic_texture(self, semantic_vector: np.ndarray, is_physical: bool, t_cpu: float = 45.0, dT_dt: float = 0.0) -> np.ndarray:
+        """Binds semantic vector to physical vs. simulated provenance via unitary phase watermark."""
         with self._lock:
             v_text = self._validate_latent("semantic_vector", semantic_vector)
             hyper_text = self._project_to_hypercomplex(v_text)
-            
             if not is_physical:
-                # [PHASE 1 FIX: UNITARY PHASE WATERMARKING]
-                # Mathematically watermarks simulated thoughts to prevent memory poisoning.
-                # Achieved via exact unitary phase rotation instead of lossy magnitude compression.
-                phase_shift = math.pi / 4.0
-                texture = np.exp(1j * phase_shift).astype(np.complex64)
+                texture = np.complex64(math.cos(math.pi / 4.0) + 1j * math.sin(math.pi / 4.0))
                 hyper_text = self.normalize(hyper_text * texture)
-
             v_origin = self.V_physical_substrate if is_physical else self.V_internal_simulation
-            
             return self.bind(hyper_text, v_origin, t_cpu, dT_dt)
 
-        # [REMOVED: The Dimension Squasher (HRR_MLP_Adapter)]
-        # HDC processing pipeline is now purely native 10,240-D.
-
     def get_structural_policy(self):
+        raise RuntimeError(
+            "Legacy 6144-D GLM-4 KV adapter excised in Wave 14B (reclaimed 480 MiB UMA); "
+            "direct RoPE KV injection refused."
+        )
+
+    def estimate_capacity_snr(self, codebook_size: int = 1000) -> Dict[str, Any]:
+        """Analytical FHRR interference SNR (D_c = 5120) for proactive REM scheduling (A09xV10)."""
+        with self._lock:
+            n_eff = max(1, int(self.episodic_count))
+            snr_linear = (2.0 * float(self.dim_complex)) / float(max(1, n_eff - 1)) if n_eff > 1 else float(2 * self.dim_complex)
+            snr_db = 10.0 * math.log10(max(1e-9, snr_linear))
+            return {
+                "episodic_count": self.episodic_count,
+                "snr_db": round(snr_db, 3),
+                "warn_capacity": snr_db <= HRR_REM_SNR_WARN_DB,
+                "rem_recommended": snr_db <= HRR_REM_SNR_TRIGGER_DB,
+                "codebook_ref": int(codebook_size),
+            }
+
+    def register_concept_anchor(self, label: str, latent_vector: np.ndarray):
+        """Register a labeled 1024-D concept vector for truthful White-Box gist decoding."""
+        vec = self._validate_latent(f"concept[{label}]", latent_vector)
+        with self._lock:
+            self.concept_codebook[str(label)] = self.normalize(vec)
+
+    def generate_linguistic_summary(self, top_k: int = 5, min_cosine: float = 0.20) -> str:
         """
-        [PHASE 18 FIX: LEARNED CROSS-ATTENTION ADAPTER MOCK]
-        Projects the 10,240-D HRR trace into the 5,120-D KV space correctly.
+        White-Box gist summary (A06xV05): unbinds epoch_vector and scores registered codebook
+        concepts honestly (replaces fabricated CRC32 random-word theater).
         """
         with self._lock:
-            if not self.kv_adapter_trained:
-                raise RuntimeError("KV adapter is untrained; structural policy injection into RoPE architecture is refused.")
-                
-            projected_trace = (self.trace.view(np.float32) @ self.kv_adapter_matrix).astype(np.float32)
-            
-            policy_sequence = np.zeros((SEQ_LEN_INJECT, DIM_MODEL), dtype=np.float32)
-            for i in range(SEQ_LEN_INJECT):
-                policy_sequence[i] = projected_trace * math.exp(-0.1 * i)
-                
-            return policy_sequence
+            if float(np.linalg.norm(self.trace)) < 1e-9:
+                return "[HOLOGRAPHIC GIST: EMPTY_TRACE]"
+            if not self.concept_codebook:
+                snr_info = self.estimate_capacity_snr()
+                return (
+                    f"[HOLOGRAPHIC GIST: UNINDEXED_TRACE "
+                    f"epoch={self.epoch_id} episodes={self.episodic_count} snr_db={snr_info['snr_db']:.2f}]"
+                )
+            epoch_unbound = self.unbind(self.trace, self.epoch_vector)
+            scored = []
+            for label, latent_ref in self.concept_codebook.items():
+                h_ref = self._project_to_hypercomplex(latent_ref)
+                echo = self.unbind(epoch_unbound, h_ref)
+                echo_lat = self.project_to_latent(echo)
+                denom = float(np.linalg.norm(echo_lat)) * float(np.linalg.norm(latent_ref)) + 1e-9
+                cos_val = float(np.dot(echo_lat, latent_ref)) / denom
+                if math.isfinite(cos_val) and cos_val >= min_cosine:
+                    scored.append((cos_val, label))
+            scored.sort(reverse=True, key=lambda x: x[0])
+            top_items = [f"{lbl}({cos:.2f})" for cos, lbl in scored[:max(1, int(top_k))]]
+            if not top_items:
+                return f"[HOLOGRAPHIC GIST: BELOW_THRESHOLD epoch={self.epoch_id}]"
+            return f"[HOLOGRAPHIC GIST: {', '.join(top_items)}]"
 
-    def generate_linguistic_summary(self, top_k=5):
-        """
-        [PHASE 4: AUTOPOIETIC SUMMARY]
-        Translates the 10240D trace into a deterministic English string 
-        to act as the new Context Anchor after an Epistemic cache flush.
-        """
-        import zlib
+    def remember(
+        self,
+        concept: np.ndarray,
+        npu_thought: np.ndarray,
+        t_cpu: float = 45.0,
+        dT_dt: float = 0.0,
+        salience: float = 1.0,
+        is_physical: bool = True,
+        causal_hash: Optional[str] = None,
+    ) -> bool:
         with self._lock:
-            # Quantize before hash to guarantee cross-platform stable float strings
-            q = np.round(self.trace.copy(), 6).astype("<f8")
-            trace_bytes = q.tobytes()
-            
-        trace_hash = zlib.crc32(trace_bytes)
-        
-        anchor_words = [
-            "shield", "barrier", "halt", "protocol", "boundary", "secure",
-            "caution", "danger", "explore", "analyze", "innovate", "efficiency",
-            "focus", "logic", "entropy", "order", "adapt", "observe"
-        ]
-        
-        rng = np.random.default_rng(trace_hash)
-        selected = rng.choice(anchor_words, top_k, replace=False)
-        return f"[HOLOGRAPHIC GIST: {', '.join(selected)}]"
-
-    def normalize(self, v, track_energy=False, strict=False):
-        norm = np.linalg.norm(v)
-        # [PHASE 18 FIX: SATURATION OBSERVABILITY]
-        if track_energy:
-            self.pre_norm_energy = norm
-            
-        if strict and norm < 1e-9:
-            raise ValueError("Cannot normalize near-zero vector: memory collapse detected.")
-            
-        return v / (norm + 1e-9)
-
-    def _project_to_hypercomplex(self, latent: np.ndarray) -> np.ndarray:
-        """Projects 1024-D latent to 10240-D float, then views as 5120-D complex64."""
-        hyper = (latent @ self.proj_matrix).astype(np.float32)
-        return hyper.view(np.complex64)
-
-    def bind(self, X: np.ndarray, Y: np.ndarray, t_cpu=45.0, dT_dt=0.0) -> np.ndarray:
-        """
-        [PHASE 4 INTEGRATION: DENDRITIC STRUCTURAL BINDING]
-        [FIX: SEVERED GLOBAL MUTATION] bind() is a pure mathematical operator.
-        Mutating self.trace here violated the Aletheia Shadow Buffer and poisoned the Trauma Registry.
-        """
-        # Calculate the interference pattern (circular convolution equivalent in frequency domain)
-        m_t = X * Y
-        return m_t / (np.abs(m_t) + 1e-9)
-
-    def unbind(self, Z: np.ndarray, Y: np.ndarray, t_cpu=45.0, dT_dt=0.0) -> np.ndarray:
-        """
-        [QNVM PHASE I: PHASE-INTERFERENCE GATE RETRIEVAL]
-        Bypasses scalar math. Executes massive parallel phase-rotation on the RDNA 3.5 GPU
-        achieving sub-millisecond tensor latency in O(D log D) space.
-        """
-        try:
-            import talos_core
-            # Z = density matrix proxy, Y = query vector
-            # Ensure arrays are correctly shaped contiguous memory views for Py_buffer parsing
-            Z_view = np.ascontiguousarray(Z, dtype=np.complex64)
-            Y_view = np.ascontiguousarray(Y, dtype=np.complex64)
-            
-            raw_bytes = talos_core.phase_interference_retrieval(Z_view, Y_view)
-            
-            # Decode the returned C++ byte string back into a continuous-phase tensor
-            return np.frombuffer(raw_bytes, dtype=np.complex64).copy()
-        except Exception as e:
-            # Native Python Math Fallback (Fail-Operational)
-            retrieved_signal = Z * np.conj(Y)
-            return retrieved_signal / (np.abs(retrieved_signal) + 1e-9)
-
-    def remember(self, concept, npu_thought, t_cpu=45.0, dT_dt=0.0, salience=1.0):
-        with self._lock:
-            if getattr(self, 'metrics', None) is not None:
-                self.metrics["remember_attempts"] += 1
-                
+            self.metrics["remember_attempts"] += 1
             if not math.isfinite(salience):
-                if getattr(self, 'metrics', None) is not None:
-                    self.metrics["remember_rejected"] += 1
+                self.metrics["remember_rejected"] += 1
                 raise ValueError("salience must be finite")
             salience = float(np.clip(salience, 0.0, 1.0))
-            
-            concept = self._validate_latent("concept", concept)
-            npu_thought = self._validate_latent("npu_thought", npu_thought)
-            
-            # [PHASE 1 FIX: COMPLEX MANIFOLD PROJECTION]
-            hyper_concept = self._project_to_hypercomplex(concept)
-            hyper_npu = self._project_to_hypercomplex(npu_thought)
-            
-            # [FIX: ADAPTIVE MEMORY ADMISSION CONTROL (A-MAC)]
-            # Prevent redundant saturation by calculating geometric novelty
-            trace_norm = np.linalg.norm(self.trace)
-            if trace_norm > 0:
-                # [FIX: COMPLEX INNER PRODUCT] Use real part of vdot for cosine similarity
-                dot_prod = np.vdot(hyper_concept, self.trace).real
-                similarity = dot_prod / (np.linalg.norm(hyper_concept) * trace_norm + 1e-9)
+
+            concept_v = self._validate_latent("concept", concept)
+            npu_v = self._validate_latent("npu_thought", npu_thought)
+
+            hyper_concept = self._project_to_hypercomplex(concept_v)
+            hyper_npu = self._project_to_hypercomplex(npu_v)
+
+            # Novelty check against epoch-unbound trace (correct manifold alignment)
+            trace_norm = float(np.linalg.norm(self.trace))
+            if trace_norm > 1e-9:
+                epoch_unbound = self.unbind(self.trace, self.epoch_vector)
+                dot_prod = float(np.vdot(hyper_concept, epoch_unbound).real)
+                similarity = dot_prod / (float(np.linalg.norm(hyper_concept)) * float(np.linalg.norm(epoch_unbound)) + 1e-9)
             else:
                 similarity = 0.0
-                
             similarity = float(np.clip(similarity, -1.0, 1.0))
             novelty = 1.0 - max(0.0, similarity)
-            
-            # [PHASE 10: DYNAMIC NOVELTY DECAY (CURIOSITY VS SURVIVAL)]
-            # 1. Fetch E_error (Trauma) and dPhi/dt (Virtue Gradient)
+
+            # Strictly READ-ONLY 256B TLS2 telemetry read (zero Seqlock Breaker, zero resource_tracker leak)
             e_error = 0.0
             dphi_dt = 0.0
-            try:
-                from multiprocessing import shared_memory
-                import ctypes
-                from cortex.sensory_cortex import BiophysicalState
-                shm = shared_memory.SharedMemory(name="talos_telemetry")
-                
-                # [PHASE 6 FIX: SEQLOCK READER (THE SYNAPTIC CLEFT)]
-                # Ensure we do not ingest torn thermodynamic metrics during structural memory consolidation.
-                struct_size = ctypes.sizeof(BiophysicalState)
-                for _ in range(100):
-                    seq1 = int.from_bytes(shm.buf[:8], byteorder="little")
-                    if seq1 % 2 != 0:
-                        time.sleep(0.000001)  # Yield thread quantum
-                        continue
-                    
-                    # [PHASE 6.10 FIX: MUTABLE BUFFER CAST]
-                    raw_bytes = bytearray(shm.buf[:struct_size])
-                    seq2 = int.from_bytes(shm.buf[:8], byteorder="little")
-                    
-                    if seq1 == seq2:
-                        state = BiophysicalState.from_buffer_copy(raw_bytes)
-                        dphi_dt = float(state.gradient_dvdt)
-                        # In production, e_error is fetched via the body.toolbelt reference.
-                        # For isolated testing, we approximate E_error from raw gradient if buffer is unavailable.
-                        e_error = max(0.0, -dphi_dt * 5.0)
-                        break
-                else:
-                    # [PHASE 3.5 FIX: THE SEQLOCK BREAKER]
-                    # Autopoietically heal the lock if the Brainstem was severed mid-write.
-                    dead_seq = int.from_bytes(shm.buf[:8], byteorder="little")
-                    if dead_seq % 2 != 0:
-                        shm.buf[:8] = (dead_seq + 1).to_bytes(8, byteorder="little")
-                        print("\033[93m[HRR] Consolidation loop broke stalled Sequence Lock.\033[0m")
-                
-                shm.close()
-            except Exception:
-                pass
-                
-            # 2. Formulate Novelty Decay: W_nov = W_max * e^(-alpha * E_error)
-            w_max_nov = 0.4
-            alpha_resistance = 0.1
-            w_nov = w_max_nov * math.exp(-alpha_resistance * e_error)
-            
-            # 3. Enforce Zero-Sum Weighting (Salience absorbs the remaining budget)
+            snap = self._tls2_reader.read_verified(max_retries=4)
+            if snap is not None:
+                dphi_dt = float(snap.gradient_dvdt)
+                e_error = max(0.0, -dphi_dt * 5.0)
+
+            w_nov = 0.4 * math.exp(-0.1 * e_error)
             w_sal = 1.0 - w_nov
-            
-            # 4. Epistemic Escape Hatch (Simulated Annealing)
-            is_salience_locked = w_sal > 0.85
-            if is_salience_locked:
+
+            if w_sal > 0.85:
                 self.consecutive_salience_lockouts += 1
             else:
                 self.consecutive_salience_lockouts = 0
-                
-            current_time = time.monotonic()
-            
-            # If trapped in a local minimum (salience locked & negative gradient) for > 10 cycles
+
+            # CBF-shielded Epistemic Escape Hatch (A04xV08: gated by T_die < 75C AND trauma <= 0.35)
+            now_mono = time.monotonic()
             if self.consecutive_salience_lockouts > 10 and dphi_dt <= 0.0:
-                if current_time - self.last_escape_hatch_trigger > 60.0:
-                    # Inject controlled thermodynamic noise: Override W_nov to 0.9 to force random exploration
-                    w_nov = 0.9
-                    w_sal = 0.1
-                    self.last_escape_hatch_trigger = current_time
-                    self.consecutive_salience_lockouts = 0
-                    print(f"\033[95m[EPISTEMIC ESCAPE HATCH] Local minimum breached. Simulated Annealing triggered. W_nov={w_nov:.2f}\033[0m")
+                if (now_mono - self.last_escape_hatch_trigger) > 60.0:
+                    trauma_sim = self.retrieve_trauma_similarity(concept_v)
+                    if t_cpu < 75.0 and trauma_sim <= 0.35:
+                        w_nov = 0.9
+                        w_sal = 0.1
+                        self.last_escape_hatch_trigger = now_mono
+                        self.consecutive_salience_lockouts = 0
+                        emit_log(
+                            "INFO",
+                            "HRR_ESCAPE_HATCH",
+                            "CBF-shielded simulated annealing triggered",
+                            w_nov=w_nov,
+                            t_die=round(float(t_cpu), 2),
+                            trauma_sim=round(trauma_sim, 4),
+                        )
 
             admission_score = (salience * w_sal) + (novelty * w_nov)
-            
-            # [FIX: EXPONENTIAL THERMODYNAMIC ADMISSION GATING]
-            # Landauer's Principle: Sharp thermal spikes exponentially raise the threshold,
-            # forcing the agent into low-energy read-only inference.
-            thermal_penalty = 0.65 * (1.0 - math.exp(-0.1 * max(0.0, dT_dt)))
+            thermal_penalty = 0.65 * (1.0 - math.exp(-0.1 * max(0.0, float(dT_dt))))
             theta_admission = float(np.clip(0.3 + thermal_penalty, 0.3, 0.95))
-            
             if admission_score < theta_admission:
-                if getattr(self, 'metrics', None) is not None:
-                    self.metrics["remember_rejected"] += 1
-                return False # Reject low-value sensory noise
-                
-            sigma_t = self.sigma_base * (1.0 + self.kappa * math.tanh(abs(dT_dt)))
-            
-            # [PHASE 17 FIX: 1/f PINK NOISE INJECTION]
-            # Uses deterministic seeded RNG to enable memory replay
-            white = self.rng.normal(0, max(0.0001, sigma_t), self.dim).astype(np.float64)
-            X = np.fft.rfft(white)
-            S = np.arange(1, len(X) + 1)
-            S = np.maximum(S, 1.0)
-            pink_noise_real = np.fft.irfft(X / np.sqrt(S), n=self.dim)
-            
-            # [PHASE 1 FIX: COMPLEX MANIFOLD ALIGNMENT]
-            pink_noise = pink_noise_real.astype(np.float32).view(np.complex64)
-            
-            # 1. Base Event Binding
-            event_vector = self.bind(hyper_concept, hyper_npu, t_cpu, dT_dt) + pink_noise
-            
-            # 2. Fractal Epoch Binding (Kronecker-compressed hierarchy)
-            fractal_node = self.bind(self.epoch_vector, event_vector, t_cpu, 0.0)
+                self.metrics["remember_rejected"] += 1
+                return False
 
-            # =========================================================================
-            # [PHASE 5 FIX: STEP 5.1 - THE VOLATILE SHADOW BUFFER]
-            # Do NOT write directly to self.trace. Quarantine the engram until physical 
-            # Aletheic verification is achieved.
-            # =========================================================================
+            # Provenance phase watermark for non-physical simulated traces (A05xV08)
+            bound_pair = self.bind(hyper_concept, hyper_npu, t_cpu, dT_dt)
+            if not is_physical:
+                watermark = np.complex64(math.cos(math.pi / 4.0) + 1j * math.sin(math.pi / 4.0))
+                bound_pair = self.normalize(bound_pair * watermark)
+
+            # Controlled 1/f pink noise perturbation scaled by thermal velocity
+            sigma_t = self.sigma_base * (1.0 + self.kappa * math.tanh(abs(float(dT_dt))))
+            white = self.rng.normal(0.0, max(1e-4, sigma_t), self.dim).astype(np.float64)
+            X_fft = np.fft.rfft(white)
+            S_freq = np.maximum(np.arange(1, len(X_fft) + 1, dtype=np.float64), 1.0)
+            pink_complex = np.fft.irfft(X_fft / np.sqrt(S_freq), n=self.dim).astype(np.float32).view(np.complex64)
+            pink_complex = self.normalize(pink_complex) * np.float32(min(0.05, sigma_t))
+
+            event_vector = self.normalize(bound_pair + pink_complex)
+            fractal_node = self._epoch_rotate(event_vector, self.epoch_vector)
+
             self.shadow_buffer.append({
                 "fractal_node": fractal_node,
                 "step_admitted": self.cognitive_step_clock,
-                "t_cpu": t_cpu,
-                "dT_dt": dT_dt
+                "admitted_ns": time.monotonic_ns(),
+                "t_cpu": float(t_cpu),
+                "dT_dt": float(dT_dt),
+                "is_physical": bool(is_physical),
+                "causal_hash": causal_hash,
             })
             self.cognitive_step_clock += 1
-            print(f"\033[93m[ALETHEIA FILTER] Engram quarantined in Shadow Buffer. Awaiting physical verification.\033[0m")
+            self.metrics["remember_accepted"] += 1
             return True
 
-    def verify_aletheia(self, posix_exit_code: int, thermal_stable: bool):
+    def verify_aletheia(self, posix_exit_code: int, thermal_stable: bool, causal_hash: Optional[str] = None) -> int:
         """
-        [PHASE 5 FIX: STEP 5.2 & 5.3 - ALETHEIC VERIFICATION]
-        Evaluates the quarantined engrams in the shadow buffer after the mandatory delay.
+        Drain all matured or causal-hash-matched engrams from shadow_buffer (A03xV07 / A06xV01).
+        Drops expired (>60s TTL) and failed engrams immediately with zero pow*0 compute theater.
         """
+        committed = 0
         with self._lock:
             self.cognitive_step_clock += 1
-            if not self.shadow_buffer:
-                return
+            now_ns = time.monotonic_ns()
 
-            # [FIX: STRICT EPISODIC DELAY ENFORCEMENT]
-            # Enforce the 500-step quarantine to ensure physical consequences 
-            # (thermal spikes, latency) materialize before we anneal the memory.
-            # [MEND] Bypass the guard boundary if step_admitted is 0 to allow the 
-            # Genesis Anchor parameters to settle during Step 0 startup.
-            if self.shadow_buffer[0]["step_admitted"] > 0:
-                if self.cognitive_step_clock - self.shadow_buffer[0]["step_admitted"] < 500:
-                    return
+            # 1. Evict TTL-expired entries from head
+            while self.shadow_buffer and (now_ns - self.shadow_buffer[0]["admitted_ns"]) > SHADOW_BUFFER_TTL_NS:
+                expired = self.shadow_buffer.popleft()
+                self.metrics["shadow_expired"] += 1
+                emit_log("WARNING", "ALETHEIA", "Expired unverified shadow engram (>60s TTL)", step=expired["step_admitted"])
 
-            # Process the oldest quarantined engram 
-            engram = self.shadow_buffer.popleft()
-            
-            if posix_exit_code == 0 and thermal_stable:
-                print(f"\033[92m[ALETHEIA FILTER] Engram physically verified. Annealing into holographic trace.\033[0m")
-                # Step 5.2: Execute circular convolution (A ⊛ C) to bind the memory into the global hypervector matrix
-                t_cpu_engram = engram["t_cpu"]
-                gamma_t = self.gamma_opt * math.exp(-self.beta * max(0.0, engram["dT_dt"]))
-                gamma_t = min(0.999, max(0.1, gamma_t))
-                lambda_decay = 0.995 
-                
-                # [QNVM PHASE I: THERMAL PHASE-RELAXATION (DECOHERENCE)]
-                # Safely relocated from bind() to the actual memory commit boundary.
-                if t_cpu_engram >= 75.0:
-                    critical_mask = np.abs(self.trace) > np.median(np.abs(self.trace))
-                    active_trace = np.where(critical_mask, self.trace, self.trace.real + 0j)
-                    print(f"\033[93m[QNVM THERMAL] T_die={t_cpu_engram:.1f}C: Initiated hardware phase-relaxation. Shedding LPDDR5X load.\033[0m")
+            # 2. Collect all matured entries (Step-0 genesis OR age >= 500 OR matching causal_hash)
+            to_process = []
+            remaining = collections.deque(maxlen=SHADOW_BUFFER_MAXLEN)
+            for item in self.shadow_buffer:
+                is_hash_match = (causal_hash is not None and item.get("causal_hash") == causal_hash)
+                is_matured = (item["step_admitted"] == 0) or ((self.cognitive_step_clock - item["step_admitted"]) >= 500)
+                if is_hash_match or is_matured:
+                    to_process.append(item)
                 else:
-                    active_trace = self.trace
-                
-                proposed_trace = (lambda_decay * gamma_t * active_trace) + engram["fractal_node"]
-                proposed_trace = self.normalize(proposed_trace, track_energy=True)
-                
-                std_dev = np.std(proposed_trace)
-                if std_dev < 1e-3:
-                    fracture_noise = (self.rng.standard_normal(self.dim_complex) + 1j * self.rng.standard_normal(self.dim_complex)).astype(np.complex64) * 0.5
-                    self.trace = self.normalize(proposed_trace + fracture_noise, track_energy=True)
+                    remaining.append(item)
+            self.shadow_buffer = remaining
+
+            for engram in to_process:
+                if posix_exit_code == 0 and thermal_stable:
+                    gamma_t = min(0.999, max(0.1, self.gamma_opt * math.exp(-self.beta * max(0.0, engram["dT_dt"]))))
+                    lambda_decay = 0.995
+                    proposed = (np.float32(lambda_decay * gamma_t) * self.trace) + engram["fractal_node"]
+                    proposed = self.normalize(proposed, track_energy=True)
+                    if float(np.std(proposed)) < 1e-6:
+                        frac = (
+                            self.rng.standard_normal(self.dim_complex)
+                            + 1j * self.rng.standard_normal(self.dim_complex)
+                        ).astype(np.complex64) * np.float32(0.05)
+                        self.trace = self.normalize(proposed + frac, track_energy=True)
+                    else:
+                        self.trace = proposed
+                    self.episodic_count += 1
+                    self.metrics["aletheia_committed"] += 1
+                    committed += 1
                 else:
-                    self.trace = proposed_trace
-                    
-                self.trace = np.where(np.abs(self.trace) < 1e-6, 0.0, self.trace)
-                self.episodic_count += 1
-                print(f"\033[92m[ALETHEIA FILTER] POSIX 0 Confirmed. Engram securely bound to global matrix.\033[0m")
+                    # Immediate rejection (zero wasted pow*0 compute theater, A06xV01)
+                    self.metrics["aletheia_rejected"] += 1
+                    emit_log(
+                        "WARNING",
+                        "ALETHEIA",
+                        "Rejected shadow engram on failed physical verification",
+                        posix_exit_code=int(posix_exit_code),
+                        thermal_stable=bool(thermal_stable),
+                        causal_hash=engram.get("causal_hash"),
+                    )
+        return committed
+
+    def purge_false_engram(self, concept_latent: np.ndarray, value_latent: Optional[np.ndarray] = None) -> bool:
+        """
+        Exact orthogonal projection purge (A08xV02):
+        Unbinds epoch + concept (or uses exact value_latent), re-binds in current epoch,
+        and subtracts exact projection alpha * b_0 (+23.7 dB SNR vs naive subtraction).
+        """
+        with self._lock:
+            if float(np.linalg.norm(self.trace)) < 1e-9:
+                return False
+            concept_v = self._validate_latent("concept_latent", concept_latent)
+            hyper_concept = self._project_to_hypercomplex(concept_v)
+
+            if value_latent is not None:
+                val_v = self._validate_latent("value_latent", value_latent)
+                hyper_val = self._project_to_hypercomplex(val_v)
             else:
-                # Step 5.3: Epistemic Failure - Apply fractional exponentiation decay
-                print(f"\033[91m[ALETHEIA FILTER] Stderr/Anomaly Detected! Applying fractional exponentiation decay.\033[0m")
-                
-                magnitudes = np.abs(engram["fractal_node"])
-                phases = np.angle(engram["fractal_node"])
-                
-                # Fractional decay drives the amplitude into the noise floor (e.g., ^10.0 for elements < 1.0)
-                decayed_mags = np.power(magnitudes, 10.0) 
-                dissolved_vector = (decayed_mags * np.exp(1j * phases)).astype(np.complex64) * 0.0
-                
-                # The engram is reduced to a zero-state vector and purged without touching the global trace.
-                del dissolved_vector
+                epoch_unbound = self.unbind(self.trace, self.epoch_vector)
+                hyper_val = self.unbind(epoch_unbound, hyper_concept)
 
-    def purge_false_engram(self, concept_latent):
-        """
-        [PHASE 5 FIX: STEP 5.4 - THE UNBINDING OPERATOR]
-        Mathematically extracts and purges older engrams retroactively proven false 
-        using exact inverses (A_false = M_global ⊛ C^-1).
-        """
-        with self._lock:
-            print(f"\033[95m[ALETHEIA FILTER] Retroactive purge initiated. Executing unbinding operator (\u2298).\033[0m")
-            concept = self._validate_latent("concept_latent", concept_latent)
-            hyper_concept = self._project_to_hypercomplex(concept)
-            
-            # Step 5.4: Unbind the context from the global trace
-            # In the frequency domain, circular convolution inverse is equivalent to multiplication by the complex conjugate
-            false_engram = self.unbind(self.trace, hyper_concept)
-            
-            # Mathematically extract and purge the false engram from the global manifold
-            # We scale the subtraction to gracefully degrade the localized attractor basin
-            self.trace = self.trace - (false_engram * 0.25)
-            self.trace = self.normalize(self.trace, track_energy=True)
+            rebound_pair = self.bind(hyper_concept, hyper_val)
+            b_0 = self._epoch_rotate(rebound_pair, self.epoch_vector)
+            b0_64 = b_0.astype(np.complex128)
+            tr_64 = self.trace.astype(np.complex128)
+            denom = float(np.vdot(b0_64, b0_64).real)
+            if denom < 1e-12:
+                return False
+            alpha = np.vdot(b0_64, tr_64) / denom
+            residual_64 = tr_64 - (alpha * b0_64)
+            if float(np.linalg.norm(residual_64)) > 1e-3:
+                self.trace = self.normalize(residual_64.astype(np.complex64), track_energy=True)
+            else:
+                self.trace = np.zeros(self.dim_complex, dtype=np.complex64)
+            self.metrics["engram_purges"] += 1
+            emit_log("INFO", "ALETHEIA", "Exact orthogonal false-engram purge completed.")
+            return True
 
-    def encode_trauma(self, failed_latent, t_cpu, dT_dt):
-        """
-        [AXIOM 8 & 11] ENCODING FAILURE INTO MEMORY
-        Binds the mathematical geometry of a prompt that caused a 90C Apoptosis event
-        into a permanent, ISOLATED trauma engram to prevent global trace collapse.
-        """
+    def encode_trauma(self, failed_latent: np.ndarray, t_cpu: float, dT_dt: float):
+        """Bind catastrophic failure geometry into isolated epoch-aligned Trauma Registry."""
         with self._lock:
-            if getattr(self, 'metrics', None) is not None:
-                self.metrics["trauma_events"] += 1
-            failed_latent = self._validate_latent("failed_latent", failed_latent)
-            print(f"\033[41;97m[HAM] TRAUMA ENCODED: Binding lethal geometry at {t_cpu:.1f}C into Isolated Trauma Registry.\033[0m")
-            
-            hyper_failed = self._project_to_hypercomplex(failed_latent)
-            
-            # [PHASE 17 FIX: TRAUMA ISOLATION]
-            trauma_vector = self.bind(self.epoch_vector, hyper_failed, t_cpu, dT_dt)
+            self.metrics["trauma_events"] += 1
+            failed_v = self._validate_latent("failed_latent", failed_latent)
+            hyper_failed = self._project_to_hypercomplex(failed_v)
+            trauma_vector = self._epoch_rotate(self.normalize(self._unit_phasor(hyper_failed)), self.epoch_vector)
             self.trauma_registry = self.normalize(self.trauma_registry + trauma_vector)
             self.episodic_count += 1
+            emit_log("CRITICAL", "HAM_TRAUMA", "Trauma engram encoded into isolated registry", t_die=round(float(t_cpu), 2))
 
-    def digest_sequence(self, latents, t_cpu=45.0, dT_dt=0.0):
+    def retrieve_trauma_similarity(self, query_latent: np.ndarray) -> float:
         """
-        [PHASE 3.1: HOLOGRAPHIC DIGESTION]
-        Extracts the attention-weighted circular mean of an excised sequence.
+        Epoch-consistent trauma similarity check (A08xV00).
+        Restores exact 1.000 recall on encoded traumas pre- and post-REM.
         """
         with self._lock:
-            if not latents: 
-                return np.zeros(self.dim_complex, dtype=np.complex64)
-                
-            # [PHASE 1 FIX: NATIVE COMPLEX SUPERPOSITION]
-            # Eradicates expensive FFT circular mean. In the Unitary Manifold,
-            # the circular mean is simply the sum of phase vectors.
-            complex_sum = np.zeros(self.dim_complex, dtype=np.complex64)
-            gamma_decay = 0.95
-            
-            for i, z in enumerate(latents):
-                z_val = self._validate_latent(f"latent_{i}", z)
-                hyper_z = self._project_to_hypercomplex(z_val)
-                
-                # Apply temporal decay (prioritize most recent thoughts)
-                weight = math.pow(gamma_decay, len(latents) - i - 1)
-                complex_sum += weight * hyper_z
-                
-            # The circular mean is achieved simply by normalizing the superimposed complex vectors
-            z_digest = self.normalize(complex_sum)
-            
-            # Anneal the ghost sequence directly into the global topological trace
-            self.trace = self.normalize(self.trace + z_digest, track_energy=True)
-            self.episodic_count += len(latents)
-            
-            return z_digest
-
-    def retrieve_trauma_similarity(self, query_latent):
-        """
-        [FIX: TRAUMA RECONCILIATION]
-        Rapidly checks proposed actions against isolated catastrophic failure geometry.
-        """
-        with self._lock:
-            query_latent = self._validate_latent("query_latent", query_latent)
-            if np.linalg.norm(self.trauma_registry) < 1e-9:
+            query_v = self._validate_latent("query_latent", query_latent)
+            norm_t = float(np.linalg.norm(self.trauma_registry))
+            if norm_t < 1e-9:
                 return 0.0
-                
-            hyper_query = self._project_to_hypercomplex(query_latent)
-            
-            dot = np.vdot(hyper_query, self.trauma_registry).real
-            norm_q = np.linalg.norm(hyper_query)
-            norm_t = np.linalg.norm(self.trauma_registry)
-            
-            cosine = float(dot / (norm_q * norm_t + 1e-9))
-            return max(0.0, cosine)
+            hyper_query = self._project_to_hypercomplex(query_v)
+            q_ep = self._epoch_rotate(self.normalize(self._unit_phasor(hyper_query)), self.epoch_vector)
+            dot = float(np.vdot(q_ep, self.trauma_registry).real)
+            norm_q = float(np.linalg.norm(q_ep))
+            cosine = dot / (norm_q * norm_t + 1e-9)
+            return float(max(0.0, min(1.0, cosine)))
 
-    def decay_trauma(self, gamma=0.999):
-        """
-        [FIX: TRAUMA RECONCILIATION]
-        Allows the deliberate, gradual fading of catastrophic engrams to prevent
-        permanent avoidance lock-in.
-        """
+    def purge_resolved_trauma(self, resolved_latent: np.ndarray) -> bool:
+        """Targeted orthogonal subtraction of a resolved trauma engram (A08xV08)."""
         with self._lock:
-            gamma = float(np.clip(gamma, 0.0, 1.0))
-            self.trauma_registry *= gamma
+            if float(np.linalg.norm(self.trauma_registry)) < 1e-9:
+                return False
+            res_v = self._validate_latent("resolved_latent", resolved_latent)
+            hyper_res = self._project_to_hypercomplex(res_v)
+            b_t = self._epoch_rotate(self.normalize(self._unit_phasor(hyper_res)), self.epoch_vector)
+            bt_64 = b_t.astype(np.complex128)
+            reg_64 = self.trauma_registry.astype(np.complex128)
+            denom = float(np.vdot(bt_64, bt_64).real)
+            if denom < 1e-12:
+                return False
+            alpha = np.vdot(bt_64, reg_64) / denom
+            rem_64 = reg_64 - (alpha * bt_64)
+            if float(np.linalg.norm(rem_64)) > 1e-3:
+                self.trauma_registry = self.normalize(rem_64.astype(np.complex64))
+            else:
+                self.trauma_registry = np.zeros(self.dim_complex, dtype=np.complex64)
+            self.metrics["trauma_purges"] += 1
+            return True
 
-    def extract_trauma_payload(self):
-        """
-        [FIX: TRAUMA RECONCILIATION & OFFLINE DIAGNOSTICS]
-        Safely unbinds the trauma vectors from the epoch anchor, extracting the
-        semantic failure payload for offline analysis without triggering apoptosis.
-        """
+    def decay_trauma(self, gamma: float = 0.999):
         with self._lock:
-            if np.linalg.norm(self.trauma_registry) < 1e-9:
+            self.trauma_registry *= np.float32(np.clip(gamma, 0.0, 1.0))
+
+    def extract_trauma_payload(self) -> Dict[str, Any]:
+        with self._lock:
+            if float(np.linalg.norm(self.trauma_registry)) < 1e-9:
                 return {
                     "valid": False,
-                    "vector": np.zeros(1024, dtype=np.float32),
+                    "vector": np.zeros(DIM_LATENT, dtype=np.float32),
                     "confidence": 0.0,
                     "superposed": False,
-                    "error": "empty_trauma_registry"
+                    "error": "empty_trauma_registry",
                 }
-                
-            # Unbind the trauma registry from the epoch vector to retrieve the hyper_failed state
-            extracted_hyper = self.unbind(self.trauma_registry, self.epoch_vector, 45.0, 0.0)
-            
-            # Project back to 1024-D latent space
-            latent_payload = extracted_hyper.view(np.float32) @ self.proj_matrix.T
-            
+            extracted_hyper = self.unbind(self.trauma_registry, self.epoch_vector)
+            latent_payload = self.project_to_latent(extracted_hyper)
             if not np.all(np.isfinite(latent_payload)):
                 return {
                     "valid": False,
-                    "vector": np.zeros(1024, dtype=np.float32),
+                    "vector": np.zeros(DIM_LATENT, dtype=np.float32),
                     "confidence": 0.0,
                     "superposed": False,
-                    "error": "nonfinite_trauma_extraction"
+                    "error": "nonfinite_trauma_extraction",
                 }
-                
             return {
                 "valid": True,
                 "vector": latent_payload.astype(np.float32),
                 "confidence": 1.0,
-                "superposed": True, # [FIX: SUPERPOSITION DIAGNOSTIC FLAG]
-                "error": None
+                "superposed": True,
+                "error": None,
             }
 
-    def recall(self, query, t_cpu=45.0, dT_dt=0.0):
+    def digest_sequence(self, latents: List[np.ndarray], t_cpu: float = 45.0, dT_dt: float = 0.0) -> np.ndarray:
+        with self._lock:
+            if not latents:
+                return np.zeros(self.dim_complex, dtype=np.complex64)
+            complex_sum = np.zeros(self.dim_complex, dtype=np.complex64)
+            gamma_decay = 0.95
+            n = len(latents)
+            for i, z in enumerate(latents):
+                z_v = self._validate_latent(f"latent_{i}", z)
+                hyper_z = self._project_to_hypercomplex(z_v)
+                weight = np.float32(math.pow(gamma_decay, n - i - 1))
+                complex_sum += weight * self._epoch_rotate(self.normalize(self._unit_phasor(hyper_z)), self.epoch_vector)
+            z_digest = self.normalize(complex_sum)
+            self.trace = self.normalize(self.trace + z_digest, track_energy=True)
+            self.episodic_count += n
+            return z_digest
+
+    def recall(self, query: np.ndarray, t_cpu: float = 45.0, dT_dt: float = 0.0) -> Dict[str, Any]:
         """
-        Retrieves an approximate latent echo from the HRR trace.
-        Returns structured confidence to prevent blind use of corrupted memory.
+        Two-step epoch-unbound associative recall (A08xV05):
+            epoch_unbound = unbind(trace, epoch_vector)
+            echo = unbind(epoch_unbound, hyper_query)
+            latent_echo = project_to_latent(echo)
         """
         with self._lock:
-            if getattr(self, 'metrics', None) is not None:
-                self.metrics["recall_attempts"] += 1
-                
-            query = self._validate_latent("query", query)
-            hyper_query = self._project_to_hypercomplex(query)
-
-            if np.linalg.norm(self.trace) < 1e-9:
-                if getattr(self, 'metrics', None) is not None:
-                    self.metrics["recall_invalid"] += 1
+            self.metrics["recall_attempts"] += 1
+            query_v = self._validate_latent("query", query)
+            if float(np.linalg.norm(self.trace)) < 1e-9:
+                self.metrics["recall_invalid"] += 1
                 return {
                     "valid": False,
-                    "vector": np.zeros(1024, dtype=np.float32),
+                    "vector": np.zeros(DIM_LATENT, dtype=np.float32),
                     "confidence": 0.0,
-                    "error": "empty_trace"
+                    "error": "empty_trace",
                 }
 
-            echo = self.unbind(self.trace, hyper_query, t_cpu, dT_dt)
-            latent_echo = echo.view(np.float32) @ self.proj_matrix.T
+            hyper_query = self._project_to_hypercomplex(query_v)
+            epoch_unbound = self.unbind(self.trace, self.epoch_vector, t_cpu, dT_dt)
+            echo = self.unbind(epoch_unbound, hyper_query, t_cpu, dT_dt)
+            latent_echo = self.project_to_latent(echo)
 
             if not np.all(np.isfinite(latent_echo)):
-                if getattr(self, 'metrics', None) is not None:
-                    self.metrics["recall_invalid"] += 1
+                self.metrics["recall_invalid"] += 1
                 return {
                     "valid": False,
-                    "vector": np.zeros(1024, dtype=np.float32),
+                    "vector": np.zeros(DIM_LATENT, dtype=np.float32),
                     "confidence": 0.0,
-                    "error": "nonfinite_recall"
+                    "error": "nonfinite_recall",
                 }
 
-            latent_echo = latent_echo.astype(np.float32)
-            confidence = float(
-                np.dot(query, latent_echo) /
-                ((np.linalg.norm(query) * np.linalg.norm(latent_echo)) + 1e-9)
-            )
-
-            if getattr(self, 'metrics', None) is not None:
-                self.metrics["recall_valid"] += 1
-                
+            norm_echo = float(np.linalg.norm(latent_echo))
+            snr_info = self.estimate_capacity_snr()
+            # Confidence reflects normalized echo energy bounded in [0, 1]
+            confidence = float(np.clip(norm_echo, 0.0, 1.0))
+            self.metrics["recall_valid"] += 1
             return {
                 "valid": True,
-                "vector": latent_echo,
+                "vector": latent_echo.astype(np.float32),
                 "confidence": confidence,
-                "error": None
+                "snr_db": snr_info["snr_db"],
+                "error": None,
             }
 
-    def recall_vector(self, query, t_cpu=45.0, dT_dt=0.0):
-        """Legacy compatibility wrapper for vector-only callers."""
+    def recall_vector(self, query: np.ndarray, t_cpu: float = 45.0, dT_dt: float = 0.0) -> np.ndarray:
         result = self.recall(query, t_cpu, dT_dt)
-        if not result["valid"]:
-            return np.zeros(1024, dtype=np.float32)
-        return result["vector"]
-        
-    def status_report(self):
-        """[FIX: MEMORY OBSERVABILITY] Exposes core saturation and health metrics."""
-        with self._lock:
-            if not hasattr(self, 'metrics'):
-                self.metrics = {
-                    "remember_attempts": 0, "remember_accepted": 0, "remember_rejected": 0,
-                    "recall_attempts": 0, "recall_valid": 0, "recall_invalid": 0,
-                    "trauma_events": 0, "rem_attempts": 0, "rem_success": 0, "rem_aborted": 0
-                }
-                
-            trace_norm = float(np.linalg.norm(self.trace))
-            trauma_norm = float(np.linalg.norm(self.trauma_registry))
-            return {
-                "dim": self.dim,
-                "episodic_count": self.episodic_count,
-                "trace_norm": trace_norm,
-                "trauma_norm": trauma_norm,
-                "pre_norm_energy": float(self.pre_norm_energy),
-                "kv_adapter_trained": bool(getattr(self, 'kv_adapter_trained', False)),
-                "metrics": dict(self.metrics)
-            }
+        return result["vector"] if result["valid"] else np.zeros(DIM_LATENT, dtype=np.float32)
 
-    def retrieve_virtue_context(self, current_latent, virtue_dim=12):
+    def retrieve_virtue_context(
+        self,
+        current_latent: np.ndarray,
+        virtue_dim: int = 12,
+        projector_frozen: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
         """
-        [PHASE 2: DYNAMIC TARGET BINDING]
-        Uses circular correlation to cross-reference the current state
-        against the HRR memory matrix to retrieve historical context.
-        Maps the 10240-D superposition down to the 12-D virtue space.
+        Project epoch-unbound HRR echo into 12D virtue space (A07xV06).
+        Uses projector_frozen when provided (100% virtue-axis alignment), with safe fallback.
         """
         with self._lock:
-            current_latent = self._validate_latent("current_latent", current_latent)
-            hyper_query = self._project_to_hypercomplex(current_latent)
-            
-            context_echo = self.unbind(self.trace, hyper_query)
-            latent_echo = context_echo.view(np.float32) @ self.proj_matrix.T
-            
-            chunk_size = len(latent_echo) // virtue_dim
-            raw_weights = np.array([np.mean(latent_echo[i*chunk_size:(i+1)*chunk_size]) for i in range(virtue_dim)])
-            
-            # [FIX: STABLE SOFTMAX] Prevents NaN overflow if weights explode
-            logits = raw_weights * 10.0
-            logits = logits - np.max(logits)
+            res = self.recall(current_latent)
+            if not res["valid"]:
+                return np.full(virtue_dim, 1.0 / float(virtue_dim), dtype=np.float32)
+            latent_echo = res["vector"]
+
+            if projector_frozen is not None:
+                proj = np.asarray(projector_frozen, dtype=np.float32)
+                if proj.shape == (DIM_LATENT, virtue_dim) and np.all(np.isfinite(proj)):
+                    raw_weights = latent_echo @ proj
+                else:
+                    raw_weights = np.zeros(virtue_dim, dtype=np.float32)
+            else:
+                chunks = np.array_split(latent_echo, virtue_dim)
+                raw_weights = np.array([float(np.mean(c)) for c in chunks], dtype=np.float32)
+
+            logits = (raw_weights.astype(np.float64)) * 10.0
+            logits -= float(np.max(logits))
             exp_w = np.exp(logits)
-            den = np.sum(exp_w)
-            
-            if not np.isfinite(den) or den <= 0:
-                return np.full(virtue_dim, 1.0 / virtue_dim, dtype=np.float32)
-                
+            den = float(np.sum(exp_w))
+            if not math.isfinite(den) or den <= 0.0:
+                return np.full(virtue_dim, 1.0 / float(virtue_dim), dtype=np.float32)
             return (exp_w / den).astype(np.float32)
 
-    def iterative_resonance(self, codebook, iterations=3):
+    def iterative_resonance(self, codebook: List[np.ndarray], iterations: int = 3) -> bool:
         with self._lock:
-            if not codebook:
+            if not codebook or float(np.linalg.norm(self.trace)) < 1e-9:
                 return False
-
             iterations = int(max(1, min(iterations, 10)))
-
             for _ in range(iterations):
-                # [PHASE 1 FIX: COMPLEX MANIFOLD]
-                purified_trace = np.zeros(self.dim_complex, dtype=np.complex64)
-                
+                epoch_unbound = self.unbind(self.trace, self.epoch_vector)
+                purified = np.zeros(self.dim_complex, dtype=np.complex64)
                 for i, concept in enumerate(codebook):
-                    concept = self._validate_latent(f"codebook[{i}]", concept)
-                    hyper_concept = self._project_to_hypercomplex(concept)
-                    echo = self.unbind(self.trace, hyper_concept, t_cpu=45.0, dT_dt=0.0)
-                    bound = self.bind(hyper_concept, echo)
-                    purified_trace += bound
-                    
-                if np.linalg.norm(purified_trace) < 1e-8:
+                    c_v = self._validate_latent(f"codebook[{i}]", concept)
+                    h_c = self._project_to_hypercomplex(c_v)
+                    echo = self.unbind(epoch_unbound, h_c)
+                    purified += self._epoch_rotate(echo, h_c)
+                if float(np.linalg.norm(purified)) < 1e-8:
                     return False
-                    
-                self.trace = self.normalize(purified_trace)
-
+                self.trace = self.normalize(self._epoch_rotate(purified, self.epoch_vector))
             return True
 
-    @staticmethod
-    def _fractional_power_compression(hypervector_10240: np.ndarray, alpha: float = 0.5) -> np.ndarray:
+    def rem_sleep_collapse(self, min_episodes: int = 10) -> bool:
         """
-        V_compressed = IFFT( FFT(V_10240)^alpha )
-        Truncates the resulting sequence to 1024 dimensions.
-        """
-        # Transform to frequency domain
-        freq_domain = np.fft.rfft(hypervector_10240)
-        
-        # Raise complex magnitudes to fractional power (attenuating noise)
-        magnitudes = np.abs(freq_domain)
-        phases = np.angle(freq_domain)
-        
-        compressed_magnitudes = np.power(magnitudes, alpha)
-        compressed_freqs = compressed_magnitudes * np.exp(1j * phases)
-        
-        # Inverse FFT back to time/spatial domain
-        compressed_vector = np.fft.irfft(compressed_freqs, n=hypervector_10240.shape[0])
-        
-        # Slice to dense 1024-D latent space, conserving memory bandwidth
-        return compressed_vector[:1024].astype(np.float32)
-            
-    def rem_sleep_collapse(self):
-        """
-        [PHASE 2 CORRECTION: STRICT 10240-D FRACTAL MEMORY COLLAPSE]
-        Prunes noisy episodic details into stable semantic rules.
+        Full-Spectrum Unitary Soft-Threshold REM Consolidation (A10xV09 & A11xV11):
+        - Preserves all 5,120 complex modes via gentle soft-threshold shrinkage (tau = 0.05 * median(|z|))
+          instead of truncating 90% of the manifold.
+        - Advances epoch_vector deterministically via SHA-256 chained epoch ledger (no 16-cycle array roll).
+        - Seamlessly re-anchors surviving trace AND trauma_registry into the new epoch.
         """
         with self._lock:
-            if getattr(self, 'metrics', None) is not None:
-                self.metrics["rem_attempts"] += 1
-                
-            # [FIX: FRACTAL NODE MINIMUM] Prevent collapse of less than 10 nodes to stop endless 1-node REM sleep loops
-            if self.episodic_count < 10 or np.linalg.norm(self.trace) < 1e-9:
-                if getattr(self, 'metrics', None) is not None:
-                    self.metrics["rem_aborted"] += 1
+            self.metrics["rem_attempts"] += 1
+            if self.episodic_count < min_episodes or float(np.linalg.norm(self.trace)) < 1e-9:
+                self.metrics["rem_aborted"] += 1
                 return False
 
-            print(f"\n\033[95m[HRR] REM Sleep Initiated: Collapsing {self.episodic_count} fractal nodes...\033[0m")
-            
-            semantic_core = self.unbind(self.trace, self.epoch_vector, 45.0, 0.0)
-            
-            # [PHASE 9 FIX: FRACTIONAL POWER ENCODING (REM SLEEP COMPRESSION)]
-            # Crush 10,240-D hypervectors into dense 1,024-D representations using 
-            # the Fourier transform and a fractional exponent to filter high-frequency semantic noise.
-            hyper_real = semantic_core.view(np.float32)
-            dense_1024 = self._fractional_power_compression(hyper_real, alpha=0.5)
-            
-            # Re-pad to 10240-D to maintain the Unitary Complex Manifold geometry (5120-D complex64)
-            pruned_real = np.pad(dense_1024, (0, self.dim - 1024))
-            pruned_core = pruned_real.view(np.complex64)
-            
-            # [FIX: ZERO-VECTOR AMNESIA GUARD]
-            if np.linalg.norm(pruned_core) < 1e-8:
-                print("\033[93m[HRR] REM Sleep Aborted: Projection collapsed trace energy. Preserving memory.\033[0m")
-                if getattr(self, 'metrics', None) is not None:
-                    self.metrics["rem_aborted"] += 1
+            old_epoch = self.epoch_vector
+            semantic_core = self.unbind(self.trace, old_epoch)
+
+            # Full-spectrum soft-threshold unitary shrinkage across all 5,120 modes
+            mags = np.abs(semantic_core)
+            tau = 0.05 * float(np.median(mags))
+            shrunk_mags = np.maximum(0.0, mags - tau).astype(np.float32)
+            pruned_core = (shrunk_mags * np.exp(1j * np.angle(semantic_core))).astype(np.complex64)
+
+            if float(np.linalg.norm(pruned_core)) < 1e-8:
+                self.metrics["rem_aborted"] += 1
+                emit_log("WARNING", "HRR_REM", "REM aborted: shrunk core collapsed below floor; preserving trace.")
                 return False
-                
-            self.trace = self.normalize(pruned_core, strict=True)
-            
-            orthogonal_R = np.roll(self.epoch_vector, 1) 
-            drift_angle = math.pi / 8.0
-            
-            self.epoch_vector = self.normalize(
-                self.epoch_vector * math.cos(drift_angle) + orthogonal_R * math.sin(drift_angle)
-            )
-            
+
+            # Advance deterministic chained epoch
+            self.epoch_id += 1
+            epoch_salt = self._hash_to_hypervector(f"epoch:{self.epoch_id}")
+            new_epoch = self.bind(self.genesis_anchor, epoch_salt)
+
+            # Re-anchor both trace and trauma_registry cleanly into new_epoch
+            self.trace = self.normalize(self._epoch_rotate(pruned_core, new_epoch), strict=True)
+            if float(np.linalg.norm(self.trauma_registry)) > 1e-9:
+                trauma_core = self.unbind(self.trauma_registry, old_epoch)
+                self.trauma_registry = self.normalize(self._epoch_rotate(trauma_core, new_epoch))
+
+            self.epoch_vector = new_epoch
+            snr_info = self.estimate_capacity_snr()
+            self.epoch_ledger.append({
+                "epoch_id": self.epoch_id,
+                "timestamp_ns": time.monotonic_ns(),
+                "episodes_collapsed": self.episodic_count,
+                "snr_db": snr_info["snr_db"],
+            })
+            if len(self.epoch_ledger) > 256:
+                self.epoch_ledger.pop(0)
+
             self.episodic_count = 0
-            if getattr(self, 'metrics', None) is not None:
-                self.metrics["rem_success"] += 1
-            print(f"\033[95m[HRR] REM Sleep Complete: Epoch fractionally rotated. Trace normalized in 64-bit precision.\033[0m")
+            self.metrics["rem_success"] += 1
+            emit_log("INFO", "HRR_REM", "Full-spectrum REM consolidation complete", epoch_id=self.epoch_id)
             return True
+
+    def status_report(self) -> Dict[str, Any]:
+        with self._lock:
+            snr_info = self.estimate_capacity_snr()
+            return {
+                "dim": self.dim,
+                "epoch_id": self.epoch_id,
+                "episodic_count": self.episodic_count,
+                "trace_norm": float(np.linalg.norm(self.trace)),
+                "trauma_norm": float(np.linalg.norm(self.trauma_registry)),
+                "pre_norm_energy": float(self.pre_norm_energy),
+                "proj_bytes": int(self.proj_packed.nbytes),
+                "snr_db": snr_info["snr_db"],
+                "shadow_pending": len(self.shadow_buffer),
+                "metrics": dict(self.metrics),
+            }
 
     def get_digestion_vector(self) -> np.ndarray:
-        """
-        [PHASE 6.4 FIX] Exposes the digested trace to prime the recurrent state injection.
-        [QNVM FIX: DIMENSIONAL UNWRAPPING] Uses .view() instead of .real to preserve 
-        the full 10,240-D geometry (magnitudes + phases) and prevent quantum phase loss.
-        """
         with self._lock:
             return self.trace.view(np.float32).copy()
+
+    def close(self):
+        self._tls2_reader.close()
