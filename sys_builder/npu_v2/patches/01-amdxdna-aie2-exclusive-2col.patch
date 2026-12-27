@@ -1,0 +1,20 @@
+From: Christopher J. Roudabush <talos-o@local>
+Subject: [PATCH] accel/amdxdna: enforce hardware-exclusive partition for <=2-col brainstem contexts
+
+On Strix Halo (4x8 XDNA 2 array), talos-npu-brainstem binds a 2-column AIE2P
+ELF partition while leaving 6 columns free for cognitive/shadow workloads.
+Enforcing pt_node->exclusive = (ncols <= 2) prevents secondary NPU clients
+from time-sharing the autonomic brainstem's 2 columns while keeping columns
+2..7 freely allocatable.
+
+--- a/drivers/accel/amdxdna/aie2_solver.c
++++ b/drivers/accel/amdxdna/aie2_solver.c
+@@ -208,7 +208,7 @@
+ 	/*
+ 	 * Always set exclusive to false for now.
+ 	 */
+-	pt_node->exclusive = false;
++	pt_node->exclusive = (ncols <= 2);
+ 
+ 	list_add_tail(&pt_node->list, &xrs->rgp.pt_node_list);
+ 	xrs->rgp.npartition_node++;

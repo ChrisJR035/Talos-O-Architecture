@@ -44,3 +44,13 @@ export FLEXIBLAS_NUM_THREADS="4"
 export OPENBLAS_NUM_THREADS="4"
 
 echo "[TALOS] Native gfx1151 environment active (ROCM_PATH=$ROCM_PATH; zero LD_LIBRARY_PATH llvm pollution)."
+
+# Phase 8C Track 3b (Axioms 2.7, 9.10, 11.8): Hardware-hashed read-only TunableOp CSV
+# Strictly forces TUNING=0 whenever rocprofiler-sdk / rocprofv3 is attached.
+export PYTORCH_TUNABLEOP_ENABLED="${PYTORCH_TUNABLEOP_ENABLED:-1}"
+export PYTORCH_TUNABLEOP_FILENAME="${PYTORCH_TUNABLEOP_FILENAME:-${TALOS_ROOT:-$HOME/talos-o}/cache/tunableop/gfx1151_a308457f_pt213_k7.3_AXB35-02_3.07_2400MHz/tunableop_results.csv}"
+if [[ -n "${ROCPROFILER_LIBRARY_CTOR:-}" || -n "${ROCPROF_COUNTER_COLLECTION:-}" ]]; then
+    export PYTORCH_TUNABLEOP_TUNING=0
+else
+    export PYTORCH_TUNABLEOP_TUNING="${PYTORCH_TUNABLEOP_TUNING:-0}"
+fi

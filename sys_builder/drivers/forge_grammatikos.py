@@ -71,7 +71,7 @@ def build_compile_cmd(cpp_path: Path, out_path: Path, rocm_root: Path, arch: str
             inc_flags.append(f"-I{inc}")
 
     llama_dir = SCRIPT_DIR / "llama_cpp"
-    for extra_inc in (llama_dir / "include", llama_dir / "ggml/include"):
+    for extra_inc in (llama_dir / "include", llama_dir / "ggml/include", Path("/usr/include/libdrm")):
         if extra_inc.is_dir():
             inc_flags.append(f"-I{extra_inc}")
 

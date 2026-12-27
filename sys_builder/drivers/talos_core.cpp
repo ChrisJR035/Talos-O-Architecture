@@ -32,6 +32,8 @@
 #include <Python.h>
 #include <torch/torch.h>
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#define TALOS_STAGE4C_FUSED_WAVE32 1
 #if __has_include(<c10/hip/HIPStream.h>) && __has_include(<c10/core/StreamGuard.h>)
 #define TALOS_HAS_C10_HIP_GUARD 1
 #include <c10/hip/HIPStream.h>
@@ -73,7 +75,26 @@
 #include <sstream>
 #include <string>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+
+#define TALOS_TRACK4_DMABUF_SYNCOBJ 1
+#if __has_include(<drm/drm.h>) && __has_include(<drm/amdgpu_drm.h>)
+#define TALOS_HAS_DRM_DMABUF 1
+#include <drm/drm.h>
+#include <drm/amdgpu_drm.h>
+#else
+#define TALOS_HAS_DRM_DMABUF 0
+#endif
+#if __has_include(<linux/dma-buf.h>)
+#define TALOS_HAS_LINUX_DMABUF_SYNC 1
+#include <linux/dma-buf.h>
+#else
+#define TALOS_HAS_LINUX_DMABUF_SYNC 0
+#endif
 #include <tuple>
 #include <unistd.h>
 #include <vector>
@@ -115,6 +136,10 @@ struct GpuMetricsSnapshot {
     float    all_core_power_w = 0.0f;
     uint32_t dram_read_mbs    = 0;
     uint32_t dram_write_mbs   = 0;
+    uint16_t gfxclk_mhz       = 0;
+    uint16_t fclk_mhz         = 0;
+    uint16_t uclk_mhz         = 0;
+    uint16_t stapm_limit_raw  = 0;
     uint64_t timestamp_ns     = 0;
 };
 
@@ -200,20 +225,36 @@ private:
             uint8_t  fmt = raw[2];
             uint8_t  cnt = raw[3];
             if (fmt == 3 && sz >= 136) {
+                auto u16_ok = [&](size_t off, uint16_t def = 0) noexcept -> uint16_t {
+                    if (static_cast<ssize_t>(off + 2) > n) return def;
+                    uint16_t v = rd_u16(raw, off);
+                    return (v == 0xFFFFu) ? def : v;
+                };
+                auto u32_ok = [&](size_t off, uint32_t def = 0) noexcept -> uint32_t {
+                    if (static_cast<ssize_t>(off + 4) > n) return def;
+                    uint32_t v = rd_u32(raw, off);
+                    return (v == 0xFFFFFFFFu) ? def : v;
+                };
                 GpuMetricsSnapshot s{};
                 s.valid            = true;
                 s.format_rev       = fmt;
                 s.content_rev      = cnt;
-                s.t_gfx_c          = static_cast<float>(rd_u16(raw, 4)) / 100.0f;
-                s.t_soc_c          = static_cast<float>(rd_u16(raw, 6)) / 100.0f;
-                s.gfx_activity_pct = static_cast<float>(rd_u16(raw, 42)) / 100.0f;
-                s.dram_read_mbs    = static_cast<uint32_t>(rd_u16(raw, 94));
-                s.dram_write_mbs   = static_cast<uint32_t>(rd_u16(raw, 96));
-                s.socket_power_w   = static_cast<float>(rd_u32(raw, 112)) / 1000.0f;
-                s.ipu_power_w      = static_cast<float>(rd_u32(raw, 116)) / 1000.0f;
-                s.apu_power_w      = static_cast<float>(rd_u32(raw, 120)) / 1000.0f;
-                s.gfx_power_w      = static_cast<float>(rd_u32(raw, 124)) / 1000.0f;
-                s.all_core_power_w = static_cast<float>(rd_u32(raw, 132)) / 1000.0f;
+                s.t_gfx_c          = static_cast<float>(u16_ok(4, 4500)) / 100.0f;
+                s.t_soc_c          = static_cast<float>(u16_ok(6, 4500)) / 100.0f;
+                uint16_t gact      = u16_ok(42, 0);
+                s.gfx_activity_pct = (gact > 100u) ? (static_cast<float>(gact) / 100.0f) : static_cast<float>(gact);
+                s.dram_read_mbs    = static_cast<uint32_t>(u16_ok(94, 0));
+                s.dram_write_mbs   = static_cast<uint32_t>(u16_ok(96, 0));
+                s.socket_power_w   = static_cast<float>(u32_ok(112, 0)) / 1000.0f;
+                // kgd_pp_interface.h:1727: average_ipu_power is uint16_t at offset 116 (118..119 is 0xFFFF padding)
+                s.ipu_power_w      = static_cast<float>(u16_ok(116, 0)) / 1000.0f;
+                s.apu_power_w      = static_cast<float>(u32_ok(120, 0)) / 1000.0f;
+                s.gfx_power_w      = static_cast<float>(u32_ok(124, 0)) / 1000.0f;
+                s.all_core_power_w = static_cast<float>(u32_ok(132, 0)) / 1000.0f;
+                s.stapm_limit_raw  = u16_ok(170, 0);
+                s.gfxclk_mhz       = u16_ok(174, 0);
+                s.fclk_mhz         = u16_ok(182, 0);
+                s.uclk_mhz         = u16_ok(186, 0);
                 s.timestamp_ns     = now_ns;
 
                 uint64_t seq = seq_.load(std::memory_order_relaxed);
@@ -501,6 +542,11 @@ struct ThreadLiquidState {
     Tensor      gtt_in_tensor;
     Tensor      gtt_out_tensor;
 
+    // 16 KiB per-thread L2-resident scratch slab for Stage 4c fused Wave32 HIP kernels
+    uint8_t*       fused_scratch = nullptr;
+    uint32_t       noise_step    = 0;
+    bool           fused_active  = false;
+
     // Static HIP Graph cache for [1, 1024] zero-overhead replay (keyed by epoch, bank, expert)
     hipGraphExec_t graph_exec    = nullptr;
     uint64_t       graph_epoch   = 0;
@@ -540,9 +586,12 @@ struct ThreadLiquidState {
                 (void)hipStreamSynchronize(worker_stream);
                 (void)hipStreamDestroy(worker_stream);
             }
-            if (gtt_host_in)  (void)hipHostFree(gtt_host_in);
-            if (gtt_host_out) (void)hipHostFree(gtt_host_out);
+            if (gtt_host_in)   (void)hipHostFree(gtt_host_in);
+            if (gtt_host_out)  (void)hipHostFree(gtt_host_out);
+            if (fused_scratch) (void)hipFree(fused_scratch);
         }
+        fused_scratch = nullptr;
+        fused_active  = false;
         worker_stream = nullptr;
         gtt_host_in   = nullptr;
         gtt_dev_in    = nullptr;
@@ -570,6 +619,11 @@ struct ThreadLiquidState {
         if (has_gpu) {
             if (!worker_stream) {
                 (void)hipStreamCreateWithFlags(&worker_stream, hipStreamNonBlocking);
+            }
+            if (!fused_scratch) {
+                if (hipMalloc(reinterpret_cast<void**>(&fused_scratch), 16384) != hipSuccess) {
+                    fused_scratch = nullptr;
+                }
             }
             const size_t io_bytes = static_cast<size_t>(kLatentDim) * sizeof(float);
             if (!gtt_host_in) {
@@ -605,10 +659,13 @@ static std::atomic<uint64_t>              g_cortex_epoch{1};
 static std::atomic<bool> g_atexit_registered{false};
 
 // Release GPU tensors/streams cleanly during Py_Finalize BEFORE __cxa_finalize tears down libamdhip64
+static void talos_close_dmabuf_bridge() noexcept;
+
 static void talos_core_py_atexit() noexcept {
     try {
         tls_liquid.release();
         g_gpu_metrics.close_fd();
+        talos_close_dmabuf_bridge();
         std::shared_ptr<TalosCortexState> old_ctx;
         {
             std::unique_lock<std::shared_mutex> lk(g_lifecycle_mtx);
@@ -709,50 +766,531 @@ static Tensor run_jepa_forward(const TalosCortexState& ctx, const Tensor& x_in_r
     return torch::softmax(logits / softmax_temp, -1);
 }
 
-// Execute zero-copy coarse-GTT forward pass with static hipGraphExec_t replay (Axioms 1.5 & 3.5)
+// ============================================================================
+// STAGE 4C: FUSED RDNA 3.5 (gfx1151) WAVE32 HIP KERNELS (Axioms 2.4, 2.6, 3.1, 13.4)
+// Collapses ~40 eager libtorch ops into 7 bare Wave32 kernels:
+//   3x (liquid_in_wave32_kernel + liquid_out_wave32_kernel) across 128 blocks (40 CUs)
+//   1x mole_softmax_fused_wave32_kernel across 1 block (32 Wave32 warps, ~6.6 KiB LDS)
+// Zero ATen allocations, zero data races, physical MALL skip when fire == 0.
+// ============================================================================
+__device__ __forceinline__ float talos_wave32_sum(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v,  8, 32);
+    v += __shfl_xor(v,  4, 32);
+    v += __shfl_xor(v,  2, 32);
+    v += __shfl_xor(v,  1, 32);
+    return v;
+}
+
+__device__ __forceinline__ float talos_wave32_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    v = fmaxf(v, __shfl_xor(v,  8, 32));
+    v = fmaxf(v, __shfl_xor(v,  4, 32));
+    v = fmaxf(v, __shfl_xor(v,  2, 32));
+    v = fmaxf(v, __shfl_xor(v,  1, 32));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t talos_wang_hash(uint32_t x) {
+    x = (x ^ 61u) ^ (x >> 16);
+    x *= 9u;
+    x = x ^ (x >> 4);
+    x *= 0x27d4eb2du;
+    x = x ^ (x >> 15);
+    return x;
+}
+
+// Grid: 128 blocks x 256 threads (8 Wave32 warps/block -> 1 warp per output row, 1024 rows)
+__global__ void liquid_in_wave32_kernel(
+    const float*  __restrict__ x_or_y_in,     // [1024] FP32 (raw gtt_in on layer 0, d_y on layers 1..2)
+    const __half* __restrict__ prev_ln_w,     // [1024] FP16 (nullptr on layer 0)
+    const __half* __restrict__ prev_ln_b,     // [1024] FP16 (nullptr on layer 0)
+    float                      prev_ln_eps,
+    const __half* __restrict__ prev_x_ro,     // [1024] FP16 (strictly READ-ONLY here -> zero races)
+    const float*  __restrict__ drift_ema_ro,  // [1]    FP32 (strictly READ-ONLY here)
+    const float*  __restrict__ skip_cnt_ro,   // [1]    FP32 (strictly READ-ONLY here)
+    const __half* __restrict__ state_in,      // [1024] FP16 (nullptr on layer 0 -> 0.0f)
+    const __half* __restrict__ in_w,          // [1024, 1024] FP16 row-major
+    const __half* __restrict__ in_b,          // [1024] FP16
+    __half*       __restrict__ d_h_out,       // [1024] FP16 (written by block 0 for residual + prev_x commit)
+    __half*       __restrict__ d_state_out,   // [1024] FP16
+    int32_t*      __restrict__ d_fire_out,    // [1]    int32 (written by block 0)
+    float*        __restrict__ d_next_ema_out // [1]    FP32  (written by block 0)
+) {
+    __shared__ float sh_h[1024];
+    __shared__ float sh_warp[8];
+    __shared__ float sh_s1;
+    __shared__ float sh_s2;
+    __shared__ int   sh_fire;
+
+    const int tid  = threadIdx.x; // 0..255
+    const int warp = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
+
+    // 1. Load [1024] into LDS (applying previous layer's LayerNorm if prev_ln_w != nullptr)
+    float v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = x_or_y_in[tid + j * 256];
+    }
+
+    if (prev_ln_w != nullptr) {
+        float wsum = talos_wave32_sum(v[0] + v[1] + v[2] + v[3]);
+        if (lane == 0) sh_warp[warp] = wsum;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += sh_warp[w];
+            sh_s1 = tot * (1.0f / 1024.0f);
+        }
+        __syncthreads();
+        const float mu = sh_s1;
+        float sq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float d = v[j] - mu;
+            sq = fmaf(d, d, sq);
+        }
+        float wsq = talos_wave32_sum(sq);
+        if (lane == 0) sh_warp[warp] = wsq;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += sh_warp[w];
+            sh_s2 = rsqrtf(tot * (1.0f / 1024.0f) + prev_ln_eps);
+        }
+        __syncthreads();
+        const float inv_std = sh_s2;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int k = tid + j * 256;
+            float hn = (v[j] - mu) * inv_std * __half2float(prev_ln_w[k]) + __half2float(prev_ln_b[k]);
+            __half hh = __float2half(hn);
+            sh_h[k] = __half2float(hh);
+            if (blockIdx.x == 0) d_h_out[k] = hh;
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int k = tid + j * 256;
+            __half hh = __float2half(v[j]);
+            sh_h[k] = __half2float(hh);
+            if (blockIdx.x == 0) d_h_out[k] = hh;
+        }
+    }
+    __syncthreads();
+
+    // 2. Leaky L2 RMS temporal sparsity gate (Axioms 2.6, 3.1, 4.3)
+    float dsq = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int k = tid + j * 256;
+        float df = sh_h[k] - __half2float(prev_x_ro[k]);
+        dsq = fmaf(df, df, dsq);
+    }
+    float wdsq = talos_wave32_sum(dsq);
+    if (lane == 0) sh_warp[warp] = wdsq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += sh_warp[w];
+        float rms      = sqrtf(tot * (1.0f / 1024.0f) + 1e-12f);
+        float next_ema = 0.85f * (*drift_ema_ro) + rms;
+        int   fire     = (rms >= 0.05f || next_ema >= 0.10f || (*skip_cnt_ro) >= 4.0f) ? 1 : 0;
+        sh_fire = fire;
+        if (blockIdx.x == 0) {
+            *d_fire_out     = fire;
+            *d_next_ema_out = next_ema;
+        }
+    }
+    __syncthreads();
+
+    // 3. Physical CU-level skip when fire == 0 (0 bytes of 2 MiB in_w read from MALL!)
+    const int row = blockIdx.x * 8 + warp;
+    if (sh_fire == 0) {
+        if (lane == 0) {
+            float st = (state_in != nullptr) ? __half2float(state_in[row]) : 0.0f;
+            st = isfinite(st) ? fminf(fmaxf(st, -10.0f), 10.0f) : 0.0f;
+            d_state_out[row] = __float2half(st);
+        }
+        return;
+    }
+
+    // 4. Coalesced 128-bit float4 (8x FP16) Wave32 row GEMV against LDS-resident sh_h[1024]
+    const float4* w_row4 = reinterpret_cast<const float4*>(in_w + static_cast<size_t>(row) * 1024);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        int idx4 = it * 32 + lane;
+        float4 v4 = w_row4[idx4];
+        const __half2* h2 = reinterpret_cast<const __half2*>(&v4);
+        int base_k = idx4 * 8;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 wf = __half22float2(h2[j]);
+            acc = fmaf(wf.x, sh_h[base_k + j * 2],     acc);
+            acc = fmaf(wf.y, sh_h[base_k + j * 2 + 1], acc);
+        }
+    }
+    acc = talos_wave32_sum(acc);
+
+    if (lane == 0) {
+        float lin    = acc + __half2float(in_b[row]);
+        float gate   = 1.0f / (1.0f + expf(-lin));
+        float hx     = sh_h[row];
+        float gelu_h = 0.5f * hx * (1.0f + erff(hx * 0.7071067811865475244f));
+        float st_old = (state_in != nullptr) ? __half2float(state_in[row]) : 0.0f;
+        float ns     = fmaf(1.0f - gate, st_old, gate * gelu_h);
+        // Axiom 8.12: In-register NaN/Inf isolation (~5 ns, zero host stall)
+        ns = isfinite(ns) ? fminf(fmaxf(ns, -10.0f), 10.0f) : 0.0f;
+        d_state_out[row] = __float2half(ns);
+    }
+}
+
+// Grid: 128 blocks x 256 threads (1 Wave32 per row of out_w + residual + race-free state commit)
+__global__ void liquid_out_wave32_kernel(
+    const __half*  __restrict__ d_state,       // [1024] FP16
+    const __half*  __restrict__ d_h,           // [1024] FP16
+    const __half*  __restrict__ out_w,         // [1024, 1024] FP16 row-major
+    const __half*  __restrict__ out_b,         // [1024] FP16
+    const int32_t* __restrict__ d_fire_in,     // [1]    int32
+    const float*   __restrict__ d_next_ema_in, // [1]    FP32
+    __half*        __restrict__ prev_x_rw,     // [1024] FP16 (committed by block 0)
+    float*         __restrict__ drift_ema_rw,  // [1]    FP32 (committed by block 0)
+    float*         __restrict__ skip_cnt_rw,   // [1]    FP32 (committed by block 0)
+    float*         __restrict__ d_y_out        // [1024] FP32 (out + h)
+) {
+    __shared__ float sh_s[1024];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int k = tid + j * 256;
+        sh_s[k] = __half2float(d_state[k]);
+    }
+    __syncthreads();
+
+    // Commit recurrent state strictly AFTER liquid_in_wave32_kernel has retired (zero data races)
+    if (blockIdx.x == 0) {
+        int fired = *d_fire_in;
+        if (fired != 0) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int k = tid + j * 256;
+                prev_x_rw[k] = d_h[k];
+            }
+            if (tid == 0) {
+                *drift_ema_rw = 0.0f;
+                *skip_cnt_rw  = 0.0f;
+            }
+        } else if (tid == 0) {
+            *drift_ema_rw = *d_next_ema_in;
+            *skip_cnt_rw  = (*skip_cnt_rw) + 1.0f;
+        }
+    }
+
+    const int row = blockIdx.x * 8 + warp;
+    const float4* w_row4 = reinterpret_cast<const float4*>(out_w + static_cast<size_t>(row) * 1024);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        int idx4 = it * 32 + lane;
+        float4 v4 = w_row4[idx4];
+        const __half2* h2 = reinterpret_cast<const __half2*>(&v4);
+        int base_k = idx4 * 8;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 wf = __half22float2(h2[j]);
+            acc = fmaf(wf.x, sh_s[base_k + j * 2],     acc);
+            acc = fmaf(wf.y, sh_s[base_k + j * 2 + 1], acc);
+        }
+    }
+    acc = talos_wave32_sum(acc);
+
+    if (lane == 0) {
+        d_y_out[row] = acc + __half2float(out_b[row]) + __half2float(d_h[row]);
+    }
+}
+
+// Grid: 1 block x 1024 threads (32 Wave32 warps, ~6.6 KiB LDS)
+// Fuses Layer 2 LayerNorm + MOLE Gate + All 4 Down/Up Experts + Optional Delirium + FP32 Softmax
+__global__ void mole_softmax_fused_wave32_kernel(
+    const float*  __restrict__ d_y_in,       // [1024] FP32 from Layer 2 liquid_out
+    const __half* __restrict__ ln2_w,        // [1024] FP16
+    const __half* __restrict__ ln2_b,        // [1024] FP16
+    float                      ln2_eps,
+    const __half* __restrict__ gate_w,       // [4, 1024] FP16
+    const __half* __restrict__ gate_b,       // [4] FP16
+    const __half* __restrict__ experts_down, // [4, 1024, 16] FP16
+    const __half* __restrict__ experts_up,   // [4, 16, 1024] FP16
+    int                        expert_override,
+    float                      stress_factor,
+    float                      softmax_temp,
+    uint32_t                   noise_seed,
+    float*        __restrict__ out_f32       // [1024] FP32 (direct gtt_dev_out)
+) {
+    __shared__ float sh_h[1024];
+    __shared__ float sh_down_part[4][8][16];
+    __shared__ float sh_down[4][16];
+    __shared__ float sh_warp[32];
+    __shared__ float sh_gate[4];
+    __shared__ float sh_weights[4];
+    __shared__ float sh_rms[4];
+    __shared__ float sh_scalar0;
+    __shared__ float sh_scalar1;
+
+    const int tid  = threadIdx.x; // 0..1023
+    const int warp = tid >> 5;    // 0..31
+    const int lane = tid & 31;    // 0..31
+
+    // 1. Layer 2 LayerNorm in LDS
+    float yv = d_y_in[tid];
+    float wm = talos_wave32_sum(yv);
+    if (lane == 0) sh_warp[warp] = wm;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = talos_wave32_sum(sh_warp[lane]);
+        if (lane == 0) sh_scalar0 = tot * (1.0f / 1024.0f);
+    }
+    __syncthreads();
+    const float mu = sh_scalar0;
+
+    float diff = yv - mu;
+    float wv   = talos_wave32_sum(diff * diff);
+    if (lane == 0) sh_warp[warp] = wv;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = talos_wave32_sum(sh_warp[lane]);
+        if (lane == 0) sh_scalar1 = rsqrtf(tot * (1.0f / 1024.0f) + ln2_eps);
+    }
+    __syncthreads();
+    const float inv_std = sh_scalar1;
+    float hn = diff * inv_std * __half2float(ln2_w[tid]) + __half2float(ln2_b[tid]);
+    sh_h[tid] = __half2float(__float2half(hn));
+    __syncthreads();
+
+    // 2. 4-Expert Router Softmax (or explicit expert_override)
+    if (expert_override >= 0 && expert_override < 4) {
+        if (tid < 4) sh_weights[tid] = (tid == expert_override) ? 1.0f : 0.0f;
+    } else {
+        if (warp < 4) {
+            float gacc = 0.0f;
+            const __half* gw = gate_w + warp * 1024;
+            #pragma unroll
+            for (int k = lane; k < 1024; k += 32) {
+                gacc = fmaf(sh_h[k], __half2float(gw[k]), gacc);
+            }
+            gacc = talos_wave32_sum(gacc);
+            if (lane == 0) sh_gate[warp] = gacc + __half2float(gate_b[warp]);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float mx = fmaxf(fmaxf(sh_gate[0], sh_gate[1]), fmaxf(sh_gate[2], sh_gate[3]));
+            float e0 = expf(sh_gate[0] - mx);
+            float e1 = expf(sh_gate[1] - mx);
+            float e2 = expf(sh_gate[2] - mx);
+            float e3 = expf(sh_gate[3] - mx);
+            float inv = 1.0f / (e0 + e1 + e2 + e3 + 1e-12f);
+            sh_weights[0] = e0 * inv;
+            sh_weights[1] = e1 * inv;
+            sh_weights[2] = e2 * inv;
+            sh_weights[3] = e3 * inv;
+        }
+    }
+    __syncthreads();
+
+    // 3. Coalesced 4-Expert Down Projection: [4, 1, 1024] x [4, 1024, 16] -> sh_down[4][16]
+    const int e_id  = warp >> 3; // 0..3
+    const int w_loc = warp & 7;  // 0..7
+    const int r_id  = lane & 15; // 0..15
+    const int kh    = lane >> 4; // 0..1
+    float dacc = 0.0f;
+    const __half* ed_base = experts_down + static_cast<size_t>(e_id) * (1024 * 16);
+    const int k_start = w_loc * 128;
+    #pragma unroll 8
+    for (int kb = k_start; kb < k_start + 128; kb += 2) {
+        int k = kb + kh;
+        dacc = fmaf(sh_h[k], __half2float(ed_base[k * 16 + r_id]), dacc);
+    }
+    dacc += __shfl_xor(dacc, 16, 32);
+    if (lane < 16) sh_down_part[e_id][w_loc][r_id] = dacc;
+    __syncthreads();
+
+    if (tid < 64) {
+        int ee = tid >> 4;
+        int rr = tid & 15;
+        float s = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) s += sh_down_part[ee][w][rr];
+        sh_down[ee][rr] = __half2float(__float2half(s));
+    }
+    __syncthreads();
+
+    // Optional calibrated delirium noise above 72.0 C (Axiom 4.4)
+    if (stress_factor > 0.01f) {
+        if (tid < 4) {
+            float s2 = 0.0f;
+            #pragma unroll
+            for (int rr = 0; rr < 16; ++rr) {
+                float dv = sh_down[tid][rr];
+                s2 = fmaf(dv, dv, s2);
+            }
+            float rms = sqrtf(s2 * (1.0f / 16.0f) + 1e-8f);
+            sh_rms[tid] = rms * (0.15f * stress_factor * stress_factor);
+        }
+        __syncthreads();
+        if (tid < 64) {
+            int ee = tid >> 4;
+            int rr = tid & 15;
+            uint32_t h1 = talos_wang_hash(noise_seed ^ (static_cast<uint32_t>(tid) * 747796405u + 2891336453u));
+            uint32_t h2 = talos_wang_hash(h1 ^ 0x9e3779b9u);
+            float u1 = fmaxf((static_cast<float>(h1 & 0x00FFFFFFu) + 1.0f) * (1.0f / 16777217.0f), 1e-7f);
+            float u2 = (static_cast<float>(h2 & 0x00FFFFFFu)) * (1.0f / 16777216.0f);
+            float z  = sqrtf(-2.0f * logf(u1)) * cosf(6.28318530718f * u2);
+            sh_down[ee][rr] = __half2float(__float2half(sh_down[ee][rr] + z * sh_rms[ee]));
+        }
+        __syncthreads();
+    }
+
+    // 4. Coalesced 4-Expert Up Projection + Weighted Sum: [4, 1, 16] x [4, 16, 1024] -> [1024]
+    float logit = 0.0f;
+    #pragma unroll
+    for (int ee = 0; ee < 4; ++ee) {
+        float we = sh_weights[ee];
+        if (we == 0.0f) continue;
+        const __half* up_e = experts_up + static_cast<size_t>(ee) * (16 * 1024) + tid;
+        float uacc = 0.0f;
+        #pragma unroll
+        for (int rr = 0; rr < 16; ++rr) {
+            uacc = fmaf(sh_down[ee][rr], __half2float(up_e[rr * 1024]), uacc);
+        }
+        logit = fmaf(we, uacc, logit);
+    }
+
+    // 5. Final FP32 Temperature-Scaled Softmax -> Direct Coarse GTT Output
+    float scaled = logit / fmaxf(softmax_temp, 0.01f);
+    float wmx = talos_wave32_max(scaled);
+    if (lane == 0) sh_warp[warp] = wmx;
+    __syncthreads();
+    if (warp == 0) {
+        float mx = talos_wave32_max(sh_warp[lane]);
+        if (lane == 0) sh_scalar0 = mx;
+    }
+    __syncthreads();
+    float ex = expf(scaled - sh_scalar0);
+    float wes = talos_wave32_sum(ex);
+    if (lane == 0) sh_warp[warp] = wes;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = talos_wave32_sum(sh_warp[lane]);
+        if (lane == 0) sh_scalar1 = 1.0f / (tot + 1e-12f);
+    }
+    __syncthreads();
+    out_f32[tid] = ex * sh_scalar1;
+}
+
+static void launch_jepa_fused_wave32(const TalosCortexState& ctx, uint32_t bank_idx,
+                                     float stress_factor, float softmax_temp,
+                                     int expert_override, uint32_t noise_seed,
+                                     hipStream_t stream) {
+    uint8_t* base        = tls_liquid.fused_scratch;
+    __half*  d_h         = reinterpret_cast<__half*>(base + 0);
+    __half*  d_state_a   = reinterpret_cast<__half*>(base + 2048);
+    __half*  d_state_b   = reinterpret_cast<__half*>(base + 4096);
+    float*   d_y         = reinterpret_cast<float*>(base + 6144);
+    int32_t* d_fire      = reinterpret_cast<int32_t*>(base + 10240);
+    float*   d_next_ema  = reinterpret_cast<float*>(base + 10244);
+
+    auto half_ptr = [](const Tensor& t) -> const __half* {
+        return reinterpret_cast<const __half*>(t.data_ptr<at::Half>());
+    };
+    auto half_rw = [](Tensor& t) -> __half* {
+        return reinterpret_cast<__half*>(t.data_ptr<at::Half>());
+    };
+
+    const dim3 grid_lin(128);
+    const dim3 blk_lin(256);
+
+    for (int i = 0; i < 3; ++i) {
+        const auto& L = ctx.enc[i];
+        const float*  xy_in     = (i == 0) ? tls_liquid.gtt_dev_in : d_y;
+        const __half* prev_ln_w = (i == 0) ? nullptr : half_ptr(ctx.enc[i - 1].ln_w);
+        const __half* prev_ln_b = (i == 0) ? nullptr : half_ptr(ctx.enc[i - 1].ln_b);
+        float         prev_eps  = (i == 0) ? 1e-5f   : static_cast<float>(ctx.enc[i - 1].ln_eps);
+        const __half* st_in     = (i == 0) ? nullptr : ((i == 1) ? d_state_a : d_state_b);
+        __half*       st_out    = (i == 1) ? d_state_b : d_state_a;
+
+        hipLaunchKernelGGL(
+            liquid_in_wave32_kernel, grid_lin, blk_lin, 0, stream,
+            xy_in, prev_ln_w, prev_ln_b, prev_eps,
+            half_ptr(tls_liquid.prev_x[i]),
+            tls_liquid.drift_ema[i].data_ptr<float>(),
+            tls_liquid.skip_cnt[i].data_ptr<float>(),
+            st_in, half_ptr(L.in_w), half_ptr(L.in_b),
+            d_h, st_out, d_fire, d_next_ema
+        );
+        hipLaunchKernelGGL(
+            liquid_out_wave32_kernel, grid_lin, blk_lin, 0, stream,
+            st_out, d_h, half_ptr(L.out_w), half_ptr(L.out_b),
+            d_fire, d_next_ema,
+            half_rw(tls_liquid.prev_x[i]),
+            tls_liquid.drift_ema[i].data_ptr<float>(),
+            tls_liquid.skip_cnt[i].data_ptr<float>(),
+            d_y
+        );
+    }
+
+    const auto& bank = ctx.mole_banks[bank_idx];
+    hipLaunchKernelGGL(
+        mole_softmax_fused_wave32_kernel, dim3(1), dim3(1024), 0, stream,
+        d_y, half_ptr(ctx.enc[2].ln_w), half_ptr(ctx.enc[2].ln_b),
+        static_cast<float>(ctx.enc[2].ln_eps),
+        half_ptr(ctx.gate_w), half_ptr(ctx.gate_b),
+        half_ptr(bank.experts_down), half_ptr(bank.experts_up),
+        expert_override, stress_factor, softmax_temp, noise_seed,
+        tls_liquid.gtt_dev_out
+    );
+}
+
+// Execute zero-copy coarse-GTT forward pass via Stage 4c Fused Wave32 + static hipGraphExec_t
 static bool run_jepa_gtt_fastpath(const TalosCortexState& ctx, float t_die, int expert_override) {
-    if (!ctx.has_gpu || !tls_liquid.worker_stream || !tls_liquid.gtt_host_in || !tls_liquid.gtt_host_out) {
+    if (!ctx.has_gpu || ctx.compute_dtype != torch::kFloat16 ||
+        !tls_liquid.worker_stream || !tls_liquid.gtt_host_in ||
+        !tls_liquid.gtt_host_out || !tls_liquid.fused_scratch) {
         return false;
     }
-#if TALOS_HAS_C10_HIP_GUARD
     if (t_die < 0.0f) t_die = g_gpu_metrics.read_tdie_or(45.0f);
-    const bool graph_eligible = (t_die <= 72.23f) && tls_liquid.graph_enabled;
-    const uint32_t bank_idx   = ctx.active_bank.load(std::memory_order_acquire) & 1u;
-
-    c10::DeviceIndex dev_idx = ctx.device.has_index() ? ctx.device.index() : 0;
-    auto c10_stream = c10::cuda::getStreamFromExternal(tls_liquid.worker_stream, dev_idx);
-    c10::StreamGuard stream_guard(c10_stream.unwrap());
+    constexpr float kBaselineTempC = 72.0f;
+    const float stress_factor = std::clamp((t_die - kBaselineTempC) / 23.0f, 0.0f, 1.0f);
+    const float softmax_temp  = std::max(0.01f, 1.0f + 0.8f * stress_factor);
+    const bool  graph_eligible = (stress_factor <= 0.01f) && tls_liquid.graph_enabled;
+    const uint32_t bank_idx    = ctx.active_bank.load(std::memory_order_acquire) & 1u;
+    tls_liquid.fused_active    = true;
 
     if (graph_eligible && tls_liquid.graph_exec &&
         tls_liquid.graph_epoch == ctx.epoch &&
         tls_liquid.graph_bank == bank_idx &&
         tls_liquid.graph_expert == expert_override) {
-        throw_on_hip_error(hipGraphLaunch(tls_liquid.graph_exec, tls_liquid.worker_stream), "hipGraphLaunch");
-        throw_on_hip_error(hipStreamSynchronize(tls_liquid.worker_stream), "hipGraph sync");
+        throw_on_hip_error(hipGraphLaunch(tls_liquid.graph_exec, tls_liquid.worker_stream), "hipGraphLaunch(wave32)");
+        throw_on_hip_error(hipStreamSynchronize(tls_liquid.worker_stream), "hipGraph sync(wave32)");
         return true;
     }
 
     if (graph_eligible) {
-        // Warmup 2 eager iterations on worker_stream to materialize allocator pools before capture
+        // Bare HIP kernels need zero warmup allocations -> capture directly without mutating recurrent state
         tls_liquid.destroy_graph();
-        for (int w = 0; w < 2; ++w) {
-            Tensor warm_out = run_jepa_forward(ctx, tls_liquid.gtt_in_tensor, 45.0f, expert_override);
-            tls_liquid.gtt_out_tensor.copy_(warm_out);
-        }
-        throw_on_hip_error(hipStreamSynchronize(tls_liquid.worker_stream), "hipGraph warmup sync");
-
         hipGraph_t raw_graph = nullptr;
         hipError_t cap_err = hipStreamBeginCapture(tls_liquid.worker_stream, hipStreamCaptureModeThreadLocal);
         if (cap_err == hipSuccess) {
-            bool capture_ok = true;
-            try {
-                Tensor cap_out = run_jepa_forward(ctx, tls_liquid.gtt_in_tensor, 45.0f, expert_override);
-                tls_liquid.gtt_out_tensor.copy_(cap_out);
-            } catch (...) {
-                capture_ok = false;
-            }
+            launch_jepa_fused_wave32(ctx, bank_idx, 0.0f, 1.0f, expert_override, 0u, tls_liquid.worker_stream);
             hipError_t end_err = hipStreamEndCapture(tls_liquid.worker_stream, &raw_graph);
-            if (capture_ok && end_err == hipSuccess && raw_graph != nullptr) {
+            if (end_err == hipSuccess && raw_graph != nullptr) {
                 hipGraphExec_t exec = nullptr;
                 hipError_t inst_err = hipGraphInstantiate(&exec, raw_graph, nullptr, nullptr, 0);
                 (void)hipGraphDestroy(raw_graph);
@@ -762,27 +1300,23 @@ static bool run_jepa_gtt_fastpath(const TalosCortexState& ctx, float t_die, int 
                     tls_liquid.graph_bank   = bank_idx;
                     tls_liquid.graph_expert = expert_override;
                     tls_liquid.graph_active = true;
-                    throw_on_hip_error(hipGraphLaunch(tls_liquid.graph_exec, tls_liquid.worker_stream), "hipGraphLaunch(init)");
-                    throw_on_hip_error(hipStreamSynchronize(tls_liquid.worker_stream), "hipGraph sync(init)");
+                    throw_on_hip_error(hipGraphLaunch(tls_liquid.graph_exec, tls_liquid.worker_stream), "hipGraphLaunch(wave32 init)");
+                    throw_on_hip_error(hipStreamSynchronize(tls_liquid.worker_stream), "hipGraph sync(wave32 init)");
                     return true;
                 }
             } else if (raw_graph) {
                 (void)hipGraphDestroy(raw_graph);
             }
         }
-        // Clean fallback if ROCm rejects capture on a given op
         tls_liquid.graph_enabled = false;
         tls_liquid.graph_active  = false;
     }
 
-    // Zero-copy coarse GTT eager path (still eliminates 4x host/device copies)
-    Tensor out = run_jepa_forward(ctx, tls_liquid.gtt_in_tensor, t_die, expert_override);
-    tls_liquid.gtt_out_tensor.copy_(out);
-    throw_on_hip_error(hipStreamSynchronize(tls_liquid.worker_stream), "gtt eager sync");
+    // Direct 7-kernel fused Wave32 launch (covers delirium stress_factor > 0.01 cleanly)
+    const uint32_t seed = ++tls_liquid.noise_step * 2654435761u;
+    launch_jepa_fused_wave32(ctx, bank_idx, stress_factor, softmax_temp, expert_override, seed, tls_liquid.worker_stream);
+    throw_on_hip_error(hipStreamSynchronize(tls_liquid.worker_stream), "wave32 eager sync");
     return true;
-#else
-    return false;
-#endif
 }
 
 // ============================================================================
@@ -1036,9 +1570,14 @@ static PyObject* get_gpu_metrics(PyObject* self, PyObject* args) {
         set_obj("all_core_power_w", PyFloat_FromDouble(s.all_core_power_w)) &&
         set_obj("dram_read_mbs",    PyLong_FromUnsignedLong(s.dram_read_mbs)) &&
         set_obj("dram_write_mbs",   PyLong_FromUnsignedLong(s.dram_write_mbs)) &&
+        set_obj("gfxclk_mhz",       PyLong_FromUnsignedLong(s.gfxclk_mhz)) &&
+        set_obj("fclk_mhz",         PyLong_FromUnsignedLong(s.fclk_mhz)) &&
+        set_obj("uclk_mhz",         PyLong_FromUnsignedLong(s.uclk_mhz)) &&
+        set_obj("stapm_limit_raw",  PyLong_FromUnsignedLong(s.stapm_limit_raw)) &&
         set_obj("jepa_dtype",       PyUnicode_FromString(dtype_str)) &&
         set_obj("gtt_zero_copy",    PyBool_FromLong(tls_liquid.gtt_dev_in != nullptr ? 1 : 0)) &&
-        set_obj("hip_graph_active", PyBool_FromLong(tls_liquid.graph_active ? 1 : 0));
+        set_obj("fused_wave32_active", PyBool_FromLong(tls_liquid.fused_active ? 1 : 0)) &&
+        set_obj("hip_graph_active",    PyBool_FromLong(tls_liquid.graph_active ? 1 : 0));
     if (!ok) { Py_DECREF(d); return nullptr; }
     return d;
 }
@@ -1146,6 +1685,426 @@ struct CachedNpuShm {
     }
 };
 static CachedNpuShm g_npu_shm;
+
+// ============================================================================
+// TRACK 4: ZERO-COPY AMDGPU <-> AMDXDNA PRIME DMA-BUF + DRM_SYNCOBJ BRIDGE
+// Axioms 1.3, 3.6, 5.5, 9.1, 10.11, 13.3:
+//  - Allocates coarse-grained GTT BO on amdgpu (/dev/dri/renderD128)
+//  - Exports kernel dma-buf FD (PRIME_HANDLE_TO_FD) & transmits via SCM_RIGHTS
+//    to talos-npu-brainstem (/run/talos/npu_dmabuf.sock, uint32_t slot_id)
+//  - Pairs cross-engine DRM_SYNCOBJ timeline semaphore (amdgpu -> amdxdna)
+//  - Strictly RAII-owned & bounded (<= 16 MiB), zero leaks on teardown
+// ============================================================================
+struct DmabufRingHeader {
+    uint32_t magic;           // 0x54414C30 ("TALO")
+    uint32_t abi_version;     // 0x00090001 (Wave 9 v1)
+    uint32_t ring_bytes;      // Total mapped dma-buf size
+    uint32_t slot_id;         // NPU daemon slot index
+    uint64_t timeline_seq;    // Monotonic signal sequence
+    uint64_t monotonic_ns;    // CLOCK_MONOTONIC_RAW timestamp
+    uint8_t  reserved[32];    // Pad header to 64B cacheline
+};
+static_assert(sizeof(DmabufRingHeader) == 64, "DmabufRingHeader must stay 64B cacheline-aligned");
+
+class NpuDmabufBridge {
+public:
+    static constexpr uint32_t kRingMagic   = 0x54414C30u; // "TALO"
+    static constexpr uint32_t kRingVersion = 0x00090001u;
+    static constexpr size_t   kMaxBytes    = 16u * 1024u * 1024u; // Axiom 10.11 ceiling
+
+    ~NpuDmabufBridge() { close_all(); }
+
+    void close_all() noexcept {
+        std::lock_guard<std::mutex> lk(mtx);
+        close_unlocked();
+    }
+
+    static uint64_t now_mono_raw_ns() noexcept {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    }
+
+    static void sync_dmabuf(int fd, uint64_t flags) noexcept {
+#if TALOS_HAS_LINUX_DMABUF_SYNC
+        if (fd < 0) return;
+        struct dma_buf_sync s{};
+        s.flags = flags;
+        (void)::ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+#else
+        (void)fd;
+        (void)flags;
+#endif
+    }
+
+    static bool send_fd_scm_rights(const std::string& sock_path, uint32_t slot_id,
+                                   int dmabuf_fd, int& out_errno) noexcept {
+        out_errno = 0;
+        if (sock_path.empty() || sock_path.size() >= sizeof(sockaddr_un::sun_path)) {
+            out_errno = EINVAL;
+            return false;
+        }
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            int sfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (sfd < 0) {
+                out_errno = errno;
+                return false;
+            }
+            struct timeval tv{0, 250000}; // 250 ms bounded wait (Axiom 3)
+            (void)::setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            (void)::setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+            struct sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+            if (::connect(sfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+                out_errno = errno;
+                ::close(sfd);
+                return false;
+            }
+
+            struct iovec iov{&slot_id, sizeof(slot_id)};
+            alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))]{};
+            struct msghdr msg{};
+            msg.msg_iov        = &iov;
+            msg.msg_iovlen     = 1;
+            msg.msg_control    = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+
+            struct cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+            cm->cmsg_level = SOL_SOCKET;
+            cm->cmsg_type  = SCM_RIGHTS;
+            cm->cmsg_len   = CMSG_LEN(sizeof(int));
+            std::memcpy(CMSG_DATA(cm), &dmabuf_fd, sizeof(int));
+
+            ssize_t sent = ::sendmsg(sfd, &msg, MSG_NOSIGNAL);
+            int saved_err = errno;
+            if (sent == static_cast<ssize_t>(sizeof(slot_id))) {
+                (void)::shutdown(sfd, SHUT_WR);
+                char eof_buf = 0;
+                (void)::recv(sfd, &eof_buf, 1, 0); // Wait for daemon accept+recvmsg close
+                ::close(sfd);
+                out_errno = 0;
+                return true;
+            }
+            ::close(sfd);
+            out_errno = saved_err;
+            if (saved_err != EINTR && saved_err != EPIPE && saved_err != ECONNRESET) break;
+        }
+        return false;
+    }
+
+    void close_unlocked() noexcept {
+#if TALOS_HAS_DRM_DMABUF
+        if (npu_fd >= 0 && npu_syncobj != 0) {
+            struct drm_syncobj_destroy d{npu_syncobj, 0};
+            (void)::ioctl(npu_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
+        }
+        if (syncobj_fd >= 0) ::close(syncobj_fd);
+        if (gpu_fd >= 0 && gpu_syncobj != 0) {
+            struct drm_syncobj_destroy d{gpu_syncobj, 0};
+            (void)::ioctl(gpu_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
+        }
+        if (mapped_ptr && mapped_ptr != MAP_FAILED && size_bytes > 0) {
+            ::munmap(mapped_ptr, size_bytes);
+        }
+        if (dmabuf_fd >= 0) ::close(dmabuf_fd);
+        if (gpu_fd >= 0 && gpu_gem_handle != 0) {
+            struct drm_gem_close c{gpu_gem_handle, 0};
+            (void)::ioctl(gpu_fd, DRM_IOCTL_GEM_CLOSE, &c);
+        }
+#endif
+        if (npu_fd >= 0) ::close(npu_fd);
+        if (gpu_fd >= 0) ::close(gpu_fd);
+
+        gpu_fd         = -1;
+        npu_fd         = -1;
+        gpu_gem_handle = 0;
+        dmabuf_fd      = -1;
+        mapped_ptr     = nullptr;
+        size_bytes     = 0;
+        slot_id        = 0;
+        gpu_syncobj    = 0;
+        syncobj_fd     = -1;
+        npu_syncobj    = 0;
+        timeline_point = 0;
+        daemon_sent    = false;
+        daemon_errno   = 0;
+    }
+
+    std::mutex mtx;
+    int        gpu_fd         = -1;
+    int        npu_fd         = -1;
+    uint32_t   gpu_gem_handle = 0;
+    int        dmabuf_fd      = -1;
+    void*      mapped_ptr     = nullptr;
+    size_t     size_bytes     = 0;
+    uint32_t   slot_id        = 0;
+    uint32_t   gpu_syncobj    = 0;
+    int        syncobj_fd     = -1;
+    uint32_t   npu_syncobj    = 0;
+    uint64_t   timeline_point = 0;
+    bool       daemon_sent    = false;
+    int        daemon_errno   = 0;
+};
+
+static NpuDmabufBridge g_dmabuf_bridge;
+
+static void talos_close_dmabuf_bridge() noexcept {
+    g_dmabuf_bridge.close_all();
+}
+
+static PyObject* export_npu_dmabuf_ring(PyObject* self, PyObject* args) {
+#if !TALOS_HAS_DRM_DMABUF
+    PyErr_SetString(PyExc_NotImplementedError, "talos_core built without libdrm/amdgpu headers.");
+    return nullptr;
+#else
+    unsigned long long req_bytes = 65536ULL;
+    int req_slot                 = 0;
+    const char* sock_path_c      = "/run/talos/npu_dmabuf.sock";
+    int send_to_daemon           = 1;
+    if (!PyArg_ParseTuple(args, "|Kisp", &req_bytes, &req_slot, &sock_path_c, &send_to_daemon)) {
+        return nullptr;
+    }
+    if (req_bytes < 4096ULL || (req_bytes % 4096ULL) != 0ULL || req_bytes > NpuDmabufBridge::kMaxBytes) {
+        PyErr_Format(PyExc_ValueError,
+                     "export_npu_dmabuf_ring: size_bytes must be page-aligned in [4096, %zu], got %llu",
+                     NpuDmabufBridge::kMaxBytes, req_bytes);
+        return nullptr;
+    }
+    if (req_slot < 0 || req_slot > 63) {
+        PyErr_Format(PyExc_ValueError, "export_npu_dmabuf_ring: slot_id out of range [0..63], got %d", req_slot);
+        return nullptr;
+    }
+
+    const size_t   sz        = static_cast<size_t>(req_bytes);
+    const uint32_t slot      = static_cast<uint32_t>(req_slot);
+    const std::string spath  = sock_path_c ? sock_path_c : "";
+
+    std::lock_guard<std::mutex> lk(g_dmabuf_bridge.mtx);
+    auto& b = g_dmabuf_bridge;
+
+    // Reuse existing mapped BO if size and slot match; otherwise cleanly recreate
+    if (!b.mapped_ptr || b.size_bytes != sz || b.slot_id != slot) {
+        b.close_unlocked();
+
+        b.gpu_fd = ::open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+        if (b.gpu_fd < 0) {
+            PyErr_SetFromErrnoWithFilename(PyExc_OSError, "/dev/dri/renderD128");
+            return nullptr;
+        }
+
+        union drm_amdgpu_gem_create gcr{};
+        gcr.in.bo_size      = static_cast<uint64_t>(sz);
+        gcr.in.alignment    = 4096ULL;
+        gcr.in.domains      = AMDGPU_GEM_DOMAIN_GTT;
+        gcr.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+        if (::ioctl(b.gpu_fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &gcr) != 0) {
+            int err = errno;
+            b.close_unlocked();
+            errno = err;
+            PyErr_SetFromErrno(PyExc_OSError);
+            return nullptr;
+        }
+        b.gpu_gem_handle = gcr.out.handle;
+
+        struct drm_prime_handle exp_ph{};
+        exp_ph.handle = b.gpu_gem_handle;
+        exp_ph.flags  = DRM_CLOEXEC | DRM_RDWR;
+        if (::ioctl(b.gpu_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &exp_ph) != 0) {
+            int err = errno;
+            b.close_unlocked();
+            errno = err;
+            PyErr_SetFromErrno(PyExc_OSError);
+            return nullptr;
+        }
+        b.dmabuf_fd = exp_ph.fd;
+
+        void* ptr = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, b.dmabuf_fd, 0);
+        if (ptr == MAP_FAILED) {
+            int err = errno;
+            b.close_unlocked();
+            errno = err;
+            PyErr_SetFromErrno(PyExc_MemoryError);
+            return nullptr;
+        }
+        b.mapped_ptr = ptr;
+        b.size_bytes = sz;
+        b.slot_id    = slot;
+
+        // Write validated 64B cacheline header under DMA_BUF_IOCTL_SYNC
+#if TALOS_HAS_LINUX_DMABUF_SYNC
+        NpuDmabufBridge::sync_dmabuf(b.dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+#endif
+        DmabufRingHeader hdr{};
+        hdr.magic        = NpuDmabufBridge::kRingMagic;
+        hdr.abi_version  = NpuDmabufBridge::kRingVersion;
+        hdr.ring_bytes   = static_cast<uint32_t>(sz);
+        hdr.slot_id      = slot;
+        hdr.timeline_seq = 0;
+        hdr.monotonic_ns = NpuDmabufBridge::now_mono_raw_ns();
+        std::memcpy(b.mapped_ptr, &hdr, sizeof(hdr));
+#if TALOS_HAS_LINUX_DMABUF_SYNC
+        NpuDmabufBridge::sync_dmabuf(b.dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+#endif
+
+        // Create GPU DRM_SYNCOBJ timeline semaphore & export FD for cross-engine amdxdna wait
+        struct drm_syncobj_create sc{};
+        if (::ioctl(b.gpu_fd, DRM_IOCTL_SYNCOBJ_CREATE, &sc) == 0) {
+            b.gpu_syncobj = sc.handle;
+            struct drm_syncobj_handle sh{};
+            sh.handle = b.gpu_syncobj;
+            if (::ioctl(b.gpu_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh) == 0) {
+                b.syncobj_fd = sh.fd;
+            }
+        }
+
+        // Bind cross-engine amdxdna syncobj handle when /dev/accel/accel0 is accessible
+        b.npu_fd = ::open("/dev/accel/accel0", O_RDWR | O_CLOEXEC);
+        if (b.npu_fd >= 0 && b.syncobj_fd >= 0) {
+            struct drm_syncobj_handle imp{};
+            imp.fd = b.syncobj_fd;
+            if (::ioctl(b.npu_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &imp) == 0) {
+                b.npu_syncobj = imp.handle;
+            }
+        }
+    }
+
+    if (send_to_daemon && !b.daemon_sent) {
+        b.daemon_sent = NpuDmabufBridge::send_fd_scm_rights(spath, b.slot_id, b.dmabuf_fd, b.daemon_errno);
+    }
+
+    PyObject* view = PyMemoryView_FromMemory(static_cast<char*>(b.mapped_ptr),
+                                             static_cast<Py_ssize_t>(b.size_bytes), PyBUF_WRITE);
+    if (!view) return nullptr;
+
+    PyObject* d = PyDict_New();
+    if (!d) {
+        Py_DECREF(view);
+        return nullptr;
+    }
+    auto set_obj = [&](const char* k, PyObject* v) {
+        if (!v) return false;
+        int rc = PyDict_SetItemString(d, k, v);
+        Py_DECREF(v);
+        return rc == 0;
+    };
+    bool ok =
+        set_obj("ok",                  PyBool_FromLong(1)) &&
+        set_obj("gpu_gem_handle",      PyLong_FromUnsignedLong(b.gpu_gem_handle)) &&
+        set_obj("dmabuf_fd",           PyLong_FromLong(b.dmabuf_fd)) &&
+        set_obj("syncobj_handle",      PyLong_FromUnsignedLong(b.gpu_syncobj)) &&
+        set_obj("syncobj_fd",          PyLong_FromLong(b.syncobj_fd)) &&
+        set_obj("npu_syncobj_handle",  PyLong_FromUnsignedLong(b.npu_syncobj)) &&
+        set_obj("size_bytes",          PyLong_FromSize_t(b.size_bytes)) &&
+        set_obj("slot_id",             PyLong_FromUnsignedLong(b.slot_id)) &&
+        set_obj("magic",               PyUnicode_FromString("0x54414c30")) &&
+        set_obj("daemon_sent",         PyBool_FromLong(b.daemon_sent ? 1 : 0)) &&
+        set_obj("daemon_errno",        PyLong_FromLong(b.daemon_errno)) &&
+        set_obj("sock_path",           PyUnicode_FromString(spath.c_str())) &&
+        set_obj("timeline_point",      PyLong_FromUnsignedLongLong(b.timeline_point)) &&
+        set_obj("view",                view);
+    if (!ok) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+#endif
+}
+
+static PyObject* signal_npu_syncobj(PyObject* self, PyObject* args) {
+#if !TALOS_HAS_DRM_DMABUF
+    PyErr_SetString(PyExc_NotImplementedError, "talos_core built without libdrm/amdgpu headers.");
+    return nullptr;
+#else
+    unsigned long long req_point = 0ULL;
+    long long wait_timeout_ns    = 100000000LL; // 100 ms default verify wait
+    if (!PyArg_ParseTuple(args, "|KL", &req_point, &wait_timeout_ns)) return nullptr;
+
+    std::lock_guard<std::mutex> lk(g_dmabuf_bridge.mtx);
+    auto& b = g_dmabuf_bridge;
+    if (b.gpu_fd < 0 || b.gpu_syncobj == 0 || !b.mapped_ptr) {
+        PyErr_SetString(PyExc_RuntimeError, "signal_npu_syncobj: call export_npu_dmabuf_ring() first.");
+        return nullptr;
+    }
+
+    const uint64_t next_pt = (req_point > 0ULL) ? static_cast<uint64_t>(req_point) : (b.timeline_point + 1ULL);
+    if (next_pt <= b.timeline_point) {
+        PyErr_Format(PyExc_ValueError, "signal_npu_syncobj: timeline point (%llu) must be > current (%llu)",
+                     static_cast<unsigned long long>(next_pt), static_cast<unsigned long long>(b.timeline_point));
+        return nullptr;
+    }
+
+    const uint64_t t0_ns = NpuDmabufBridge::now_mono_raw_ns();
+
+    // Update 64B header timestamp & sequence under DMA_BUF_IOCTL_SYNC before signaling fence
+#if TALOS_HAS_LINUX_DMABUF_SYNC
+    NpuDmabufBridge::sync_dmabuf(b.dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+#endif
+    auto* hdr = static_cast<DmabufRingHeader*>(b.mapped_ptr);
+    hdr->timeline_seq = next_pt;
+    hdr->monotonic_ns = t0_ns;
+#if TALOS_HAS_LINUX_DMABUF_SYNC
+    NpuDmabufBridge::sync_dmabuf(b.dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+#endif
+
+    uint64_t pt = next_pt;
+    uint32_t gh = b.gpu_syncobj;
+    struct drm_syncobj_timeline_array sig{};
+    sig.handles       = reinterpret_cast<uintptr_t>(&gh);
+    sig.points        = reinterpret_cast<uintptr_t>(&pt);
+    sig.count_handles = 1;
+    if (::ioctl(b.gpu_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &sig) != 0) {
+        PyErr_SetFromErrno(PyExc_OSError);
+        return nullptr;
+    }
+    b.timeline_point = next_pt;
+
+    bool waited = false;
+    bool cross_engine_npu_wait = false;
+    if (wait_timeout_ns > 0LL) {
+        int wait_fd      = (b.npu_fd >= 0 && b.npu_syncobj != 0) ? b.npu_fd : b.gpu_fd;
+        uint32_t wait_h  = (b.npu_fd >= 0 && b.npu_syncobj != 0) ? b.npu_syncobj : b.gpu_syncobj;
+        cross_engine_npu_wait = (wait_fd == b.npu_fd);
+
+        struct drm_syncobj_timeline_wait wt{};
+        wt.handles       = reinterpret_cast<uintptr_t>(&wait_h);
+        wt.points        = reinterpret_cast<uintptr_t>(&pt);
+        wt.timeout_nsec  = static_cast<int64_t>(wait_timeout_ns);
+        wt.count_handles = 1;
+        wt.flags         = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
+        if (::ioctl(wait_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wt) != 0) {
+            PyErr_SetFromErrno(PyExc_OSError);
+            return nullptr;
+        }
+        waited = true;
+    }
+
+    const uint64_t t1_ns = NpuDmabufBridge::now_mono_raw_ns();
+    const double lat_us  = static_cast<double>(t1_ns - t0_ns) / 1000.0;
+
+    PyObject* d = PyDict_New();
+    if (!d) return nullptr;
+    auto set_obj = [&](const char* k, PyObject* v) {
+        if (!v) return false;
+        int rc = PyDict_SetItemString(d, k, v);
+        Py_DECREF(v);
+        return rc == 0;
+    };
+    bool ok =
+        set_obj("ok",                    PyBool_FromLong(1)) &&
+        set_obj("timeline_point",        PyLong_FromUnsignedLongLong(b.timeline_point)) &&
+        set_obj("signaled",              PyBool_FromLong(1)) &&
+        set_obj("waited",                PyBool_FromLong(waited ? 1 : 0)) &&
+        set_obj("cross_engine_npu_wait", PyBool_FromLong(cross_engine_npu_wait ? 1 : 0)) &&
+        set_obj("latency_us",            PyFloat_FromDouble(lat_us));
+    if (!ok) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+#endif
+}
 
 static PyObject* expose_npu_memory(PyObject* self, PyObject* args) {
     std::lock_guard<std::mutex> lk(g_npu_shm.mtx);
@@ -2033,6 +2992,8 @@ static PyMethodDef TalosCoreMethods[] = {
     {"get_gpu_metrics",               get_gpu_metrics,               METH_NOARGS,  "Direct 264B amdgpu gpu_metrics v3.0 hardware telemetry."},
     {"forward_cortex_spatial",        forward_cortex_spatial,        METH_VARARGS, "WGP-masked GPU forward pass."},
     {"expose_npu_memory",             expose_npu_memory,             METH_NOARGS,  "Leak-free cached NPU shared memory view."},
+    {"export_npu_dmabuf_ring",        export_npu_dmabuf_ring,        METH_VARARGS, "Allocate amdgpu GTT dma-buf ring, transmit via SCM_RIGHTS & bind DRM_SYNCOBJ."},
+    {"signal_npu_syncobj",            signal_npu_syncobj,            METH_VARARGS, "Sync dma-buf header & signal/wait cross-engine amdgpu->amdxdna DRM_SYNCOBJ timeline."},
     {"hardware_svd",                  hardware_svd,                  METH_VARARGS, "Thin QR-SVD LoRA consolidation / dense 3-arg SVD."},
     {"es_step",                       es_step,                       METH_VARARGS, "Centered-rank evolutionary strategy step."},
     {"calculate_participation_ratio", calculate_participation_ratio, METH_VARARGS, "Exact Gram cyclic-trace Participation Ratio."},
