@@ -32,6 +32,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/epoll.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1578,7 +1579,12 @@ int main(int argc, char** argv) {
                     msg.msg_iovlen     = 1;
                     msg.msg_control    = cbuf;
                     msg.msg_controllen = sizeof(cbuf);
-                    ssize_t r = recvmsg(cfd, &msg, MSG_CMSG_CLOEXEC);
+                    struct pollfd pfd { .fd = cfd, .events = POLLIN, .revents = 0 };
+                    int prc = 0;
+                    do { prc = poll(&pfd, 1, 25); } while (prc < 0 && errno == EINTR);
+                    ssize_t r = (prc > 0 && (pfd.revents & (POLLIN | POLLHUP)))
+                        ? recvmsg(cfd, &msg, MSG_CMSG_CLOEXEC)
+                        : -1;
                     if (r >= 0) {
                         bool truncated = (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0;
                         for (struct cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
@@ -1598,7 +1604,12 @@ int main(int argc, char** argv) {
                 int cfd = accept4(ctl_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
                 if (cfd >= 0) {
                     char cmd[512] {};
-                    ssize_t n = recv(cfd, cmd, sizeof(cmd) - 1, 0);
+                    struct pollfd pfd { .fd = cfd, .events = POLLIN, .revents = 0 };
+                    int prc = 0;
+                    do { prc = poll(&pfd, 1, 25); } while (prc < 0 && errno == EINTR);
+                    ssize_t n = (prc > 0 && (pfd.revents & (POLLIN | POLLHUP)))
+                        ? recv(cfd, cmd, sizeof(cmd) - 1, 0)
+                        : -1;
                     std::string reply = "{\"ok\":false}\n";
                     if (n > 0) {
                         std::string_view sv(cmd, static_cast<size_t>(n));
