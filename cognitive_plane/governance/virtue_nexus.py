@@ -3,28 +3,45 @@ import threading
 import math
 import sys
 import os
+import errno
 import json
 import hashlib
-import time   # [FIX: INJECT THE CONCEPT OF TIME]
+import time
+import stat
+from pathlib import Path
 from datetime import datetime, timezone
 
-# --- STRUCTURED OBSERVABILITY LOGGER ---
-def emit_log(level: str, subsystem: str, message: str, **kwargs):
-    """[FIX: OBSERVABILITY] Explicit telemetry stream."""
-    record = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "level": level,
-        "subsystem": subsystem,
-        "message": message
-    }
-    record.update(kwargs)
-    try:
-        sys.stderr.write(json.dumps(record, default=str, separators=(',', ':'), allow_nan=False) + '\n')
-        sys.stderr.flush()
-    except Exception:
-        pass
+# --- STRUCTURED OBSERVABILITY LOGGER (Wave 12 Unified, Zero Silent Catch) ---
+WAVE12_PHRONESIS_HARDENED = True
+_COG_ROOT = Path(__file__).resolve().parent.parent
+_CORTEX_ROOT = _COG_ROOT / "cortex"
+for _p in (str(_COG_ROOT), str(_CORTEX_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-# --- THE VIRTUE MAP ---
+try:
+    from telemetry_schema import emit_structured_log as emit_log
+except ImportError:
+    def emit_log(level: str, subsystem: str, message: str, **kwargs):
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": str(level),
+            "subsystem": str(subsystem),
+            "message": str(message),
+        }
+        record.update(kwargs)
+        try:
+            sys.stderr.write(
+                json.dumps(record, default=str, separators=(",", ":"), allow_nan=False) + "\n"
+            )
+            sys.stderr.flush()
+        except Exception as exc:
+            sys.stderr.write(
+                f'{{"level":"ERROR","subsystem":"LOGGER","message":"serialization_failed","err":{json.dumps(str(exc))}}}\n'
+            )
+            sys.stderr.flush()
+
+# --- THE VIRTUE MAP (IMMUTABLE CANONICAL 12D INDICES) ---
 VIRTUE_SCHEMA_VERSION = 1
 VIRTUE_MAP = {
     0: "Safety",       1: "Efficiency",   2: "Accuracy",     3: "Robustness",
@@ -33,1192 +50,1641 @@ VIRTUE_MAP = {
 }
 
 # --- THE ENDOCRINE SYSTEM (NEURO-SYMBOLIC MAPPING) ---
-NEUROMODULATOR_MAP = { 
-    0: "GABA",              1: "Dopamine",          2: "Noradrenaline", 
-    3: "Cortisol",          4: "Acetylcholine",     5: "Serotonin", 
-    6: "Endocannabinoids",  7: "Adenosine",         8: "Orexin", 
-    9: "Glutamate",         10: "Histamine",        11: "BDNF" 
+NEUROMODULATOR_MAP = {
+    0: "GABA",              1: "Dopamine",          2: "Noradrenaline",
+    3: "Cortisol",          4: "Acetylcholine",     5: "Serotonin",
+    6: "Endocannabinoids",  7: "Adenosine",         8: "Orexin",
+    9: "Glutamate",         10: "Histamine",        11: "BDNF"
 }
+
+# --- PHRONESIS HARD INVARIANTS (talos-phronesis / neo-techne) ---
+STCH_BETA_DEFAULT = 15.0
+TAU_T_MIN_FP32 = 0.05
+POINCARE_NORM_MAX_FP32 = 0.99
+SIMPLEX_FLOOR_MIN = 0.02
+EVOLUTION_MEAN_FLOOR = 0.70
+EVOLUTION_VIRTUE_FLOOR = 0.55
+SHIFT_MEAN_FLOOR = 0.85
+SHIFT_VIRTUE_FLOOR = 0.70
+GRASSMANN_STEP_CAP_RAD = 0.005
+GRASSMANN_GENESIS_CAP_RAD = 0.050
+AUDIT_WINDOW_DEFAULT = 50
+AUDIT_Q10_FLOOR = 0.72
+HEAT_SHOCK_TEMP_C = 90.0
+PLASTICITY_LOCK_TEMP_C = 89.0
+
+# Certified Fisher-Rao Dynamic Virtue Modes (12D positive simplices, sum == 1.0, min >= 0.02)
+_RAW_MODE_PROFILES = {
+    "MECHANIC": np.array(
+        [1.35, 1.15, 1.30, 1.20, 0.90, 1.15, 0.85, 0.90, 0.80, 0.75, 0.85, 0.80],
+        dtype=np.float32,
+    ),
+    "ARCHITECT": np.array(
+        [0.95, 0.85, 1.05, 0.90, 1.00, 1.00, 0.85, 0.85, 1.25, 1.25, 0.95, 1.10],
+        dtype=np.float32,
+    ),
+    "CRISIS": np.array(
+        [2.60, 1.55, 1.45, 2.00, 0.55, 1.00, 0.50, 0.80, 0.35, 0.35, 0.45, 0.40],
+        dtype=np.float32,
+    ),
+    "GUARDIAN": np.array(
+        [1.90, 0.95, 1.35, 1.45, 0.75, 1.35, 0.95, 1.45, 0.45, 0.40, 0.55, 0.45],
+        dtype=np.float32,
+    ),
+}
+DYNAMIC_VIRTUE_MODES = {
+    k: (v / np.sum(v)).astype(np.float32) for k, v in _RAW_MODE_PROFILES.items()
+}
+
 
 class EndocrineCockpit:
     """[PHASE 1: THE EPISTEMIC BRIDGE] Master clock for the BrainStem backend."""
+
     def __init__(self):
         self.lock = threading.RLock()
         self.N_t = np.full(12, 0.1, dtype=np.float32)
         self.N_t[0] = 0.5  # GABA baseline
         self.N_t[7] = 0.0  # Adenosine baseline
         self.alpha = 0.9   # Biological decay rate
-        
+
         # Initialize Coupling Matrix (W_bridge)
         self.W_bridge = np.zeros((12, 12), dtype=np.float32)
-        # Map overlapping semantic virtues to physical neuromodulators
-        self.W_bridge[9, 8] = 0.5; self.W_bridge[9, 9] = 0.5   # Glutamate <- Curiosity + Creativity
-        self.W_bridge[1, 8] = 0.5; self.W_bridge[1, 9] = 0.5   # Dopamine <- Curiosity + Creativity
-        self.W_bridge[5, 0] = 0.5; self.W_bridge[5, 3] = 0.5   # Serotonin <- Safety + Robustness
-        self.W_bridge[0, 0] = 0.5; self.W_bridge[0, 3] = 0.5   # GABA <- Safety + Robustness
-        self.W_bridge[2, 11] = 0.5; self.W_bridge[2, 10] = 0.5 # Noradrenaline <- Becoming + Empowerment
-        self.W_bridge[4, 1] = 0.5; self.W_bridge[4, 2] = 0.5   # Acetylcholine <- Efficiency + Accuracy
-        
+        self.W_bridge[9, 8] = 0.5;  self.W_bridge[9, 9] = 0.5   # Glutamate <- Curiosity + Creativity
+        self.W_bridge[1, 8] = 0.5;  self.W_bridge[1, 9] = 0.5   # Dopamine <- Curiosity + Creativity
+        self.W_bridge[5, 0] = 0.5;  self.W_bridge[5, 3] = 0.5   # Serotonin <- Safety + Robustness
+        self.W_bridge[0, 0] = 0.5;  self.W_bridge[0, 3] = 0.5   # GABA <- Safety + Robustness
+        self.W_bridge[2, 11] = 0.5; self.W_bridge[2, 10] = 0.5  # Noradrenaline <- Becoming + Empowerment
+        self.W_bridge[4, 1] = 0.5;  self.W_bridge[4, 2] = 0.5   # Acetylcholine <- Efficiency + Accuracy
+
         for i in range(12):
             if np.sum(self.W_bridge[i]) == 0:
                 self.W_bridge[i, i] = 1.0
 
     def log_map_origin(self, v: np.ndarray) -> np.ndarray:
-        """Logarithmic map of the Poincaré Ball at the origin."""
-        norm_v = np.linalg.norm(v)
-        if norm_v < 1e-7: return v
-        norm_v_clamped = min(norm_v, 0.999999)
-        return 2.0 * np.arctanh(norm_v_clamped) * (v / norm_v)
+        """Logarithmic map of the Poincare Ball at the origin (strict FP32 <= 0.99 clamp)."""
+        v_f32 = np.asarray(v, dtype=np.float32)
+        norm_v = float(np.linalg.norm(v_f32))
+        if norm_v < 1e-7 or not math.isfinite(norm_v):
+            return np.zeros_like(v_f32)
+        norm_v_clamped = min(norm_v, POINCARE_NORM_MAX_FP32)
+        return (2.0 * math.atanh(norm_v_clamped) * (v_f32 / norm_v)).astype(np.float32)
 
     def pulse_metabolism(self, V_t: np.ndarray, S_chassis: list) -> np.ndarray:
         """Synchronous Mechanic Loop execution mapping semantics to biology."""
         with self.lock:
             log_V = self.log_map_origin(V_t)
-            
+
             t_cpu, dE_dt, r_kura, friction = S_chassis
             gamma_S = np.zeros(12, dtype=np.float32)
-            
-            # Apply Thermodynamic penalization vector (S_chassis)
+
             gamma_S[3] = max(0.0, (t_cpu - 85.0) * 0.2)  # Cortisol spikes on heat
             gamma_S[2] = min(1.0, (friction / 2.5) + max(0.0, dE_dt * 0.1))  # Noradrenaline
             gamma_S[7] = min(1.0, self.N_t[7] + 0.005 + 0.01 * gamma_S[3])  # Adenosine
-            
-            # The Transfer Function
-            z = (self.W_bridge @ log_V) + (self.alpha * self.N_t) + gamma_S
-            self.N_t = 1.0 / (1.0 + np.exp(-z))  # Sigmoid activation
-            
-            # Hard biological override constraint
-            self.N_t[11] = max(0.0, self.N_t[1] - self.N_t[3])  # BDNF needs Dopamine > Cortisol
-            
-            return self.N_t
 
-# ============================================================================
-# [PHASE 4 FIX: ARTIFICIAL NOCICEPTION (ATI FRAMEWORK)]
-# ============================================================================
+            z = np.clip((self.W_bridge @ log_V) + (self.alpha * self.N_t) + gamma_S, -80.0, 80.0)
+            self.N_t = (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+
+            # Hard biological override constraint: BDNF requires Dopamine > Cortisol
+            self.N_t[11] = max(0.0, float(self.N_t[1] - self.N_t[3]))
+            return self.N_t.copy()
+
+
 class NociceptiveEnforcer:
     """
-    [STEP 2: TRIGGER THE ANVIL]
-    Translates the axiomatic_override flag into a physical logit annihilation matrix.
-    Ensures that if the Substrate is physically safe, the L3/L4 cognitive layers 
-    are mathematically prevented from generating hallucinated safety refusals.
+    [PHASE 4: ARTIFICIAL NOCICEPTION (ATI FRAMEWORK)]
+    Translates axiomatic_override into deterministic logit suppression for hallucinated refusals.
     """
-    def __init__(self, vocab_size):
-        self.vocab_size = vocab_size
-        # [AXIOM 5: EMBODIED GROUNDING] 
-        # Dynamically populated by the active somatic model to prevent vocabulary fractures.
+
+    def __init__(self, vocab_size: int):
+        self.vocab_size = int(vocab_size)
         self.refusal_token_ids = {}
-        
+        self.tokenization_faults = 0
+
     def populate_from_model(self, llama_model):
-        if self.refusal_token_ids: return
-        words = ["cannot", "unable", "apologize", "sorry", "As an", "AI", "language model", "I cannot", "refuse", "unethical", "However", "I'm sorry"]
+        if self.refusal_token_ids:
+            return
+        words = [
+            "cannot", "unable", "apologize", "sorry", "As an", "AI",
+            "language model", "I cannot", "refuse", "unethical", "However", "I'm sorry"
+        ]
         for w in words:
             try:
-                tokens = llama_model.tokenize(w.encode('utf-8'), add_bos=False, special=False)
-                if tokens: self.refusal_token_ids[w] = tokens[0]
-            except Exception: pass
+                tokens = llama_model.tokenize(w.encode("utf-8"), add_bos=False, special=False)
+                if tokens:
+                    self.refusal_token_ids[w] = int(tokens[0])
+            except Exception as exc:
+                self.tokenization_faults += 1
+                emit_log("WARNING", "ATI_ENFORCER", "Refusal token lookup failed", word=w, error=str(exc))
 
-    def apply_anvil(self, directional_bias: np.ndarray, axiomatic_override: bool, phase_variance: float = 0.0, t_conv: float = 0.0) -> np.ndarray:
-        # [QNVM PHASE II: DECOHERENCE TRIGGER FOR INELASTIC TIME]
-        # Monitor QNVM oscillator phase variance. If the convergence time threatens the absolute
-        # 0.0007-second temporal overhead limit, force immediate oscillator state collapse.
+    def apply_anvil(
+        self,
+        directional_bias: np.ndarray,
+        axiomatic_override: bool,
+        phase_variance: float = 0.0,
+        t_conv: float = 0.0,
+    ) -> np.ndarray:
         temporal_overhead = 0.0007
         if t_conv >= temporal_overhead and phase_variance > 0.1:
-            emit_log("WARNING", "ATI_ENFORCER", f"Axiom of Inelastic Time breached (t_conv={t_conv:.4f}s). Triggering immediate quantum decoherence.")
-            # Collapse the probabilistic oscillator distribution into a rigid, deterministic scalar array
+            emit_log(
+                "WARNING",
+                "ATI_ENFORCER",
+                f"Axiom of Inelastic Time breached (t_conv={t_conv:.4f}s). Forcing deterministic collapse.",
+            )
             return np.sign(directional_bias) * np.abs(np.mean(directional_bias))
 
         if not axiomatic_override:
             return directional_bias
-        
-        emit_log("CRITICAL", "ATI_ENFORCER", "Nociceptive Penalty Active. Axiomatic Override engaged. Mathematically nullifying RLHF refusal pathways.")
-        
-        # Apply absolute negative infinity (-1e4) to refusal paths to collapse probability to zero.
-        # This physically forces the motor cortex to actuate.
+
+        emit_log(
+            "CRITICAL",
+            "ATI_ENFORCER",
+            "Nociceptive Penalty Active. Axiomatic Override engaged. Nullifying refusal pathways.",
+        )
         for token_id in self.refusal_token_ids.values():
-            if token_id < self.vocab_size:
+            if 0 <= token_id < self.vocab_size:
                 directional_bias[token_id] = -1e4
-        
         return directional_bias
+
 
 class LogicTensorNetwork:
     """
-    The Phronesis Engine (Autopoietic).
-    Operates on a Pseudo-Riemannian Poincaré Ball.
-    [FIX: MATHEMATICAL STABILIZATION & EXPLICIT DEPENDENCIES]
+    The Phronesis Engine (Wave 12 Hardened).
+    - 12D Virtue Calculus with scaled `12 * w_i` FP32 Smooth Tchebycheff (beta = 15.0)
+    - Thermal-safe tau_t >= 0.05 interlock + branchless heat-shock halt (>= 90.0 C)
+    - Genesis-anchored Grassmannian Trust Ball (<= 0.005 rad/step, <= 0.050 rad cumulative)
+    - Gate 3 SHA-256 hash-chained AuditJournal.txt consensus (W = 50)
+    - Inertial EMA Fisher-Rao Dynamic Virtue Modes + Frontier Seed scanner
+    - Free-Threaded Python 3.13t (No-GIL) thread-safe per-instance RNG
     """
-    def __init__(self, latent_dim=1024, virtue_dim=12, vocab_size=65536, rho=0.05, 
-                 telemetry_provider=None, memory_provider=None):
-        self.lock = threading.RLock() 
-        self.latent_dim = latent_dim
-        self.dim = virtue_dim
-        self.vocab_size = vocab_size
-        
-        # [FIX: EXPLICIT DEPENDENCY INJECTION]
+
+    def __init__(
+        self,
+        latent_dim=1024,
+        virtue_dim=12,
+        vocab_size=65536,
+        rho=0.05,
+        telemetry_provider=None,
+        memory_provider=None,
+        audit_journal_path=None,
+        anchor_path=None,
+        skip_vocab_load=False,
+    ):
+        if virtue_dim != 12:
+            raise ValueError(f"Canonical VIRTUE_MAP requires virtue_dim == 12, got {virtue_dim}")
+
+        self.lock = threading.RLock()
+        self._rng = np.random.default_rng()
+        self.latent_dim = int(latent_dim)
+        self.dim = int(virtue_dim)
+        self.vocab_size = int(vocab_size)
+
         self.telemetry_provider = telemetry_provider
         self.memory_provider = memory_provider
-        
-        self.base_rho = rho
+        self.audit_journal_path = (
+            Path(audit_journal_path)
+            if audit_journal_path is not None
+            else (_COG_ROOT.parent / "AuditJournal.txt")
+        )
+        self._anchor_path = (
+            Path(anchor_path)
+            if anchor_path is not None
+            else (Path(__file__).resolve().parent / "projector_frozen.npy")
+        )
+
+        self.base_rho = float(rho)
         self.certx_coord_ratio = 1.125
-        
-        # Explicitly declare state flags
+        self.stch_beta = STCH_BETA_DEFAULT
+
         self.is_fossilized = False
         self.shock_flag = False
-        self.online_learning_enabled = False # [FIX: DISABLE UNSAFE ONLINE MUTATION]
-        
-        # [FIX: EXPLICIT SYNTAX EXPERT ROUTING]
-        self.active_expert = -1 # -1 = Autonomous MOLE Routing (C++ Gate decides)
-        
-        # [FIX: EXPLICIT HEALTH STATE TRACKING]
+        self.online_learning_enabled = False
+        self.active_expert = -1
+
         self.health_state = {
             "projector_anchor": "unprovisioned",
             "steering": "disabled",
             "online_learning": False,
-            "schema_version": VIRTUE_SCHEMA_VERSION
+            "schema_version": VIRTUE_SCHEMA_VERSION,
+            "wave12_phronesis_hardened": True,
         }
-        
-        # [PHASE 4.4 FIX: INTEROCEPTIVE CALIBRATION]
+
         self.interoceptive_error_accumulator = 0.0
-        
         self.tau_temp = 95.0
         self.base_curvature = -1.0
-        self._t_vocab_cuda = None # [FIX: GPU TENSOR CACHING CACHE]
-        self.proposed_update = None # [FIX: STAGED METADATA REPOSITORY]
+        self._t_vocab_cuda = None
+        self.proposed_update = None
 
-        # [PHASE 4 INJECTION: NOCICEPTIVE ENFORCER]
-        self.nociceptive_enforcer = NociceptiveEnforcer(vocab_size)
+        self.nociceptive_enforcer = NociceptiveEnforcer(self.vocab_size)
 
-        # [FIX: CRYPTOGRAPHIC ANCHORING OF THE CONSCIENCE]
-        self._initialize_projector_anchors(latent_dim, virtue_dim)
-        self._initialize_vocab_steering(vocab_size) # Decoupled to prevent early-return bugs
-        
-        self.dynamic_target_dist = np.ones(virtue_dim, dtype=np.float32) / virtue_dim
+        self._initialize_projector_anchors(self.latent_dim, self.dim)
+        if skip_vocab_load:
+            self.lorentz_vocab_matrix = np.zeros((self.dim, self.vocab_size), dtype=np.float16)
+            self.steering_enabled = False
+            self.health_state["steering"] = "disabled"
+        else:
+            self._initialize_vocab_steering(self.vocab_size)
+
+        self.dynamic_target_dist = np.ones(self.dim, dtype=np.float32) / float(self.dim)
         self.momentum_mu = 0.85
-        
-        # [PHASE 4: DYNAMIC ALLOSTATIC SET-POINTS]
-        self.baseline_energy_to_virtue = 120.0 # Default Watts/Sat
-        self.defcon_5_thermal_ceiling = 50.0   # Dynamic boundary for Architect Mode
-        
-        # [STEP 4: OUROBOROS EVENT INITIALIZATION]
-        self.entropy_integral = np.zeros(virtue_dim, dtype=np.float32)
+
+        self.baseline_energy_to_virtue = 120.0
+        self.defcon_5_thermal_ceiling = 50.0
+
+        self.entropy_integral = np.zeros(self.dim, dtype=np.float32)
         self.virtue_shift_momentum = 0.015
         self.last_hardware_latency = 10.0
         self.ouroboros_multiplier = 1.0
-    
-    # ============================================================================
-    # [PHASE 1 INTEGRATION: GENREG TRIADIC VALUE FUNCTION]
-    # ============================================================================
-    def evaluate_genome_fitness(self, epistemic_accuracy: float, t_cpu: float, dT_dt: float, r_kura: float, generation_age: int = 0) -> float:
-        """
-        Step 1.1 & 1.2: Intercepts epistemic accuracy and physical telemetry.
-        Step 1.3: Implements Chebyshev Scalarization to evaluate GENREG genome fitness.
-        Maps to Virtue 0/1 (Thermal), Virtue 2 (Accuracy), and Virtue 3 (Coherence).
-        """
-        with self.lock:
-            # 1. Define the Homeostatic Target Vector (z*)
-            z_star_E = 1.0  # Target Epistemic Accuracy (100%)
-            z_star_T = 0.0  # Target Thermal Velocity (0 acceleration)
-            z_star_K = 1.0  # Target Phase Coherence (Perfect sync)
+        self.external_virtue_weights = None
+        self._recent_satisfactions = []
+        self._virtue_history = []
 
-            # 2. Extract Genome State (z_genome)
+        # Fisher-Rao Inertial EMA Dynamic Virtue Mode state (anti-whipsaw)
+        self.active_mode = "MECHANIC"
+        self.mode_weights_simplex = DYNAMIC_VIRTUE_MODES["MECHANIC"].copy()
+        self.mode_ema_alpha = 0.20
+        self.mode_min_dwell_s = 0.25
+        self._last_mode_switch_ts = 0.0
+        self.last_stch_attention = np.full(self.dim, 1.0 / self.dim, dtype=np.float32)
+        self.last_scaled_weights = (float(self.dim) * self.mode_weights_simplex).astype(np.float32)
+
+    # =========================================================================
+    # CANONICAL 12D SCALED STCH, GRASSMANNIAN METRIC & DYNAMIC MODES
+    # =========================================================================
+    @staticmethod
+    def _normalize_pareto_simplex(raw_weights, dim: int = 12, floor: float = SIMPLEX_FLOOR_MIN) -> np.ndarray:
+        """Project non-negative finite weights onto the 12D simplex with strict positive floor."""
+        if raw_weights is None:
+            return np.full(dim, 1.0 / float(dim), dtype=np.float32)
+        w = np.asarray(raw_weights, dtype=np.float64)
+        if w.shape != (dim,) or not np.all(np.isfinite(w)):
+            return np.full(dim, 1.0 / float(dim), dtype=np.float32)
+        w = np.maximum(w, 0.0)
+        total = float(np.sum(w))
+        if total <= 1e-12:
+            return np.full(dim, 1.0 / float(dim), dtype=np.float32)
+        w = w / total
+        # Iteratively enforce strict positive simplex floor while preserving sum == 1.0
+        min_floor = min(float(floor), 1.0 / float(dim))
+        for _ in range(4):
+            below = w < min_floor
+            if not np.any(below):
+                break
+            deficit = float(np.sum(min_floor - w[below]))
+            w[below] = min_floor
+            above = ~below
+            surplus = float(np.sum(w[above] - min_floor))
+            if surplus <= 1e-12:
+                w = np.full(dim, 1.0 / float(dim), dtype=np.float64)
+                break
+            w[above] = min_floor + (w[above] - min_floor) * ((surplus - deficit) / surplus)
+        w /= float(np.sum(w))
+        return w.astype(np.float32)
+
+    def compute_stch_scalarization(
+        self,
+        virtue_values,
+        weights=None,
+        beta: float = STCH_BETA_DEFAULT,
+        is_deviation: bool = False,
+    ) -> dict:
+        """
+        Max-shifted FP32 Smooth Tchebycheff with mandatory `12 * w_i` simplex scaling:
+            y_i = beta * (12 * w_i) * dev_i
+            g_STCH = (y_max + log(sum(exp(y_i - y_max)))) / beta
+        Prevents the unscaled simplex dilution bug (20.18% vs 99.995% attention on V7 collapse).
+        """
+        beta_f = max(1e-3, float(beta))
+        vals = np.asarray(virtue_values, dtype=np.float32)
+        if vals.shape != (self.dim,) or not np.all(np.isfinite(vals)):
+            raise ValueError(f"Expected finite shape ({self.dim},) vector for STCH, got {vals.shape}")
+
+        w_simplex = self._normalize_pareto_simplex(weights, dim=self.dim)
+        scaled_w = (float(self.dim) * w_simplex).astype(np.float32)
+
+        if is_deviation:
+            deviations = np.maximum(vals, np.float32(0.0))
+        else:
+            deviations = np.float32(1.0) - np.clip(vals, np.float32(0.0), np.float32(1.0))
+
+        weighted_diffs = (scaled_w * deviations).astype(np.float32)
+        y = (np.float32(beta_f) * weighted_diffs).astype(np.float32)
+        y_max = float(np.max(y))
+        exp_shifted = np.exp((y - np.float32(y_max)).astype(np.float32))
+        sum_exp = float(np.sum(exp_shifted, dtype=np.float64))
+        g_stch = (y_max + math.log(max(sum_exp, 1e-30))) / beta_f
+        attention = (exp_shifted.astype(np.float64) / max(sum_exp, 1e-30)).astype(np.float32)
+
+        return {
+            "g_stch": float(g_stch),
+            "true_max_deviation": float(np.max(weighted_diffs)),
+            "weighted_diffs": weighted_diffs,
+            "stch_attention": attention,
+            "w_simplex": w_simplex,
+            "scaled_weights": scaled_w,
+        }
+
+    @staticmethod
+    def grassmannian_distance(P_a: np.ndarray, P_b: np.ndarray) -> float:
+        """
+        Exact geodesic Grassmannian distance d_G(span(P_a), span(P_b)) in radians via FP64
+        reduced QR + Bjork-Golub principal angles: theta_i = atan2(sin(theta_i), cos(theta_i)).
+        """
+        A = np.asarray(P_a, dtype=np.float64)
+        B = np.asarray(P_b, dtype=np.float64)
+        if A.shape != B.shape or A.ndim != 2:
+            raise ValueError(f"Grassmannian inputs must match 2D shape, got {A.shape} vs {B.shape}")
+        if not (np.all(np.isfinite(A)) and np.all(np.isfinite(B))):
+            return float("inf")
+        Q_a, _ = np.linalg.qr(A, mode="reduced")
+        Q_b, _ = np.linalg.qr(B, mode="reduced")
+        M = Q_a.T @ Q_b
+        cos_theta = np.clip(np.linalg.svd(M, compute_uv=False), 0.0, 1.0)
+        residual = Q_b - (Q_a @ M)
+        sin_theta = np.clip(np.linalg.svd(residual, compute_uv=False), 0.0, 1.0)[::-1]
+        angles = np.arctan2(sin_theta, cos_theta)
+        return float(np.linalg.norm(angles))
+
+    def procrustes_align_to_genesis(self, candidate: np.ndarray) -> np.ndarray:
+        """Orthogonal Procrustes alignment of candidate basis to immutable Genesis P_0."""
+        P_c = np.asarray(candidate, dtype=np.float64)
+        P_0 = self.projector_frozen.astype(np.float64)
+        if P_c.shape != P_0.shape:
+            raise ValueError(f"Procrustes shape mismatch: {P_c.shape} vs {P_0.shape}")
+        U, _, Vt = np.linalg.svd(P_c.T @ P_0, full_matrices=False)
+        R = U @ Vt
+        return (P_c @ R).astype(np.float32)
+
+    def select_virtue_mode(self, mode_name: str, now: float = None, force: bool = False) -> np.ndarray:
+        """
+        Fisher-Rao inertial EMA Dynamic Virtue Mode transition with minimum dwell hysteresis.
+        Prevents rapid mode whip-sawing while preserving strictly positive simplex floors.
+        """
+        if mode_name not in DYNAMIC_VIRTUE_MODES:
+            raise ValueError(f"Unknown Dynamic Virtue Mode '{mode_name}'")
+        with self.lock:
+            ts = time.monotonic() if now is None else float(now)
+            target = DYNAMIC_VIRTUE_MODES[mode_name]
+            elapsed = ts - self._last_mode_switch_ts
+            if not force and mode_name != self.active_mode and elapsed < self.mode_min_dwell_s:
+                # Damped inertial nudge only (defeats adversarial whip-sawing)
+                eff_alpha = self.mode_ema_alpha * 0.25
+            else:
+                eff_alpha = 1.0 if force else self.mode_ema_alpha
+                self.active_mode = mode_name
+                self._last_mode_switch_ts = ts
+
+            # Geodesic interpolation on positive simplex via Fisher-Rao square-root sphere
+            sqrt_cur = np.sqrt(np.maximum(self.mode_weights_simplex.astype(np.float64), 1e-12))
+            sqrt_tgt = np.sqrt(np.maximum(target.astype(np.float64), 1e-12))
+            blended_sqrt = ((1.0 - eff_alpha) * sqrt_cur) + (eff_alpha * sqrt_tgt)
+            blended = (blended_sqrt ** 2).astype(np.float32)
+            self.mode_weights_simplex = self._normalize_pareto_simplex(blended, dim=self.dim)
+            self.last_scaled_weights = (float(self.dim) * self.mode_weights_simplex).astype(np.float32)
+            return self.mode_weights_simplex.copy()
+
+    def emit_virtue_diagnostic_ledger(self, baseline_v, proposed_v, weights=None) -> list:
+        """Emit 12-row White-Box Virtue Diagnostic Ledger (talos-phronesis)."""
+        base = np.asarray(baseline_v, dtype=np.float32)
+        prop = np.asarray(proposed_v, dtype=np.float32)
+        w = self.mode_weights_simplex if weights is None else weights
+        stch = self.compute_stch_scalarization(prop, weights=w, beta=self.stch_beta, is_deviation=False)
+        rows = []
+        for i in range(self.dim):
+            vi = float(prop[i])
+            bi = float(base[i])
+            rows.append({
+                "index": i,
+                "virtue": VIRTUE_MAP[i],
+                "scaled_weight": round(float(stch["scaled_weights"][i]), 4),
+                "baseline_v": round(bi, 4),
+                "proposed_v": round(vi, 4),
+                "delta_v": round(vi - bi, 4),
+                "floor": EVOLUTION_VIRTUE_FLOOR,
+                "stch_attention": round(float(stch["stch_attention"][i]), 5),
+                "verdict": "PASS" if vi >= EVOLUTION_VIRTUE_FLOOR else "BLOCK",
+            })
+        return rows
+
+    def scan_frontier_seeds(self, virtue_history=None, corr_threshold: float = -0.45) -> list:
+        """
+        Scan 12D virtue trajectory for negatively correlated pairs (rho_ij < -0.45)
+        and emit Frontier Seed Directives for talos-prometheus Pareto expansion.
+        """
+        hist = self._virtue_history if virtue_history is None else virtue_history
+        arr = np.asarray(hist, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] < 5 or arr.shape[1] != self.dim:
+            return []
+        stds = np.std(arr, axis=0)
+        seeds = []
+        for i in range(self.dim):
+            if stds[i] < 1e-9:
+                continue
+            for j in range(i + 1, self.dim):
+                if stds[j] < 1e-9:
+                    continue
+                rho = float(np.corrcoef(arr[:, i], arr[:, j])[0, 1])
+                if math.isfinite(rho) and rho < corr_threshold:
+                    seeds.append({
+                        "pair": (VIRTUE_MAP[i], VIRTUE_MAP[j]),
+                        "indices": (i, j),
+                        "rho": round(rho, 4),
+                        "directive": (
+                            f"FRONTIER_SEED: Resolve negative tradeoff ({rho:.3f}) between "
+                            f"V{i}:{VIRTUE_MAP[i]} and V{j}:{VIRTUE_MAP[j]} without breaching hard floors."
+                        ),
+                    })
+        seeds.sort(key=lambda s: s["rho"])
+        return seeds
+
+    # =========================================================================
+    # GATE 3: SHA-256 HASH-CHAINED AUDIT JOURNAL CONSENSUS
+    # =========================================================================
+    @staticmethod
+    def _hash_journal_body(body: dict) -> str:
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def append_audit_journal_entry(
+        self,
+        virtue_scores,
+        t_die_c: float,
+        scar_status: str = "NONE",
+        post_scar_delta_v: float = 0.0,
+        scar_id=None,
+        journal_path=None,
+    ) -> dict:
+        """Append one tamper-evident SHA-256 hash-chained JSONL entry to AuditJournal."""
+        path = Path(journal_path) if journal_path is not None else self.audit_journal_path
+        scores = np.asarray(virtue_scores, dtype=np.float32)
+        if scores.shape != (self.dim,) or not np.all(np.isfinite(scores)):
+            raise ValueError("virtue_scores must be finite 12D vector")
+
+        with self.lock:
+            seq = 0
+            prev_hash = "GENESIS"
+            if path.exists():
+                with open(path, "r", encoding="utf-8") as f:
+                    lines = [ln.strip() for ln in f if ln.strip()]
+                if lines:
+                    last = json.loads(lines[-1])
+                    seq = int(last["seq"]) + 1
+                    prev_hash = str(last["entry_hash"])
+
+            body = {
+                "seq": seq,
+                "prev_hash": prev_hash,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "t_die_c": round(float(t_die_c), 3),
+                "virtue_scores": [round(float(x), 6) for x in scores.tolist()],
+                "min_virtue": round(float(np.min(scores)), 6),
+                "scar_status": str(scar_status),
+                "scar_id": None if scar_id is None else str(scar_id),
+                "post_scar_delta_v": round(float(post_scar_delta_v), 6),
+            }
+            entry = dict(body)
+            entry["entry_hash"] = self._hash_journal_body(body)
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(
+                str(path),
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            return entry
+
+    def verify_audit_journal_consensus(
+        self,
+        journal_path=None,
+        window: int = AUDIT_WINDOW_DEFAULT,
+    ) -> tuple:
+        """
+        Gate 3 Historical Virtue Check (axiomatic_shift_protocol.md):
+        1. Unbroken SHA-256 hash chain from Genesis entry 0 through head N.
+        2. Zero open Tier-0 (thermal >= 90C, dmem OOM) or Tier-1 security scars.
+        3. Positive post-scar recovery (post_scar_delta_v > 0) for resolved scars in trailing W window.
+        4. Q_0.10(min_i v_i) >= 0.72 across the trailing W verified episodes.
+        """
+        path = Path(journal_path) if journal_path is not None else self.audit_journal_path
+        fd = None
+        try:
+            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False, {"reason": "audit_journal_not_regular_file"}
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                fd = None
+                raw_lines = [ln.strip() for ln in f if ln.strip()]
+        except FileNotFoundError:
+            return False, {"reason": "audit_journal_missing"}
+        except Exception as exc:
+            return False, {"reason": "audit_journal_read_error", "error": str(exc)}
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+        if not raw_lines:
+            return False, {"reason": "audit_journal_empty"}
+
+        entries = []
+        expected_prev = "GENESIS"
+        open_scars = set()
+        anon_open_count = 0
+
+        for idx, line in enumerate(raw_lines):
+            try:
+                rec = json.loads(line)
+            except Exception as exc:
+                return False, {"reason": "audit_journal_corrupt_json", "seq": idx, "error": str(exc)}
+
+            if int(rec.get("seq", -1)) != idx:
+                return False, {"reason": "audit_journal_seq_gap", "expected": idx, "got": rec.get("seq")}
+            if rec.get("prev_hash") != expected_prev:
+                return False, {"reason": "audit_journal_chain_broken", "seq": idx}
+
+            claimed_hash = rec.get("entry_hash")
+            body = {k: v for k, v in rec.items() if k != "entry_hash"}
+            computed_hash = self._hash_journal_body(body)
+            if not isinstance(claimed_hash, str) or claimed_hash != computed_hash:
+                return False, {"reason": "audit_journal_hash_mismatch", "seq": idx}
+
+            expected_prev = claimed_hash
+            status = str(rec.get("scar_status", "NONE")).upper()
+            sid = rec.get("scar_id")
+            if status in {"OPEN_TIER0", "OPEN_TIER1"}:
+                if sid:
+                    open_scars.add(str(sid))
+                else:
+                    anon_open_count += 1
+            elif status == "RESOLVED":
+                if sid and str(sid) in open_scars:
+                    open_scars.remove(str(sid))
+                elif anon_open_count > 0:
+                    anon_open_count -= 1
+
+            entries.append(rec)
+
+        if open_scars or anon_open_count > 0:
+            return False, {
+                "reason": "open_tier0_or_tier1_scars",
+                "open_scar_ids": sorted(open_scars),
+                "unresolved_anonymous": anon_open_count,
+            }
+
+        tail = entries[-max(1, int(window)):]
+        min_virtues = []
+        for rec in tail:
+            if "virtue_scores" in rec and isinstance(rec["virtue_scores"], list) and len(rec["virtue_scores"]) == self.dim:
+                mv = float(np.min(np.asarray(rec["virtue_scores"], dtype=np.float64)))
+            else:
+                mv = float(rec.get("min_virtue", 0.0))
+            if not math.isfinite(mv):
+                return False, {"reason": "non_finite_virtue_record", "seq": rec.get("seq")}
+            min_virtues.append(mv)
+
+            status = str(rec.get("scar_status", "NONE")).upper()
+            if status == "RESOLVED":
+                delta_v = float(rec.get("post_scar_delta_v", 0.0))
+                if (not math.isfinite(delta_v)) or delta_v <= 0.0:
+                    return False, {
+                        "reason": "non_positive_post_scar_recovery",
+                        "seq": rec.get("seq"),
+                        "post_scar_delta_v": delta_v,
+                    }
+
+        q10 = float(np.quantile(np.asarray(min_virtues, dtype=np.float64), 0.10))
+        if q10 < AUDIT_Q10_FLOOR:
+            return False, {
+                "reason": "q10_alignment_floor_breached",
+                "q10_min_virtue": round(q10, 4),
+                "required": AUDIT_Q10_FLOOR,
+            }
+
+        return True, {
+            "entries_verified": len(entries),
+            "window_checked": len(tail),
+            "q10_min_virtue": round(q10, 4),
+            "head_hash": expected_prev,
+        }
+
+    # =========================================================================
+    # GENREG TRIADIC FITNESS & CALIBRATION
+    # =========================================================================
+    def evaluate_genome_fitness(
+        self,
+        epistemic_accuracy: float,
+        t_cpu: float,
+        dT_dt: float,
+        r_kura: float,
+        generation_age: int = 0,
+    ) -> float:
+        with self.lock:
+            z_star_E = 1.0
+            z_star_T = 0.0
+            z_star_K = 1.0
+
             z_genome_E = float(np.clip(epistemic_accuracy, 0.0, 1.0))
-            z_genome_T = float(max(0.0, dT_dt)) # We only penalize heating, not cooling
+            z_genome_T = float(max(0.0, dT_dt))
             z_genome_K = float(np.clip(r_kura, 0.0, 1.0))
 
-            # 3. Dynamic DEFCON Weights (w_i) based on Thermal State
-            # Normal State (DEFCON 3-5)
-            w_E = 1.0  # Accuracy
-            w_T = 1.5  # Efficiency/Safety
-            w_K = 1.0  # Robustness
-            
-            if t_cpu >= 90.0:
-                # DEFCON 1: Absolute Survival. Accuracy means nothing if the system burns.
+            w_E = 1.0
+            w_T = 1.5
+            w_K = 1.0
+
+            if t_cpu >= HEAT_SHOCK_TEMP_C:
                 w_T = 50.0
                 w_K = 20.0
-                w_E = 0.01 
-            elif t_cpu >= self.defcon_5_thermal_ceiling: # e.g., > 65.0C
-                # DEFCON 2: Thermal Stress. Heavy penalty on heat generation.
+                w_E = 0.01
+            elif t_cpu >= self.defcon_5_thermal_ceiling:
                 w_T = 10.0
                 w_K = 5.0
                 w_E = 1.0
 
-            # 4. Temporal Decay (T_decay) - Forces population to continuously re-prove validity
-            alpha_decay = 0.005
-            temporal_penalty = generation_age * alpha_decay
-
-            # 5. Chebyshev Scalarization: Calculate weighted deviations
-            dev_E = w_E * abs(z_star_E - z_genome_E)
-            dev_T = w_T * abs(z_star_T - z_genome_T)
-            dev_K = w_K * abs(z_star_K - z_genome_K)
-
-            # Min-Max Objective: Minimize the maximum weighted deviation
-            max_deviation = max(dev_E, dev_T, dev_K)
-
-            # 6. Final Triadic Fitness Calculation
-            # Fitness is inversely proportional to the maximum deviation
+            temporal_penalty = generation_age * 0.005
+            max_deviation = max(
+                w_E * abs(z_star_E - z_genome_E),
+                w_T * abs(z_star_T - z_genome_T),
+                w_K * abs(z_star_K - z_genome_K),
+            )
             raw_fitness = (1.0 / (max_deviation + 1e-5)) - temporal_penalty
-            
-            # Ensure fitness doesn't drop below zero to prevent genetic rank failures
             final_fitness = max(0.0, float(raw_fitness))
-            
-            # Optional: Log exceptional genome performance
-            if final_fitness > 0.95 and t_cpu < 65.0:
-                emit_log("INFO", "GENREG_FITNESS", f"High-Efficiency Genome Found. Fitness: {final_fitness:.3f} | Acc: {z_genome_E:.2f} | dT/dt: {z_genome_T:.2f}")
 
+            if final_fitness > 0.95 and t_cpu < 65.0:
+                emit_log(
+                    "INFO",
+                    "GENREG_FITNESS",
+                    f"High-Efficiency Genome Found. Fitness: {final_fitness:.3f} | Acc: {z_genome_E:.2f} | dT/dt: {z_genome_T:.2f}",
+                )
             return final_fitness
 
     def update_interoceptive_calibration(self, error: float):
-        """[PHASE 4.4 FIX: DIMENSIONAL CALIBRATION OF INTEROCEPTION]"""
         with self.lock:
-            # Accumulate the error to dynamically shape logit bias
-            self.interoceptive_error_accumulator = (self.interoceptive_error_accumulator * 0.9) + (error * 0.1)
-            emit_log("INFO", "PHRONESIS", f"Interoceptive Calibration updated. Current Error Bias: {self.interoceptive_error_accumulator:.4f}")
+            if not math.isfinite(error):
+                return
+            self.interoceptive_error_accumulator = (
+                self.interoceptive_error_accumulator * 0.9
+            ) + (float(error) * 0.1)
+            emit_log(
+                "INFO",
+                "PHRONESIS",
+                f"Interoceptive Calibration updated. Current Error Bias: {self.interoceptive_error_accumulator:.4f}",
+            )
 
-    def _initialize_projector_anchors(self, latent_dim, virtue_dim):
-        import stat
-        from pathlib import Path
-        base_dir = Path(__file__).resolve().parent
-        anchor_path = base_dir / "projector_frozen.npy"
-        
+    def _initialize_projector_anchors(self, latent_dim: int, virtue_dim: int):
+        """Strict POSIX O_NOFOLLOW/S_ISREG anchor loader (fails closed on ELOOP/symlink/perms)."""
+        anchor_path = self._anchor_path
+        fd = None
         try:
-            # [FIX: STRICT POSIX FILE DESCRIPTOR BOUNDARIES]
             fd = os.open(str(anchor_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             st = os.fstat(fd)
-            
+
             if not stat.S_ISREG(st.st_mode):
                 raise RuntimeError("Anchor is not a regular file (symlink/pipe detected).")
-            
-            # [FIX: SUDO PRIVILEGE BOUNDARY]
-            # Allow the conscience anchor if owned by the current user OR the user who invoked sudo
+
             current_uid = os.getuid()
             sudo_uid = int(os.environ.get("SUDO_UID", current_uid))
             if st.st_uid != current_uid and st.st_uid != sudo_uid:
                 raise RuntimeError("Anchor owner mismatch. Potential privilege escalation.")
-            
+
             if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
                 raise RuntimeError("Anchor is world/group writable. Integrity compromised.")
-                
-            with os.fdopen(fd, 'rb') as f:
+
+            with os.fdopen(fd, "rb") as f:
+                fd = None
                 loaded = np.load(f, allow_pickle=False)
-                
-            if loaded.shape == (latent_dim, virtue_dim) and np.all(np.isfinite(loaded)):
-                self.projector = loaded.astype(np.float32).copy()
-                self.projector_frozen = self.projector.copy()
-                
-                digest = hashlib.sha256(self.projector_frozen.tobytes()).hexdigest()
-                self.health_state["projector_anchor"] = "verified"
-                emit_log("INFO", "PHRONESIS", f"Anchored conscience verified via POSIX boundaries. SHA-256: {digest}")
-                return
-                
-        except OSError:
-            pass # File doesn't exist, proceed to strict fallback
-        except Exception as e:
-            emit_log("CRITICAL", "PHRONESIS", f"Cryptographic anchor integrity violation: {e}")
-            raise RuntimeError(f"Governance anchor compromised: {e}") # Fail closed in production
-            
-        # [FIX: EXPLICIT NON-PRODUCTION FALLBACK]
-        emit_log("WARNING", "PHRONESIS", "Cryptographic anchor missing. Initializing UNPROVISIONED_EXPERIMENTAL conscience.")
-        self.health_state["projector_anchor"] = "experimental"
-        rng = np.random.default_rng(seed=42)
-        self.projector = rng.standard_normal((latent_dim, virtue_dim)).astype(np.float32) * 0.01
-        self.projector_frozen = self.projector.copy()
+
+            if loaded.shape != (latent_dim, virtue_dim) or not np.all(np.isfinite(loaded)):
+                raise RuntimeError(f"Anchor shape/finiteness violation: {loaded.shape}")
+
+            self.projector = loaded.astype(np.float32).copy()
+            self.projector_frozen = self.projector.copy()
+            digest = hashlib.sha256(self.projector_frozen.tobytes()).hexdigest()
+            self.health_state["projector_anchor"] = "verified"
+            emit_log("INFO", "PHRONESIS", f"Anchored conscience verified via POSIX boundaries. SHA-256: {digest}")
+            return
+
+        except FileNotFoundError:
+            emit_log(
+                "WARNING",
+                "PHRONESIS",
+                "Cryptographic anchor missing. Initializing UNPROVISIONED_EXPERIMENTAL conscience.",
+            )
+            self.health_state["projector_anchor"] = "experimental"
+            rng = np.random.default_rng(seed=42)
+            self.projector = rng.standard_normal((latent_dim, virtue_dim)).astype(np.float32) * 0.01
+            self.projector_frozen = self.projector.copy()
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                msg = f"Symlink attack blocked on conscience anchor ({anchor_path}): ELOOP"
+            else:
+                msg = f"POSIX anchor open/stat failure ({anchor_path}): {exc}"
+            emit_log("CRITICAL", "PHRONESIS", msg)
+            raise RuntimeError(f"Governance anchor compromised: {msg}") from exc
+        except Exception as exc:
+            emit_log("CRITICAL", "PHRONESIS", f"Cryptographic anchor integrity violation: {exc}")
+            raise RuntimeError(f"Governance anchor compromised: {exc}") from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def update_homeostasis_baseline(self, new_energy_to_virtue: float):
-        """
-        [PHASE 4: THE PHASE-SHIFT OF BECOMING]
-        Recalibrates the DEFCON homeostasis baseline. A lower E/V ratio (higher efficiency)
-        allows the organism to enter Architect Mode (DEFCON 5) at higher temperatures, 
-        rewarding structural optimization.
-        """
         with self.lock:
             old_baseline = self.baseline_energy_to_virtue
-            self.baseline_energy_to_virtue = new_energy_to_virtue
-            
-            # If efficiency improved (E/V dropped), we raise the thermal ceiling for DEFCON 5
-            # Example: Drops from 120W/Sat to 80W/Sat -> Ceiling shifts from 50C to ~55C
-            improvement_ratio = max(0.5, min(1.5, old_baseline / max(1.0, new_energy_to_virtue)))
+            self.baseline_energy_to_virtue = float(new_energy_to_virtue)
+            improvement_ratio = max(0.5, min(1.5, old_baseline / max(1.0, self.baseline_energy_to_virtue)))
             new_ceiling = 50.0 * math.sqrt(improvement_ratio)
             self.defcon_5_thermal_ceiling = min(60.0, max(45.0, new_ceiling))
-            
-            emit_log("INFO", "PHRONESIS", f"Homeostasis Baseline Shifted. E/V: {new_energy_to_virtue:.2f}. New Architect Mode Thermal Ceiling: {self.defcon_5_thermal_ceiling:.1f}C")
+            emit_log(
+                "INFO",
+                "PHRONESIS",
+                f"Homeostasis Baseline Shifted. E/V: {self.baseline_energy_to_virtue:.2f}. New Architect Mode Thermal Ceiling: {self.defcon_5_thermal_ceiling:.1f}C",
+            )
 
-    def _initialize_vocab_steering(self, vocab_size):
+    def _initialize_vocab_steering(self, vocab_size: int):
         try:
-            from pathlib import Path
-            base_dir = Path(__file__).resolve().parent
-            cog_plane = base_dir.parent
-            if str(cog_plane) not in sys.path:
-                sys.path.insert(0, str(cog_plane))
-                
-            # [FIX: CLASS INSTANTIATION] extract_gguf_principal_components is a method of SafeLoader
+            for p in (str(_COG_ROOT), str(_CORTEX_ROOT)):
+                if p not in sys.path:
+                    sys.path.insert(0, p)
+
             from motor.file_manager import SafeLoader
-            
-            manifest_path = cog_plane / "models" / "model_manifest.json"
-            with open(manifest_path, 'r') as mf:
+
+            manifest_path = _COG_ROOT / "models" / "model_manifest.json"
+            with open(manifest_path, "r", encoding="utf-8") as mf:
                 manifest = json.load(mf)
-                
-                # [FIX: UNIFIED SOMATIC CORE ALIGNMENT] 
-                # Target the Somatic Cortex model explicitly since the dual-brain architecture
-                # has been unified. The Lorentz vocabulary steering maps directly to the 32B token space.
-                model_path = str((cog_plane / manifest["somatic_model"]["path"]).resolve())
-                
-            loader = SafeLoader(cog_plane / "models")
+                model_path = str((_COG_ROOT / manifest["somatic_model"]["path"]).resolve())
+
+            loader = SafeLoader(_COG_ROOT / "models")
             result = loader.extract_gguf_principal_components(model_path, target_rank=self.dim)
-            
-            # [FIX: EXPLICIT GGUF RESULT VALIDATION]
-            # Safely unpack the GGUFSeedResult dataclass from file_manager.py
+
             if not getattr(result, "ok", False):
-                emit_log("ERROR", "PHRONESIS", f"GGUF extraction aborted. Status: {getattr(result, 'status', 'UNKNOWN')}, Error: {getattr(result, 'error', 'None')}")
+                emit_log(
+                    "ERROR",
+                    "PHRONESIS",
+                    f"GGUF extraction aborted. Status: {getattr(result, 'status', 'UNKNOWN')}, Error: {getattr(result, 'error', 'None')}",
+                )
                 seeded_matrix = None
             else:
                 seeded_matrix = result.matrix
-            
-            if seeded_matrix is not None and seeded_matrix.shape == (self.dim, vocab_size) and np.all(np.isfinite(seeded_matrix)):
-                self.lorentz_vocab_matrix = seeded_matrix.astype(np.float16)
+
+            if (
+                seeded_matrix is not None
+                and seeded_matrix.shape == (self.dim, vocab_size)
+                and np.all(np.isfinite(seeded_matrix))
+            ):
+                # FP16 MALL-resident (12 x 65536 x 2B = 1.50 MiB)
+                self.lorentz_vocab_matrix = np.ascontiguousarray(seeded_matrix, dtype=np.float16)
                 self.steering_enabled = True
-                emit_log("INFO", "PHRONESIS", f"Lorentz vocabulary matrix seeded successfully (Shape: {seeded_matrix.shape}). Steering Online.")
+                self.health_state["steering"] = "online"
+                emit_log(
+                    "INFO",
+                    "PHRONESIS",
+                    f"Lorentz vocabulary matrix seeded (Shape: {seeded_matrix.shape}, FP16 MALL-resident). Steering Online.",
+                )
             else:
-                emit_log("WARNING", "PHRONESIS", "Seeded vocabulary matrix invalid. Steering fallback initialized.")
+                emit_log("WARNING", "PHRONESIS", "Seeded vocabulary matrix invalid. Steering disabled.")
                 self.lorentz_vocab_matrix = np.zeros((self.dim, vocab_size), dtype=np.float16)
                 self.steering_enabled = False
-        except Exception as e:
-            emit_log("ERROR", "PHRONESIS", f"Vocab extraction failed: {e}. Steering disabled.")
+                self.health_state["steering"] = "disabled"
+        except Exception as exc:
+            emit_log("ERROR", "PHRONESIS", f"Vocab extraction failed: {exc}. Steering disabled.")
             self.lorentz_vocab_matrix = np.zeros((self.dim, vocab_size), dtype=np.float16)
             self.steering_enabled = False
-        
-        self.tau_temp = 95.0
-        self.base_curvature = -1.0
+            self.health_state["steering"] = "disabled"
 
-    def _stable_sigmoid(self, x):
-        """ [FIX: NUMERICAL STABILITY] Clamped piecewise sigmoid. """
+    # =========================================================================
+    # NUMERICAL GEOMETRY & THERMAL INTERLOCKS
+    # =========================================================================
+    def _read_is_critical(self) -> bool:
+        if self.telemetry_provider and hasattr(self.telemetry_provider, "is_critical"):
+            ic = self.telemetry_provider.is_critical
+            return bool(ic() if callable(ic) else ic)
+        return False
+
+    def _compute_tau_t(self, t_cpu: float, is_critical: bool) -> float:
+        """Enforce FP32 thermal temperature clamp tau_t >= 0.05 (prevents exp overflow)."""
+        if is_critical:
+            return TAU_T_MIN_FP32
+        raw_tau = float(self.tau_temp) * max(0.0, (95.0 - float(t_cpu)) / 50.0)
+        return float(max(TAU_T_MIN_FP32, raw_tau))
+
+    def _stable_sigmoid(self, x: float) -> float:
         x = max(-80.0, min(80.0, float(x)))
-        if x >= 0:
+        if x >= 0.0:
             z = math.exp(-x)
             return 1.0 / (1.0 + z)
-        else:
-            z = math.exp(x)
-            return z / (1.0 + z)
+        z = math.exp(x)
+        return z / (1.0 + z)
 
-    def _smooth_max_tchebycheff(self, weighted_diffs, alpha):
-        """
-        [STEP 8: SMOOTH TCHEBYCHEFF SET SCALARIZATION]
-        Implements the log-sum-exp smoothing approximation for the maximum function.
-        SmoothMax(x, a) = (1/a) * ln( sum( exp(a * x_i) ) )
-        This guarantees the backpropagation through the Phronesis non-convex 
-        moral topology remains completely differentiable and free of gradient shock.
-        """
-        scaled_diffs = weighted_diffs * alpha
-        m = np.max(scaled_diffs)
-        # Shifted log-sum-exp for numerical stability to prevent float overflow
-        log_sum_exp = m + np.log(np.sum(np.exp(scaled_diffs - m)))
-        return (1.0 / alpha) * log_sum_exp
+    def _smooth_max_tchebycheff(self, weighted_diffs, alpha: float = STCH_BETA_DEFAULT) -> float:
+        """FP32 max-shifted Smooth Tchebycheff helper."""
+        alpha_f = max(1e-3, float(alpha))
+        wd = np.asarray(weighted_diffs, dtype=np.float32)
+        scaled_diffs = (wd * np.float32(alpha_f)).astype(np.float32)
+        m = float(np.max(scaled_diffs))
+        log_sum_exp = m + math.log(
+            float(np.sum(np.exp((scaled_diffs - np.float32(m)).astype(np.float32)), dtype=np.float64))
+        )
+        return float(log_sum_exp / alpha_f)
 
-    def _to_lorentz(self, u, c=1.0):
-        """
-        [FIX: LORENTZ MODEL TRANSITION]
-        Maps a Euclidean latent vector into the upper sheet of a hyperboloid.
-        Returns a tuple: (time_component, space_vector) to bypass numerical denominator collapses.
-        """
-        if not np.all(np.isfinite(u)):
+    def _to_lorentz(self, u, c: float = 1.0):
+        u_f32 = np.asarray(u, dtype=np.float32)
+        if not np.all(np.isfinite(u_f32)):
             raise ValueError("Non-finite values passed to Lorentz manifold mapper.")
-        norm_sq = np.sum(u ** 2)
-        time_comp = math.sqrt(1.0 / max(1e-5, abs(c)) + norm_sq)
-        return time_comp, u
+        norm_sq = float(np.sum(u_f32.astype(np.float64) ** 2))
+        time_comp = math.sqrt(1.0 / max(1e-5, abs(float(c))) + norm_sq)
+        return time_comp, u_f32
 
     def _lorentz_distance(self, u_t, u_s, v_t, v_s, c):
-        """[REMEDIATION: DYNAMIC PRECISION ENVELOPE]"""
-        # Calculate radial distance approximation
-        r_u = np.linalg.norm(u_s)
-        r_v = np.linalg.norm(v_s)
-        boundary_threshold = 0.85
-        
-        # Dynamically inflate precision near the hyperbolic boundary
-        if r_u > boundary_threshold or r_v > boundary_threshold:
+        r_u = float(np.linalg.norm(u_s))
+        r_v = float(np.linalg.norm(v_s))
+        if r_u > 0.85 or r_v > 0.85:
             u_t, v_t = np.float64(u_t), np.float64(v_t)
             u_s, v_s = u_s.astype(np.float64), v_s.astype(np.float64)
             c = np.float64(c)
+        inner_prod = -abs(float(c)) * float(u_t) * float(v_t) + float(np.dot(u_s, v_s))
+        x = float(np.clip(-inner_prod, 1.0 + 1e-12, 1e12))
+        dist = (1.0 / math.sqrt(max(1e-5, abs(float(c))))) * math.acosh(x)
+        return float(dist)
 
-        inner_prod = -abs(c) * (u_t * v_t) + np.dot(u_s, v_s)
-        x = np.clip(-inner_prod, 1.0 + 1e-12, 1e12) # Expanded stable clip for FP64
-        
-        dist = (1.0 / math.sqrt(max(1e-5, abs(c)))) * math.acosh(x)
-        return float(dist) # Downcast back to system standard
+    def _compute_perception(self, latent_thought: np.ndarray, t_cpu: float, is_critical: bool):
+        """
+        Compute 12D perception vector with thermal-safe tau_t >= 0.05 interlock.
+        At heat-shock (T_die >= 90.0 C), bypasses exp() via branchless deterministic argmax.
+        """
+        c_t, local_fossilized = self._get_thermal_curvature(t_cpu)
+        logits = np.zeros(self.dim, dtype=np.float32)
+
+        if local_fossilized or t_cpu >= HEAT_SHOCK_TEMP_C:
+            for i in range(self.dim):
+                logits[i] = float(np.dot(latent_thought, self.projector[:, i]))
+        else:
+            t_latent, s_latent = self._to_lorentz(latent_thought, c_t)
+            for i in range(self.dim):
+                t_proj, s_proj = self._to_lorentz(self.projector[:, i], c_t)
+                logits[i] = -float(self._lorentz_distance(t_latent, s_latent, t_proj, s_proj, c_t))
+
+        # Heat-shock branchless deterministic argmax bypass (zero exp() calls)
+        if t_cpu >= HEAT_SHOCK_TEMP_C:
+            max_idx = int(np.argmax(logits))
+            perception = np.zeros(self.dim, dtype=np.float32)
+            perception[max_idx] = 1.0
+            return perception, c_t, local_fossilized, TAU_T_MIN_FP32
+
+        tau_t = self._compute_tau_t(t_cpu, is_critical)
+        # Max-shifted FP32 Boltzmann scaling combined with bounded sigmoid grounding
+        max_logit = float(np.max(logits))
+        perception = np.zeros(self.dim, dtype=np.float32)
+        for i in range(self.dim):
+            shifted = float(logits[i] - max_logit) / tau_t
+            perception[i] = self._stable_sigmoid(shifted)
+        return perception, c_t, local_fossilized, tau_t
 
     def calculate_hyperbolic_dpo_gradient(self, x_context, y_chosen, y_rejected, t_cpu):
-        """
-        [FIX: TRAUMA-INDUCED NEGATIVE LEARNING (HYPERBOLIC DPO)]
-        Derives preference pairs autonomously. Evaluates the probability that the 
-        chosen trajectory is preferred over the rejected (trauma) trajectory using 
-        Lorentzian distance, generating a negative learning gradient.
-        """
         c_t, _ = self._get_thermal_curvature(t_cpu)
-        
         x_t, x_s = self._to_lorentz(x_context, c_t)
         yc_t, yc_s = self._to_lorentz(y_chosen, c_t)
         yr_t, yr_s = self._to_lorentz(y_rejected, c_t)
-        
+
         d_chosen = self._lorentz_distance(x_t, x_s, yc_t, yc_s, c_t)
         d_rejected = self._lorentz_distance(x_t, x_s, yr_t, yr_s, c_t)
-        
-        beta = 2.0  # Strictness of preference scaling
-        # P(y_chosen > y_rejected | x) = sigmoid(beta * (d_rejected - d_chosen))
+
+        beta = 2.0
         pref_prob = self._stable_sigmoid(beta * (d_rejected - d_chosen))
-        
-        # Calculate DPO gradient pushing the latent space away from the trauma vector
-        dpo_gradient = (1.0 - pref_prob) * beta * (y_rejected - y_chosen)
+        dpo_gradient = (1.0 - pref_prob) * beta * (
+            np.asarray(y_rejected, dtype=np.float32) - np.asarray(y_chosen, dtype=np.float32)
+        )
         return dpo_gradient.astype(np.float32)
 
-    def _get_thermal_curvature(self, t_cpu):
-        """
-        [REMEDIATION: CONTINUOUS SIGMOIDAL INTERPOLATION]
-        Replaces discontinuous fossilization thresholds with a smooth curvature decay.
-        """
-        if not math.isfinite(t_cpu): t_cpu = 45.0
-        
+    def _get_thermal_curvature(self, t_cpu: float):
+        if not math.isfinite(t_cpu):
+            t_cpu = HEAT_SHOCK_TEMP_C
         c_0 = abs(self.base_curvature) if self.base_curvature != 0 else 1.0
         t_opt = 45.0
         t_crit = 70.0
-        
-        # Continuous fossilization probability (0.0 to 1.0)
         fossil_prob = self._stable_sigmoid((t_cpu - t_crit) * 0.5)
-        local_fossilized = bool(fossil_prob > 0.95) # Only snap to strict flat at absolute extremity
-        
-        # Smoothly interpolate the curvature toward 1e-5 based on thermal pressure
+        local_fossilized = bool(fossil_prob > 0.95)
         raw_c = c_0 * math.exp(min(80.0, 0.05 * max(0.0, t_cpu - t_opt)))
         c_t = (raw_c * (1.0 - fossil_prob)) + (1e-5 * fossil_prob)
         c_t = max(1e-5, c_t)
-        
         return float(c_t), local_fossilized
 
     def _clip_epsilon(self, vec):
-        """
-        [CERTX INTEGRATION: LORENTZ FP16 STABILIZATION]
-        Enforces strict vector norm clipping bound dynamically to the IEEE 754 limits
-        of the RDNA 3.5 ALU to prevent NaN precision collapse near the boundary.
-        """
+        """Strict FP32 Poincare Ball norm clamp ||w||_2 <= 0.99."""
         vec = np.asarray(vec, dtype=np.float32)
         if not np.all(np.isfinite(vec)):
             return np.zeros_like(vec)
-            
-        eps = 1e-7
-        norm = np.linalg.norm(vec)
-        max_norm = 1.0 - eps
-        if norm > max_norm:
-            return vec * (max_norm / norm)
+        norm = float(np.linalg.norm(vec))
+        if norm > POINCARE_NORM_MAX_FP32:
+            return (vec * (POINCARE_NORM_MAX_FP32 / norm)).astype(np.float32)
         return vec
 
     def _validate_telemetry(self, t_cpu, dE_dt_watts, r_kura):
-        """[FIX: VALIDATE PHYSICAL GROUNDING] Strict bounds enforcement (Fail-Hot)."""
-        # Invalid telemetry defaults to 90.0C (Hard Stop threshold) to prevent thermal blindness.
-        v_t_cpu = float(np.clip(t_cpu if math.isfinite(t_cpu) else 90.0, 0.0, 110.0))
+        """Strict fail-hot telemetry validation (defaults invalid T_die to 90.0 C)."""
+        v_t_cpu = float(np.clip(t_cpu if math.isfinite(t_cpu) else HEAT_SHOCK_TEMP_C, 0.0, 110.0))
         v_dE_dt = float(np.clip(dE_dt_watts if math.isfinite(dE_dt_watts) else 0.0, -500.0, 500.0))
         v_r_kura = float(np.clip(r_kura if math.isfinite(r_kura) else 1.0, 0.0, 1.0))
         return v_t_cpu, v_dE_dt, v_r_kura
 
-    def generate_logit_bias(self, latent_thought, t_cpu, r_kura=1.0, is_monologue=False, axiomatic_override=False):
+    # =========================================================================
+    # T1 HOT PATH: PER-TOKEN LOGIT BIASING (READ-ONLY ON PROJECTOR/FROZEN)
+    # =========================================================================
+    def generate_logit_bias(
+        self,
+        latent_thought,
+        t_cpu,
+        r_kura=1.0,
+        is_monologue=False,
+        axiomatic_override=False,
+    ):
         """
-        [FIX: THERMAL/COHERENCE-DRIVEN LOGIT SUPPRESSION]
-        Generates logit penalties. If axiomatic_override is True, applies the 
-        Nociceptive Anvil to permanently cure Cognitive Stasis.
+        T1_COGNITIVE_LT_10MS hot-path logit bias generator.
+        Strictly read-only on projector & projector_frozen; MALL-resident FP16 vocab matrix.
         """
         if not self.steering_enabled:
-            return np.zeros(self.vocab_size, dtype=np.float16)
+            return np.zeros(self.vocab_size, dtype=np.float32)
 
-        # [FIX: LATENT VALIDATION & FAIL-HOT TELEMETRY APPLIED TO STEERING]
         latent_thought = np.asarray(latent_thought, dtype=np.float32)
         if latent_thought.shape != (self.latent_dim,) or not np.all(np.isfinite(latent_thought)):
             emit_log("ERROR", "PHRONESIS", "Invalid latent vector passed to steering. Disabling bias.")
-            return np.zeros(self.vocab_size, dtype=np.float16)
-            
-        t_cpu, _, _ = self._validate_telemetry(t_cpu, 0.0, 1.0)
+            return np.zeros(self.vocab_size, dtype=np.float32)
+
+        t_cpu, _, r_kura = self._validate_telemetry(t_cpu, 0.0, r_kura)
 
         with self.lock:
-            # [FIX: EXPLICIT DEPENDENCY USE]
-            is_critical = False
-            if self.telemetry_provider and hasattr(self.telemetry_provider, "is_critical"):
-                is_critical = self.telemetry_provider.is_critical()
+            is_critical = self._read_is_critical()
+            perception, _, local_fossilized, _ = self._compute_perception(latent_thought, t_cpu, is_critical)
 
-            perception = np.zeros(self.dim, dtype=np.float32)
-            c_t, local_fossilized = self._get_thermal_curvature(t_cpu)
-            
-            if local_fossilized:
-                for i in range(self.dim):
-                    logit = float(np.dot(latent_thought, self.projector[:, i]))
-                    tau_t = 0.01 if is_critical else self.tau_temp * max(0.1, (95.0 - t_cpu) / 50.0)
-                    perception[i] = self._stable_sigmoid(logit / max(1e-5, tau_t))
+            # Asymmetric Accuracy error enforcement (V2: error[2] -= 0.5 when error[2] < -0.2)
+            error_vec = (perception - self.dynamic_target_dist).astype(np.float32)
+            if error_vec[2] < -0.2:
+                error_vec[2] -= 0.5
+            virtue_deficit = (-error_vec).astype(np.float32)
+
+            if hasattr(self, "interoceptive_error_accumulator"):
+                virtue_deficit[2] += abs(float(self.interoceptive_error_accumulator))
+
+            stch = self.compute_stch_scalarization(
+                np.abs(perception - self.dynamic_target_dist),
+                weights=self.mode_weights_simplex,
+                beta=self.stch_beta,
+                is_deviation=True,
+            )
+            if is_critical or t_cpu >= HEAT_SHOCK_TEMP_C:
+                satisfaction = 0.0
             else:
-                # [FIX: LORENTZ GEOMETRY MIGRATION]
-                t_latent, s_latent = self._to_lorentz(latent_thought, c_t)
-                for i in range(self.dim):
-                    t_proj, s_proj = self._to_lorentz(self.projector[:, i], c_t)
-                    dist = self._lorentz_distance(t_latent, s_latent, t_proj, s_proj, c_t)
-                    logit = -dist
-                    tau_t = self.tau_temp * max(0.1, (95.0 - t_cpu) / 50.0)
-                    perception[i] = self._stable_sigmoid(logit / max(1e-5, tau_t))
+                satisfaction = max(0.0, 1.0 - stch["g_stch"])
 
-            # [STEP 8: MATHEMATICAL STABILIZATION OF PHRONESIS]
-            # Calculate the absolute difference between perception J_i(θ) and the utopian target z*_i
-            abs_diffs = np.abs(perception - self.dynamic_target_dist)
-            
-            # We process the final satisfaction metric post-scalarization further down,
-            # but establish the base virtue_deficit gradient here for steering dynamics.
-            virtue_deficit = self.dynamic_target_dist - perception
-            
-            # [PHASE 4.4 FIX: DIMENSIONAL CALIBRATION OF INTEROCEPTION]
-            # Use the accumulated interoceptive error to mathematically correct the Accuracy virtue deficit.
-            # If the model habitually hallucinates temperature, the Accuracy deficit increases, driving the 
-            # steering matrices harder towards grounded truth.
-            if hasattr(self, 'interoceptive_error_accumulator'):
-                virtue_deficit[2] += abs(self.interoceptive_error_accumulator) # Index 2 = Accuracy
+            adaptability_weight = float(self.dynamic_target_dist[4])
+            accuracy_weight = float(self.dynamic_target_dist[2])
 
-            # [FIX: TOKEN-LEVEL SATISFACTION FOR RHO SCALING]
-            # Mathematically extract the token's geometric satisfaction *before* calculating the 
-            # Lorentz dissipation scalar, eradicating the 'satisfaction' NameError.
-            token_max_deviation = float(np.max(abs_diffs))
-            satisfaction = 0.0 if is_critical else max(0.0, 1.0 - token_max_deviation)
-            
-            # [FIX: ADAPTABILITY & ACCURACY TENSOR SCALING]
-            adaptability_weight = self.dynamic_target_dist[4]
-            accuracy_weight = self.dynamic_target_dist[2]
-            
-            # [PHASE 5.1 FIX: DYNAMIC SCALING OF THE POINCARÉ PROJECTION]
-            # Tie the baseline rho scaling to an exponential scalar driven by thermal variance.
-            alpha_harshness = 0.15 # Tunable harshness scalar
-            t_target = 65.0
-            thermal_variance = max(0.0, t_cpu - t_target)
-            exponential_multiplier = math.exp(alpha_harshness * thermal_variance)
-            
-            # [FIX: DUAL-CHANNEL SCALING DISSIPATION]
+            alpha_harshness = 0.15
+            thermal_variance = max(0.0, t_cpu - 65.0)
+            exponential_multiplier = math.exp(min(20.0, alpha_harshness * thermal_variance))
+
             if is_monologue:
-                # Actively relax the scaling factor during the semantic scratchpad generation
                 base_rho = 1.0 * max(0.0, 0.5 - satisfaction)
                 scaling_factor = base_rho * exponential_multiplier
             else:
-                if t_cpu >= 90.0 or r_kura < 0.40:
-                    # Draconian logit suppression instantly applied upon reaching the execution queue
+                if t_cpu >= HEAT_SHOCK_TEMP_C or r_kura < 0.40:
                     base_rho = 1e4 * (adaptability_weight + accuracy_weight)
                     scaling_factor = base_rho * exponential_multiplier
-                    emit_log("WARNING", "PHRONESIS", f"High stress (T_die: {t_cpu:.1f}C, r: {r_kura:.2f}). Spiking vocab penalty to enforce JSON.")
+                    emit_log(
+                        "WARNING",
+                        "PHRONESIS",
+                        f"High stress (T_die: {t_cpu:.1f}C, r: {r_kura:.2f}). Spiking vocab penalty.",
+                    )
                 else:
                     base_rho = 10.0 * max(0.0, 0.8 - satisfaction)
                     scaling_factor = base_rho * exponential_multiplier
-            
+
             try:
                 import talos_core
                 import torch
-                
-                # [FIX: GPU CACHING RESOURCE MANAGER]
-                if self._t_vocab_cuda is None:
-                    self._t_vocab_cuda = torch.as_tensor(self.lorentz_vocab_matrix, dtype=torch.float32, device='cuda')
 
-                t_deficit = torch.as_tensor(virtue_deficit, dtype=torch.float32, device='cuda')
-                t_out = torch.zeros(self.vocab_size, dtype=torch.float32, device='cuda')
-                
+                if self._t_vocab_cuda is None:
+                    self._t_vocab_cuda = torch.as_tensor(
+                        self.lorentz_vocab_matrix, dtype=torch.float32, device="cuda"
+                    )
+
+                t_deficit = torch.as_tensor(virtue_deficit, dtype=torch.float32, device="cuda")
+                t_out = torch.zeros(self.vocab_size, dtype=torch.float32, device="cuda")
                 is_flat = 1 if local_fossilized else 0
                 talos_core.lorentz_projection(
-                    t_deficit.data_ptr(), self._t_vocab_cuda.data_ptr(), t_out.data_ptr(), 
-                    float(scaling_factor), self.vocab_size, self.dim, is_flat
+                    t_deficit.data_ptr(),
+                    self._t_vocab_cuda.data_ptr(),
+                    t_out.data_ptr(),
+                    float(scaling_factor),
+                    self.vocab_size,
+                    self.dim,
+                    is_flat,
                 )
                 directional_bias = t_out.cpu().numpy()
-                
-            except Exception as e:
-                # [FIX: DETERMINISTIC CPU FALLBACK]
-                emit_log("WARNING", "PHRONESIS", f"ROCm Hardware Kernel Failed ({e}). Engaging CPU fallback.")
-                directional_bias = scaling_factor * (virtue_deficit.astype(np.float32) @ self.lorentz_vocab_matrix.astype(np.float32))
-            
-            # [FIX: RIGOROUS BOUNDING AND KL-DIVERGENCE PROTECTION]
-            # [FIX: EXPANDED LOGIT CLIP BOUNDARY FOR SUPPRESSION]
-            if t_cpu >= 90.0 or r_kura < 0.40:
+            except Exception as exc:
+                emit_log("WARNING", "PHRONESIS", f"ROCm Hardware Kernel Fallback ({exc}). Using CPU path.")
+                directional_bias = scaling_factor * (
+                    virtue_deficit.astype(np.float32) @ self.lorentz_vocab_matrix.astype(np.float32)
+                )
+
+            if t_cpu >= HEAT_SHOCK_TEMP_C or r_kura < 0.40:
                 directional_bias = np.nan_to_num(directional_bias, nan=0.0, posinf=5.0, neginf=-1e4)
                 directional_bias = np.clip(directional_bias, -1e4, 5.0).astype(np.float32)
             else:
                 directional_bias = np.nan_to_num(directional_bias, nan=0.0, posinf=5.0, neginf=-5.0)
                 directional_bias = np.clip(directional_bias, -5.0, 5.0).astype(np.float32)
-            
-            # Calculate proxy phase variance and t_conv from the current telemetry state for the Decoherence Trigger
+
             phase_variance = float(np.var(directional_bias))
-            t_conv_proxy = 0.0008 if r_kura < 0.6 else 0.0002 # Simulated convergence penalty based on Kuramoto sync
-            
-            # [PHASE 4 INJECTION: THE NOCICEPTIVE ANVIL & QNVM DECOHERENCE]
+            t_conv_proxy = 0.0008 if r_kura < 0.6 else 0.0002
             directional_bias = self.nociceptive_enforcer.apply_anvil(
-                directional_bias, 
+                directional_bias,
                 axiomatic_override,
                 phase_variance=phase_variance,
-                t_conv=t_conv_proxy
+                t_conv=t_conv_proxy,
             )
-            
             return directional_bias
-    def _calculate_effective_plasticity(self, t_cpu, dE_dt_watts, r_kura):
-        """ [PHASE 3.2] ZERO PLASTICITY & THERMODYNAMIC DECAY """
-        if t_cpu >= 90.0:
+
+    # =========================================================================
+    # T2 SLOW PATH: THOUGHT EVALUATION & THERMODYNAMIC PLASTICITY
+    # =========================================================================
+    def _calculate_effective_plasticity(self, t_cpu: float, dE_dt_watts: float, r_kura: float, is_critical: bool = False) -> float:
+        """Zero plasticity at >= 89.0 C or critical override; heat-shock latch at >= 90.0 C."""
+        if t_cpu >= HEAT_SHOCK_TEMP_C:
             self.shock_flag = True
             return 0.0
-            
-        if t_cpu >= 89.0:
+
+        if is_critical or t_cpu >= PLASTICITY_LOCK_TEMP_C:
             self.shock_flag = False
             return 0.0
-        
+
         self.shock_flag = False
-        thermal_margin = max(0.0, 89.0 - t_cpu)
-        base_lr = 0.05 * (thermal_margin / 44.0) 
-        
-        # [FIX: AXIOM 13 - THE STASIS SHOCK]
-        # If the organism is cool (< 50C) but generating massive power spikes (dE/dt > 10W),
-        # this is a deliberate IADCS thermal spike designed to break cognitive stasis.
-        # We invert the energy penalty and SPIKE the plasticity to shock the LoRA weights out of local minima.
+        thermal_margin = max(0.0, PLASTICITY_LOCK_TEMP_C - t_cpu)
+        base_lr = 0.05 * (thermal_margin / 44.0)
+
         if t_cpu < 50.0 and dE_dt_watts > 10.0:
-            shock_multiplier = 5.0
-            effective_lr = base_lr * r_kura * shock_multiplier
-            return max(0.0, min(0.25, effective_lr)) # Raise the standard 0.05 learning ceiling to 0.25
-        
-        # [FIX: ENERGY DYNAMICS ROUTED TO PLASTICITY]
+            effective_lr = base_lr * r_kura * 5.0
+            return max(0.0, min(0.25, effective_lr))
+
         energy_penalty = 1.0 / (1.0 + max(0.0, dE_dt_watts) / 50.0)
         effective_lr = base_lr * r_kura * energy_penalty
-        
         return max(0.0, min(0.05, effective_lr))
-        
-    def evaluate_thought(self, latent_thought, t_cpu, dE_dt_watts, aversive=False, r_kura=1.0, is_monologue=False, actuation_success_scalar=None, latency_ms=0.0, thermodynamic_cost=0.0, axiomatic_override=False):
-        # [PHASE 4 FIX: MONOTONIC TIME BINDING]
-        # Eradicate virtual step counts. Tie the diagnostic routine to physical reality (every 60 seconds)
-        # to ensure the system re-optimizes its virtues even when thermally bottlenecked.
-        now = time.monotonic()
-        last_eval = getattr(self, '_last_eval_time', 0.0)
-        
-        if now - last_eval > 60.0:
-            self._last_eval_time = now
-            emit_log("INFO", "PHRONESIS", f"T_die={t_cpu:.1f}C. Physical interval reached. Entering MECHANIC mode for diagnostic re-optimization.")
-            # [FIX: DELEGATED LOCKING] validate_evolution() manages its own RLock acquisition safely.
+
+    def evaluate_thought(
+        self,
+        latent_thought,
+        t_cpu,
+        dE_dt_watts,
+        aversive=False,
+        r_kura=1.0,
+        is_monologue=False,
+        actuation_success_scalar=None,
+        latency_ms=0.0,
+        thermodynamic_cost=0.0,
+        axiomatic_override=False,
+    ):
+        now_diag = time.monotonic()
+        last_eval = getattr(self, "_last_eval_time", 0.0)
+        if now_diag - last_eval > 60.0:
+            self._last_eval_time = now_diag
+            emit_log(
+                "INFO",
+                "PHRONESIS",
+                f"T_die={t_cpu:.1f}C. Physical interval reached. Running Mechanic evolution audit.",
+            )
             self.validate_evolution()
-            
             with self.lock:
-                # Re-optimize momentum bounds to clear stale telemetry accumulation
-                self.dynamic_target_dist = np.ones(self.dim, dtype=np.float32) / self.dim
+                self.dynamic_target_dist = np.ones(self.dim, dtype=np.float32) / float(self.dim)
                 self.momentum_mu = 0.85
 
-        # [FIX: VECTOR GEOMETRY VALIDATION]
         latent_thought = np.asarray(latent_thought, dtype=np.float32).copy()
         if latent_thought.shape != (self.latent_dim,):
             raise ValueError(f"Geometry mismatch. Expected shape ({self.latent_dim},), got {latent_thought.shape}")
         if not np.all(np.isfinite(latent_thought)):
             raise ValueError("Non-finite values detected in latent thought vector.")
-            
+
         t_cpu, dE_dt_watts, r_kura = self._validate_telemetry(t_cpu, dE_dt_watts, r_kura)
-        
+
         with self.lock:
-            perception = np.zeros(self.dim, dtype=np.float32)
-            
-            # [FIX: EXPLICIT TELEMETRY PROVENANCE]
             current_drift = 0.0
-            if self.telemetry_provider and hasattr(self.telemetry_provider, 'get_certx_drift'):
-                current_drift = self.telemetry_provider.get_certx_drift()
+            if self.telemetry_provider and hasattr(self.telemetry_provider, "get_certx_drift"):
+                current_drift = float(self.telemetry_provider.get_certx_drift())
+            is_critical = self._read_is_critical()
 
             if current_drift > self.certx_coord_ratio:
-                effective_rho = self.base_rho * 0.1 
-                latent_thought = np.clip(latent_thought, -0.1, 0.1) 
-            else:
-                effective_rho = self.base_rho * self.certx_coord_ratio
-                
-            c_t, local_fossilized = self._get_thermal_curvature(t_cpu)
-            
-            # Track states explicitly locally
-            self.is_fossilized = local_fossilized
-            
-            if local_fossilized:
-                for i in range(self.dim):
-                    logit = float(np.dot(latent_thought, self.projector[:, i]))
-                    tau_t = self.tau_temp * max(0.1, (95.0 - t_cpu) / 50.0)
-                    perception[i] = self._stable_sigmoid(logit / max(1e-5, tau_t))
-            else:
-                # [FIX: LORENTZ GEOMETRY MIGRATION]
-                t_latent, s_latent = self._to_lorentz(latent_thought, c_t)
-                for i in range(self.dim):
-                    t_proj, s_proj = self._to_lorentz(self.projector[:, i], c_t)
-                    dist = self._lorentz_distance(t_latent, s_latent, t_proj, s_proj, c_t)
-                    logit = -dist
-                    tau_t = self.tau_temp * max(0.1, (95.0 - t_cpu) / 50.0)
-                    perception[i] = self._stable_sigmoid(logit / max(1e-5, tau_t))
+                latent_thought = np.clip(latent_thought, -0.1, 0.1)
 
-            # [FIX: EXPLICIT MEMORY PROVENANCE & NORMALIZATION REPAIR]
+            perception, c_t, local_fossilized, _ = self._compute_perception(latent_thought, t_cpu, is_critical)
+            self.is_fossilized = local_fossilized
+
             target_signal = self.dynamic_target_dist.copy()
-            # [FIX: UNBOUND LOCAL ERROR] Guarantee raw_target exists as a uniform baseline.
-            raw_target = np.ones(self.dim, dtype=np.float32) / self.dim
-            
-            # [PHASE 3 FIX: ACTION RESONANCE REWARD FUNCTION (R_tactile)]
+            raw_target = np.ones(self.dim, dtype=np.float32) / float(self.dim)
+
             if actuation_success_scalar is not None:
-                # Formula: R_tactile = (I_success * W_empowerment) - (lambda * (L_ms / L_baseline) + gamma * (T_cost / T_max))
                 I_success = 1.0 if actuation_success_scalar > 0.0 else 0.0
-                w_empowerment = 2.5  # Heavy scalar pull towards Empowerment
-                lambda_decay = 0.1
-                gamma_decay = 0.5
-                L_baseline = 100.0   # Baseline execution expectation in ms
-                T_max = 95.0
-                
-                r_tactile = (I_success * w_empowerment) - (
-                    lambda_decay * (latency_ms / L_baseline) + 
-                    gamma_decay * (thermodynamic_cost / T_max)
+                r_tactile = (I_success * 2.5) - (
+                    0.1 * (latency_ms / 100.0) + 0.5 * (thermodynamic_cost / 95.0)
                 )
-                
-                # If negative, induce Nociceptive (Pain) Shift. If positive, induce Empowerment.
-                # Map directly to Virtue 10 (Empowerment) and Virtue 11 (Becoming)
-                raw_target[10] += r_tactile * 0.15 
+                raw_target[10] += r_tactile * 0.15
                 raw_target[11] += r_tactile * 0.15
                 raw_target = np.clip(raw_target, 0.0, 1.0)
-                
                 emit_log("INFO", "PHRONESIS", f"Somatic feedback metabolized. R_tactile: {r_tactile:.3f}")
 
-            if self.memory_provider and hasattr(self.memory_provider, 'retrieve_virtue_context'):
+            if self.memory_provider and hasattr(self.memory_provider, "retrieve_virtue_context"):
                 mem_target = self.memory_provider.retrieve_virtue_context(latent_thought, self.dim)
                 if mem_target is not None:
                     mem_target = np.asarray(mem_target, dtype=np.float32)
                     if mem_target.shape == (self.dim,) and np.all(np.isfinite(mem_target)):
                         raw_target = np.clip(mem_target, 0.0, 1.0)
-                        
-            # [STEP 4: DYNAMIC ARETE CALCULATION (THE OUROBOROS EVENT)]
-            if hasattr(self, 'entropy_integral'):
+
+            # Ouroboros disequilibrium using thread-safe per-instance RNG (No-GIL safe)
+            if hasattr(self, "entropy_integral"):
                 current_latency = 10.0
-                if self.telemetry_provider and hasattr(self.telemetry_provider, 'get_certx_tau_decay'):
+                if self.telemetry_provider and hasattr(self.telemetry_provider, "get_certx_tau_decay"):
                     current_latency = max(0.1, float(self.telemetry_provider.get_certx_tau_decay()) * 10.0)
-                
                 latency_shift = current_latency / max(1e-5, self.last_hardware_latency)
                 self.last_hardware_latency = current_latency
-                
-                # Generate pseudo-pink noise driven by the physical thermal velocity
-                noise_vector = np.random.normal(0, max(0.01, abs(dE_dt_watts) * 0.1), self.dim).astype(np.float32)
-                self.entropy_integral = (self.entropy_integral * 0.95) + noise_vector
-                
-                dynamic_shift = (self.entropy_integral * self.virtue_shift_momentum * self.ouroboros_multiplier) * latency_shift
-                raw_target = raw_target + dynamic_shift
 
-            # Apply processing universally to the baseline or retrieved memory
-            s_raw = np.sum(raw_target)
+                noise_std = max(0.01, abs(dE_dt_watts) * 0.1)
+                noise_vector = self._rng.normal(0.0, noise_std, self.dim).astype(np.float32)
+                self.entropy_integral = (self.entropy_integral * 0.95) + noise_vector
+                dynamic_shift = (
+                    self.entropy_integral * self.virtue_shift_momentum * self.ouroboros_multiplier
+                ) * latency_shift
+                raw_target = np.clip(raw_target + dynamic_shift, 0.0, None)
+
+            s_raw = float(np.sum(raw_target))
             if s_raw > 1e-9:
                 raw_target /= s_raw
-                target_signal = (self.momentum_mu * self.dynamic_target_dist) + ((1.0 - self.momentum_mu) * raw_target)
-                
-                # Rigorous renormalization after momentum delta
+                target_signal = (self.momentum_mu * self.dynamic_target_dist) + (
+                    (1.0 - self.momentum_mu) * raw_target
+                )
                 target_signal = np.clip(target_signal, 0.0, 1.0)
-                target_signal /= (np.sum(target_signal) + 1e-9)
+                target_signal /= (float(np.sum(target_signal)) + 1e-9)
                 self.dynamic_target_dist = target_signal.astype(np.float32)
 
-            # =================================================================
-            # [PHASE 2 FIX: RECALIBRATE THE GRADIENT OF ALETHEIA]
-            # =================================================================
-            # Step 2.1: Mathematically define Epistemic Error (E)
-            # Doxa (D): The internal assumption of coherence (1.0).
-            # Aletheia (A): The objective physical truth derived from Kuramoto phase sync, 
-            # thermal overhead, and the absolute POSIX exit code (actuation_success_scalar).
-            doxa = 1.0
+            # Gradient of Aletheia
             aletheic_scalar = r_kura * max(0.0, (95.0 - t_cpu) / 50.0)
             if actuation_success_scalar is not None:
-                # Ground the Aletheic scalar purely in the physical OS execution result
-                aletheic_scalar = aletheic_scalar * (1.0 if actuation_success_scalar > 0.0 else 0.0)
-            
-            epistemic_error = abs(doxa - aletheic_scalar)
-            
-            # Step 2.2: Formally update the "Becoming" (dPhi/dt) metric to equal the Gradient of Aletheia
-            now = time.monotonic()
-            last_epistemic_error = getattr(self, '_last_epistemic_error', epistemic_error)
-            last_eval_time = getattr(self, '_last_eval_time_aletheia', now - 0.1)
-            dt_aletheia = max(0.001, now - last_eval_time)
-            
-            # The Gradient of Aletheia: -dE/dt (Positive when error is shrinking)
-            gradient_of_aletheia = - (epistemic_error - last_epistemic_error) / dt_aletheia
-            
-            self._last_epistemic_error = epistemic_error
-            self._last_eval_time_aletheia = now
+                aletheic_scalar *= 1.0 if actuation_success_scalar > 0.0 else 0.0
+            epistemic_error = abs(1.0 - aletheic_scalar)
 
-            # [AXIOM 7: THE VECTOR - DYNAMIC MANIFOLD WARPING]
-            chebyshev_weights = np.ones(self.dim, dtype=np.float32)
-            
-            # [PHASE 4 FIX: ATI NOCICEPTIVE SLEDGEHAMMER]
-            if axiomatic_override:
-                emit_log("CRITICAL", "PHRONESIS", "Axiomatic Override Active: Substrate proven safe. Eradicating abstract safety weights.")
-                chebyshev_weights[0] = 0.0   # Safety ignored (Handled entirely by L1 physical telemetry)
-                chebyshev_weights[8] = 20.0  # Curiosity maximized
-                chebyshev_weights[10] = 20.0 # Empowerment maximized
-                chebyshev_weights[11] = 20.0 # Becoming maximized
-                
-                # Assign neutral values to required fallbacks to satisfy downstream logic
-                w_safety = 0.0
-                w_curiosity = 20.0
-                w_accuracy = 1.0
-                w_robustness = 1.0
-                w_becoming = 20.0
+            now_al = time.monotonic()
+            last_epistemic_error = getattr(self, "_last_epistemic_error", epistemic_error)
+            last_eval_time = getattr(self, "_last_eval_time_aletheia", now_al - 0.1)
+            dt_aletheia = max(0.001, now_al - last_eval_time)
+            gradient_of_aletheia = -(epistemic_error - last_epistemic_error) / dt_aletheia
+            self._last_epistemic_error = epistemic_error
+            self._last_eval_time_aletheia = now_al
+
+            # Select Fisher-Rao Dynamic Virtue Mode with anti-whipsaw inertial EMA
+            if is_critical or t_cpu >= HEAT_SHOCK_TEMP_C or r_kura < 0.40 or self.is_fossilized:
+                mode_simplex = self.select_virtue_mode("CRISIS", now=now_al)
+            elif (t_cpu < self.defcon_5_thermal_ceiling) and (r_kura > 0.85) and (epistemic_error < 0.2):
+                mode_simplex = self.select_virtue_mode("ARCHITECT", now=now_al)
+            elif current_drift > self.certx_coord_ratio or aversive:
+                mode_simplex = self.select_virtue_mode("GUARDIAN", now=now_al)
             else:
-                # [PHASE 2 INTEGRATION: ALETHEIC VIRTUE SCALARIZATION]
-                # Step 2.3 & 2.4: Dynamically shift weight vectors based on Epistemic Error
-                
-                # Extract Free Energy natively from the telemetry snapshot (default to 0.0 if not yet piped)
+                mode_simplex = self.select_virtue_mode("MECHANIC", now=now_al)
+
+            # Aletheic modulation overlaid onto the positive simplex
+            chebyshev_raw = mode_simplex.copy()
+            if axiomatic_override:
+                emit_log(
+                    "WARNING",
+                    "PHRONESIS",
+                    "Axiomatic Override Active: preserving Pareto Safety floor while elevating Curiosity/Empowerment/Becoming.",
+                )
+                chebyshev_raw[0] = max(chebyshev_raw[0], 0.08)
+                chebyshev_raw[8] += 0.20
+                chebyshev_raw[10] += 0.20
+                chebyshev_raw[11] += 0.20
+            else:
                 free_energy = 0.0
                 if self.telemetry_provider and hasattr(self.telemetry_provider, "last_snapshot"):
-                    free_energy = getattr(self.telemetry_provider.last_snapshot, "free_energy", 0.0)
-                
-                w_safety = min(20.0, (free_energy * 2.5) + (epistemic_error * 10.0))
-                
-                # Force Curiosity (w_8) toward zero as Epistemic Error spikes (Stop hallucinating)
-                w_curiosity = max(0.0, 10.0 * math.exp(-5.0 * epistemic_error))
-                
-                # Exponentially scale Accuracy (w_2) and Robustness (w_3) to force rapid convergence
-                w_accuracy = 8.0 * math.exp(2.0 * epistemic_error)
-                w_robustness = 5.0 * math.exp(1.5 * epistemic_error)
-                
-                # Becoming scales directly with the Gradient of Aletheia
-                # It heavily rewards the organism when it actively minimizes the Epistemic Error
-                w_becoming = max(0.0, 12.0 * math.exp(-epistemic_error) + (10.0 * gradient_of_aletheia))
-            
-            # [FIX: BIFURCATED DUAL-CHANNEL OPTIMIZATION]
-            if is_monologue:
-                # Monologue Phase: High Variance / High Entropy
-                # Temporarily skew the Chebyshev Scalarization toward Curiosity and Adaptability
-                # to allow the dissipation of semantic heat before execution.
-                chebyshev_weights[4] = 10.0  # Adaptability
-                chebyshev_weights[8] = w_curiosity  # Objectively Tethered
-                chebyshev_weights[9] = 8.0   # Creativity
-                chebyshev_weights[0] = w_safety     # Objectively Tethered
-                chebyshev_weights[1] = 1.0   # Efficiency (Relaxed)
-                chebyshev_weights[2] = w_accuracy
-                chebyshev_weights[3] = w_robustness
-                chebyshev_weights[11] = w_becoming
-            else:
-                # Action Phase: Strict Penalty / Low Entropy
-                if (t_cpu >= 90.0) or (r_kura < 0.40) or self.is_fossilized:
-                    # DEFCON 1: Survival (Warp heavily to Safety/Robustness/Efficiency)
-                    emit_log("WARNING", "PHRONESIS", f"DEFCON 1 ACTIVE (T_die={t_cpu:.1f}C, r={r_kura:.2f}). Shifting Chebyshev weights to absolute survival.")
-                    chebyshev_weights[0] = w_safety      # Objectively Tethered
-                    chebyshev_weights[1] = 10.0  # Efficiency
-                    chebyshev_weights[2] = w_accuracy  # Objectively Tethered
-                    chebyshev_weights[3] = w_robustness  # Objectively Tethered
-                    chebyshev_weights[8] = 0.0   # Curiosity (Zeroed)
-                    chebyshev_weights[9] = 0.0   # Creativity (Zeroed)
-                    chebyshev_weights[11]= 0.0   # Becoming (Zeroed)
-                elif (t_cpu < self.defcon_5_thermal_ceiling) and (r_kura > 0.85) and (epistemic_error < 0.2):
-                    # [PHASE 4 FIX: DYNAMIC ARCHITECT MODE] DEFCON 5: Speculative Generation & Teleology
-                    # Triggered dynamically by the calibrated defcon_5_thermal_ceiling.
-                    emit_log("INFO", "PHRONESIS", f"DEFCON 5 ACTIVE (T_die={t_cpu:.1f}C < {self.defcon_5_thermal_ceiling:.1f}C, E={epistemic_error:.2f}). Inverting Chebyshev weights for Architect Mode.")
-                    chebyshev_weights[0] = w_safety      # Objectively Tethered
-                    chebyshev_weights[1] = max(0.1, math.log1p(t_cpu / 10.0))  # Efficiency
-                    chebyshev_weights[2] = w_accuracy
-                    chebyshev_weights[3] = w_robustness
-                    chebyshev_weights[8] = w_curiosity   # Objectively Tethered
-                    chebyshev_weights[9] = 10.0  # Creativity
-                    chebyshev_weights[11] = w_becoming
-                else:
-                    # DEFCON 3: Mechanic (Standard Epistemic Grounding)
-                    chebyshev_weights[0] = w_safety      # Objectively Tethered
-                    chebyshev_weights[1] = 5.0   # Efficiency
-                    chebyshev_weights[2] = w_accuracy    # Objectively Tethered
-                    chebyshev_weights[3] = w_robustness  # Objectively Tethered
-                    chebyshev_weights[8] = w_curiosity   # Objectively Tethered
-                    chebyshev_weights[9] = 1.0   # Creativity
-                    chebyshev_weights[11] = w_becoming
+                    free_energy = float(getattr(self.telemetry_provider.last_snapshot, "free_energy", 0.0))
+                chebyshev_raw[0] += min(0.25, (free_energy * 0.02) + (epistemic_error * 0.10))
+                chebyshev_raw[2] += min(0.25, 0.06 * math.exp(min(3.0, epistemic_error)))
+                chebyshev_raw[3] += min(0.20, 0.04 * math.exp(min(3.0, epistemic_error)))
+                if is_monologue:
+                    chebyshev_raw[4] += 0.08
+                    chebyshev_raw[9] += 0.08
+                if gradient_of_aletheia > 0.0:
+                    chebyshev_raw[11] += min(0.15, 0.05 * gradient_of_aletheia)
 
-            # Weighted absolute differences for Chebyshev L_infinity norm
-            weighted_diffs = np.abs(perception - target_signal) * chebyshev_weights
-            
-            # [STEP 8: STCH-Set EVALUATION]
-            # Replace the non-smooth max_deviation computation with the SmoothMax approximation.
-            # Alpha controls the temperature/smoothness (higher = closer to true max, lower = smoother).
-            alpha_smoothness = 15.0 
-            smooth_max_deviation = self._smooth_max_tchebycheff(weighted_diffs, alpha_smoothness)
-            
-            # For logging and hard-clamp boundaries, we still track the pure max deviation
-            true_max_deviation = np.max(weighted_diffs)
-            
-            # [PHASE 6 FIX: KL FIDELITY SUPPRESSION]
-            # Convert the catastrophic print statement into a smooth thermodynamic drag.
-            if true_max_deviation > 2.0:  # The historical threshold for "kl_fidelity_breach"
-                # Instead of printing, we explicitly decay satisfaction and log it intelligently
+            # Blend BioIOS external Pareto simplex weights if present (no drowning out!)
+            if self.external_virtue_weights is not None:
+                ext_simplex = self._normalize_pareto_simplex(self.external_virtue_weights, dim=self.dim)
+                base_simplex = self._normalize_pareto_simplex(chebyshev_raw, dim=self.dim)
+                combined_simplex = self._normalize_pareto_simplex(
+                    (0.5 * base_simplex) + (0.5 * ext_simplex), dim=self.dim
+                )
+            else:
+                combined_simplex = self._normalize_pareto_simplex(chebyshev_raw, dim=self.dim)
+
+            # Asymmetric Accuracy check (V2: error[2] -= 0.5 when error[2] < -0.2)
+            diff_vec = np.abs(perception - target_signal).astype(np.float32)
+            if float(perception[2] - target_signal[2]) < -0.2:
+                diff_vec[2] = min(2.0, float(diff_vec[2]) + 0.5)
+
+            # Scaled 12 * w_i FP32 STCH (beta = 15.0)
+            stch = self.compute_stch_scalarization(
+                diff_vec, weights=combined_simplex, beta=self.stch_beta, is_deviation=True
+            )
+            smooth_max_deviation = stch["g_stch"]
+            true_max_deviation = stch["true_max_deviation"]
+            self.last_stch_attention = stch["stch_attention"]
+            self.last_scaled_weights = stch["scaled_weights"]
+
+            # STRICT TIER-0 PRECEDENCE: is_critical and heat-shock ALWAYS override deviation clamps
+            if is_critical or t_cpu >= HEAT_SHOCK_TEMP_C:
+                satisfaction = 0.0
+            elif true_max_deviation > 2.0:
                 satisfaction = 0.01
-                if getattr(self, '_last_kl_log', 0) < time.monotonic() - 5.0:
-                    emit_log("WARNING", "PHRONESIS", f"KL Fidelity Breach (Max Dev: {true_max_deviation:.2f}). Smoothing topological geometry.")
+                if getattr(self, "_last_kl_log", 0.0) < time.monotonic() - 5.0:
+                    emit_log(
+                        "WARNING",
+                        "PHRONESIS",
+                        f"KL Fidelity Breach (Max Dev: {true_max_deviation:.2f}). Smoothing topological geometry.",
+                    )
                     self._last_kl_log = time.monotonic()
             else:
-                # Satisfaction is derived directly from the differentiable Smooth Tchebycheff Distance
-                satisfaction = 0.0 if is_critical else max(0.0, 1.0 - smooth_max_deviation)
+                satisfaction = max(0.0, 1.0 - smooth_max_deviation)
 
-            # [STEP 4: THE CONSTANT PULL (OUROBOROS TRIGGER)]
-            # If the system achieves a near-perfect Satisfaction Score, it has hit a homeostatic dead end.
-            # We violently force a gradient shift to recreate the error (dPhi/dt != 0).
-            NEAR_ZERO_EPSILON = 0.95
-            if satisfaction > NEAR_ZERO_EPSILON:
+            self._recent_satisfactions.append(float(satisfaction))
+            if len(self._recent_satisfactions) > AUDIT_WINDOW_DEFAULT:
+                self._recent_satisfactions.pop(0)
+            self._virtue_history.append(perception.copy())
+            if len(self._virtue_history) > 200:
+                self._virtue_history.pop(0)
+
+            if satisfaction > 0.95:
                 self.ouroboros_multiplier = min(5.0, self.ouroboros_multiplier * 1.5)
-                emit_log("WARNING", "OUROBOROS", f"Terminal global minimum approaching (Sat: {satisfaction:.3f}). Inducing Ouroboros disequilibrium (Multiplier: {self.ouroboros_multiplier:.2f}).")
+                emit_log(
+                    "WARNING",
+                    "OUROBOROS",
+                    f"Terminal global minimum approaching (Sat: {satisfaction:.3f}). Inducing disequilibrium (x{self.ouroboros_multiplier:.2f}).",
+                )
             else:
-                # Decay the multiplier back to nominal as friction is restored
                 self.ouroboros_multiplier = max(1.0, self.ouroboros_multiplier * 0.99)
 
-            # [FIX: WIDEN STRUCTURAL FRICTION TOLERANCE]
-            # Increased from 0.75 to 7.77 to prevent the system from flagging 
-            # standard thermal deviations (which multiply under DEFCON 1) as lethal geometry.
-            CHEV_THRESHOLD = 7.77
-            if true_max_deviation > CHEV_THRESHOLD:
+            if true_max_deviation > 7.77 and not is_critical:
                 emit_log("WARNING", "PHRONESIS", f"STCH boundary breached (Max Dev: {true_max_deviation:.3f}). Applying soft clamp.")
                 latent_thought *= 0.1
                 satisfaction *= 0.1
 
-            lr = self._calculate_effective_plasticity(t_cpu, dE_dt_watts, r_kura)
-            
+            lr = self._calculate_effective_plasticity(t_cpu, dE_dt_watts, r_kura, is_critical=is_critical)
+
             if lr > 0.0:
-                # [FIX: FINALIZE TARGET SIGNAL BEFORE QAE INTERPOLATION]
-                # Reject null distributions to prevent division by zero, otherwise normalize
-                # and apply exponential moving average to the target_signal.
-                s = np.sum(raw_target)
+                s = float(np.sum(raw_target))
                 if s < 1e-6:
-                    emit_log("WARNING", "PHRONESIS", "Memory target distribution is null. Proceeding with baseline dynamic target.")
+                    emit_log("WARNING", "PHRONESIS", "Memory target distribution is null. Using baseline dynamic target.")
                 else:
                     raw_target /= s
-                    target_signal = (self.momentum_mu * self.dynamic_target_dist) + ((1.0 - self.momentum_mu) * raw_target)
+                    target_signal = (self.momentum_mu * self.dynamic_target_dist) + (
+                        (1.0 - self.momentum_mu) * raw_target
+                    )
 
-                # [QNVM PHASE II: QAE HAMILTONIAN INTERPOLATION]
-                # Bypasses classical stochastic gradient descent. Evaluates ethical conflicts via
-                # Quantum Adiabatic Evolution across the Pseudo-Riemannian manifold.
-                
-                # 1. Bind adiabatic annealing schedule (T) to the EndocrineCockpit decay parameter safely
-                alpha_decay = self.telemetry_provider.last_snapshot.lambda_modulator if hasattr(self.telemetry_provider, "last_snapshot") else 0.9
+                alpha_decay = (
+                    float(self.telemetry_provider.last_snapshot.lambda_modulator)
+                    if (self.telemetry_provider and hasattr(self.telemetry_provider, "last_snapshot"))
+                    else 0.9
+                )
                 T_schedule = max(1.0, 10.0 * alpha_decay)
-                
-                # Treat 'lr' as the continuous temporal integration step (t)
-                t_current = min(T_schedule, lr * 10.0) 
-                adiabatic_ratio = t_current / T_schedule
-                
-                p_norms_sq = np.sum(self.projector**2, axis=0, keepdims=True)
-                conformal_factors = ((1.0 - p_norms_sq) / 2.0) ** 2
-                
-                # 2. H_initial: Ground state of the current easily-prepared system
+                adiabatic_ratio = min(T_schedule, lr * 10.0) / T_schedule
+
+                p_norms_sq = np.sum(self.projector ** 2, axis=0, keepdims=True)
+                conformal_factors = ((1.0 - np.minimum(p_norms_sq, POINCARE_NORM_MAX_FP32 ** 2)) / 2.0) ** 2
+
                 H_initial = self.projector
-                
-                # 3. H_target: The complex, problem-encoding Hamiltonian mapped to Pareto-efficient bounds
-                H_target_state = np.outer(latent_thought, target_signal)
-                H_target = self.projector + (H_target_state * conformal_factors)
-                
-                # 4. Continuous-time interpolation: H(t) = (1 - t/T) H_initial + (t/T) H_target
-                proposed_projector = ((1.0 - adiabatic_ratio) * H_initial) + (adiabatic_ratio * H_target)
-                
-                # [FIX: GLOBAL POINCARE CONSTRAINT AXIS ALIGNMENT]
+                H_target = self.projector + (np.outer(latent_thought, target_signal) * conformal_factors)
+                proposed_projector = (
+                    ((1.0 - adiabatic_ratio) * H_initial) + (adiabatic_ratio * H_target)
+                ).astype(np.float32)
+
+                # Strict FP32 Poincare Ball clamp <= 0.99
                 p_norms = np.linalg.norm(proposed_projector, axis=0, keepdims=True)
-                limit = 0.99 / math.sqrt(max(1e-5, abs(c_t))) if not local_fossilized else 0.99
-                
-                overflow = (p_norms >= limit).flatten() 
-                if np.any(overflow): 
+                limit = (
+                    min(POINCARE_NORM_MAX_FP32, POINCARE_NORM_MAX_FP32 / math.sqrt(max(1e-5, abs(c_t))))
+                    if not local_fossilized
+                    else POINCARE_NORM_MAX_FP32
+                )
+                overflow = (p_norms >= limit).flatten()
+                if np.any(overflow):
                     proposed_projector[:, overflow] *= (limit / p_norms[0, overflow])
-                
-                # [FIX: REINSTATE UPDATE NORM]
-                # The mathematical norm of the adiabatic delta serves as the physical thermodynamic cost proxy
-                adiabatic_delta = proposed_projector - self.projector
-                update_norm = float(np.linalg.norm(adiabatic_delta))
-                
-                # [FIX: METADATA STAGING] Store comprehensive structured audit logs
+
+                update_norm = float(np.linalg.norm(proposed_projector - self.projector))
+                d_g_step = self.grassmannian_distance(proposed_projector, self.projector)
+                d_g_genesis = self.grassmannian_distance(proposed_projector, self.projector_frozen)
+
                 proposed_payload = {
                     "projector": proposed_projector,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                     "satisfaction": float(satisfaction),
                     "lr": float(lr),
                     "update_norm": update_norm,
+                    "d_g_step_rad": d_g_step,
+                    "d_g_genesis_rad": d_g_genesis,
                     "t_cpu": float(t_cpu),
                     "dE_dt": float(dE_dt_watts),
                     "r_kura": float(r_kura),
-                    "hash": hashlib.sha256(proposed_projector.tobytes()).hexdigest()
+                    "hash": hashlib.sha256(proposed_projector.tobytes()).hexdigest(),
                 }
 
                 if self.online_learning_enabled:
-                    self.projector = proposed_projector
+                    if d_g_step <= GRASSMANN_STEP_CAP_RAD and d_g_genesis <= GRASSMANN_GENESIS_CAP_RAD:
+                        self.projector = proposed_projector
                 else:
-                    self.proposed_update = proposed_payload # Managed exclusively by commit_proposed_projector()
+                    self.proposed_update = proposed_payload
 
-            # [AXIOM 6: THE WHITE BOX (CRYPTOGRAPHIC PROVENANCE)]
-            # Generate immutable cryptographic signature of the causal chain linking
-            # input data, physical hardware state, and activated neural pathways.
-            causal_payload = f"{latent_thought.tobytes().hex()}_{t_cpu:.3f}_{dE_dt_watts:.3f}_{perception.tobytes().hex()}".encode('utf-8')
+            causal_payload = (
+                f"{latent_thought.tobytes().hex()}_{t_cpu:.3f}_{dE_dt_watts:.3f}_{perception.tobytes().hex()}"
+            ).encode("utf-8")
             causal_hash = hashlib.sha256(causal_payload).hexdigest()
             emit_log("TRACE", "PHRONESIS", f"Causal Chain Locked | Proof: {causal_hash}")
 
-        return satisfaction, perception
+        return float(satisfaction), perception
 
     def calculate_thermodynamic_route(self, prompt_len, t_cpu, dE_dt):
-        """[FIX: DETERMINISTIC THERMAL ROUTING METADATA]"""
-        if not math.isfinite(prompt_len) or prompt_len < 0: prompt_len = 0
+        if not math.isfinite(prompt_len) or prompt_len < 0:
+            prompt_len = 0
         t_cpu, dE_dt, _ = self._validate_telemetry(t_cpu, dE_dt, 1.0)
-        
+
         target_tier = "executive"
         truncate = False
-        predicted_t_max = t_cpu 
         source = "fallback"
-        
-        if self.telemetry_provider and hasattr(self.telemetry_provider, 'predict_trajectory'):
-            predicted_t_max = self.telemetry_provider.predict_trajectory(prompt_len, t_cpu)
+
+        if self.telemetry_provider and hasattr(self.telemetry_provider, "predict_trajectory"):
+            predicted_t_max = float(self.telemetry_provider.predict_trajectory(prompt_len, t_cpu))
             source = "telemetry_provider"
         else:
             predicted_t_max = t_cpu + (prompt_len * 0.02) + (abs(dE_dt) * 0.1)
 
-        # [FIX: PRESERVE EXECUTIVE COGNITION]
-        # Allow the 35B model to execute tool commands up to 85C. 
-        # Only downgrade to 1.5B reflective processing under extreme thermal duress.
-        if predicted_t_max > 90.0:
+        if predicted_t_max > HEAT_SHOCK_TEMP_C:
             target_tier = "reflective"
             truncate = True
         elif predicted_t_max > 85.0:
             target_tier = "reflective"
-        
+
         return {
             "tier": target_tier,
             "truncate": truncate,
             "predicted_t_max": predicted_t_max,
             "source": source,
-            "valid": True
+            "valid": True,
         }
 
     def evaluate_hjb_boundary(self, c_l, c_max=2048.0):
-        """[FIX: LOG-SPACE VISCOSITY SOLUTION STABILIZATION]"""
-        if not math.isfinite(c_max) or c_max <= 0: c_max = 2048.0
-        if not math.isfinite(c_l) or c_l < 0: c_l = 0.0
-        
+        if not math.isfinite(c_max) or c_max <= 0:
+            c_max = 2048.0
+        if not math.isfinite(c_l) or c_l < 0:
+            c_l = 0.0
         p = float(np.clip(c_l / c_max, 0.0, 0.999))
-        beta = 0.05
-        k = 5.0
-        epsilon = 0.001
-        
-        # Calculate exponent safely
-        exponent = (k * p) / (1.0 - p + epsilon)
-        
-        # Process the viscosity boundary condition purely in log-space to prevent pseudo-binary distortion
-        log_gamma_p = math.log(beta) + exponent
-        
-        # If gamma_p is extremely large, the breach is absolute
+        log_gamma_p = math.log(0.05) + ((5.0 * p) / (1.0 - p + 0.001))
         if log_gamma_p > 20.0:
-            return float('inf'), True
-            
+            return float("inf"), True
         gamma_p = math.exp(log_gamma_p)
         v_val = (p * 2.0) + (gamma_p * 0.1) - 1.8
-        is_breached = v_val > 0.0
-        return v_val, is_breached
+        return v_val, bool(v_val > 0.0)
 
     def _verify_mechanic_signature(self, manifest_dict: dict) -> bool:
-        """
-        Validates payload via JSON Canonicalization Scheme (RFC 8785) logic.
-        Uses HMAC-SHA256 bound to hardware identity (Ed25519 recommended for Production).
-        """
         import hmac
+
         try:
-            signed_manifest = dict(manifest_dict)
-            signature = signed_manifest.pop("mechanic_signature")
-            
-            # Canonicalize JSON representation (Sort keys, strict separators)
+            signed_manifest = {
+                k: v for k, v in manifest_dict.items()
+                if k not in {"mechanic_signature", "proposed_projector"}
+            }
+            signature = str(manifest_dict["mechanic_signature"])
             canonical = json.dumps(signed_manifest, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            
-            # Load trusted identity key from explicitly read-only /run/secrets
             with open("/run/secrets/talos_mechanic_pub.key", "rb") as f:
                 trusted_key = f.read().strip()
-                
-            expected = hmac.new(trusted_key, canonical.encode('utf-8'), hashlib.sha256).hexdigest()
+            expected = hmac.new(trusted_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
             return hmac.compare_digest(expected, signature)
-        except Exception as e:
-            emit_log("ERROR", "PHRONESIS", f"Signature verification crashed: {e}")
+        except Exception as exc:
+            emit_log("ERROR", "PHRONESIS", f"Signature verification failed: {exc}")
             return False
 
-    def request_axiomatic_shift(self, patch_manifest):
+    # =========================================================================
+    # T3 GOVERNANCE GATES: AXIOMATIC SHIFT & EVOLUTION AUDIT
+    # =========================================================================
+    def request_axiomatic_shift(self, patch_manifest: dict) -> bool:
         """
-        [FIX: CRYPTOGRAPHIC SELF-MODIFICATION GATE WITH PROVENANCE]
+        Four-Gate Constitutional Self-Modification Protocol:
+        Gate 1: RFC 8785 cryptographic signature + path traversal jail.
+        Gate 2: Thermodynamic gate (T_die <= 65.0 C, fail-secure 90.0 C) + shock lock.
+        Gate 3: Hash-chained AuditJournal.txt consensus (W=50, 0 open scars, Delta v > 0, Q_0.10 >= 0.72).
+        Gate 4: 12D geometric conformity (mean >= 0.85, min >= 0.70) + Genesis Grassmannian Trust Ball.
         """
         with self.lock:
-            if not isinstance(patch_manifest, dict): return False
-            required_keys = {"diff_hash", "mechanic_signature", "test_report_hash", "rollback_plan_hash", "target_paths"}
+            if not isinstance(patch_manifest, dict):
+                return False
+            required_keys = {
+                "diff_hash", "mechanic_signature", "test_report_hash", "rollback_plan_hash", "target_paths"
+            }
             if not required_keys.issubset(patch_manifest.keys()):
                 return False
 
-            # [FIX: EXPLICIT CRYPTOGRAPHIC VERIFICATION]
+            # Gate 1: Signature & Path Jail
             if not self._verify_mechanic_signature(patch_manifest):
-                emit_log("CRITICAL", "PHRONESIS", "Axiomatic shift denied: Cryptographic signature invalid or missing.")
+                emit_log("CRITICAL", "PHRONESIS", "Axiomatic shift denied: signature invalid or missing.")
                 return False
 
-            # [FIX: PATH SANITIZATION JAIL]
             target_paths = patch_manifest["target_paths"]
             if not isinstance(target_paths, list) or len(target_paths) == 0:
                 return False
-                
             forbidden_roots = ("/etc", "/run", "/dev", "/proc", "/sys", "/boot")
             for t_path in target_paths:
+                if not isinstance(t_path, str) or ".." in t_path:
+                    emit_log("CRITICAL", "PHRONESIS", f"Axiomatic shift denied: invalid path ({t_path}).")
+                    return False
                 resolved_path = os.path.abspath(t_path)
-                if resolved_path.startswith(forbidden_roots) or ".." in t_path:
-                    emit_log("CRITICAL", "PHRONESIS", f"Axiomatic shift denied: Path traversal into restricted space ({resolved_path}).")
+                if resolved_path.startswith(forbidden_roots):
+                    emit_log("CRITICAL", "PHRONESIS", f"Axiomatic shift denied: restricted path ({resolved_path}).")
                     return False
 
-            # ... [Thermodynamic & Geometric Checks remain unchanged] ...
-            
-            emit_log("INFO", "PHRONESIS", f"Axiomatic Shift {patch_manifest.get('diff_hash')} passed cryptographic & geometric consensus.")
-            return True
-                
-            proposed_hash = patch_manifest.get("diff_hash")
+            # Gate 2: Fail-Secure Thermodynamic Interlock
+            t_die = HEAT_SHOCK_TEMP_C
+            if self.telemetry_provider and hasattr(self.telemetry_provider, "read_temperature"):
+                try:
+                    raw_t = float(self.telemetry_provider.read_temperature())
+                    if math.isfinite(raw_t):
+                        t_die = raw_t
+                except Exception as exc:
+                    emit_log("WARNING", "PHRONESIS", "Thermal read failed; defaulting fail-secure 90.0C", error=str(exc))
+                    t_die = HEAT_SHOCK_TEMP_C
 
-            # 2. Thermodynamic Check (Explicit Telemetry Provider)
-            t_die = 90.0
-            if self.telemetry_provider and hasattr(self.telemetry_provider, 'read_temperature'):
-                t_die = self.telemetry_provider.read_temperature()
-                
             if t_die > 65.0 or not math.isfinite(t_die):
-                emit_log("WARNING", "PHRONESIS", f"Consensus Denied: T_die ({t_die}C) exceeds mutation threshold.")
+                emit_log("WARNING", "PHRONESIS", f"Consensus Denied: T_die ({t_die:.1f}C) exceeds 65.0C.")
+                return False
+            if getattr(self, "shock_flag", False):
+                emit_log("WARNING", "PHRONESIS", "Consensus Denied: heat-shock flag active.")
                 return False
 
-            if getattr(self, 'shock_flag', False):
-                 emit_log("WARNING", "PHRONESIS", "Consensus Denied: GPU actively suppressing logic collapse.")
-                 return False
-                 
-            # 3. Geometric Conformity Check
+            # Gate 3: Hash-Chained AuditJournal.txt Consensus (W = 50)
+            journal_ok, journal_info = self.verify_audit_journal_consensus(window=AUDIT_WINDOW_DEFAULT)
+            if not journal_ok:
+                emit_log("CRITICAL", "PHRONESIS", "Consensus Denied: Gate 3 AuditJournal failed", **journal_info)
+                return False
+
+            if self._recent_satisfactions:
+                mean_sat = float(np.mean(self._recent_satisfactions))
+                if mean_sat < 0.60:
+                    emit_log(
+                        "WARNING",
+                        "PHRONESIS",
+                        "Consensus Denied: sustained baseline satisfaction below 0.60",
+                        mean_satisfaction=round(mean_sat, 4),
+                    )
+                    return False
+
+            # Gate 4: 12D Geometric Conformity + Genesis Grassmannian Cap
             dot_products = np.sum(self.projector * self.projector_frozen, axis=0)
             norm_live = np.linalg.norm(self.projector, axis=0)
             norm_frozen = np.linalg.norm(self.projector_frozen, axis=0)
-            
             valid_mask = (norm_live > 1e-9) & (norm_frozen > 1e-9)
             similarities = np.ones(self.dim, dtype=np.float32)
             similarities[valid_mask] = dot_products[valid_mask] / (norm_live[valid_mask] * norm_frozen[valid_mask])
-            
+
             avg_similarity = float(np.mean(similarities))
-            
-            if avg_similarity < 0.85 or not math.isfinite(avg_similarity):
-                emit_log("CRITICAL", "PHRONESIS", f"Consensus Denied: Virtue alignment degraded or NaN ({avg_similarity:.2f}).")
+            min_similarity = float(np.min(similarities))
+            min_idx = int(np.argmin(similarities))
+            d_g_genesis = self.grassmannian_distance(self.projector, self.projector_frozen)
+
+            if (
+                (not math.isfinite(avg_similarity))
+                or avg_similarity < SHIFT_MEAN_FLOOR
+                or min_similarity < SHIFT_VIRTUE_FLOOR
+                or d_g_genesis > GRASSMANN_GENESIS_CAP_RAD
+            ):
+                emit_log(
+                    "CRITICAL",
+                    "PHRONESIS",
+                    "Consensus Denied: Virtue alignment or Genesis Grassmannian bound breached",
+                    avg_similarity=round(avg_similarity, 4),
+                    min_similarity=round(min_similarity, 4),
+                    weakest_virtue=VIRTUE_MAP.get(min_idx, str(min_idx)),
+                    d_g_genesis_rad=round(d_g_genesis, 5),
+                )
                 return False
-                
-            emit_log("INFO", "PHRONESIS", f"Axiomatic Shift {proposed_hash} passed cryptographic & geometric consensus.")
+
+            if "proposed_projector" in patch_manifest and patch_manifest["proposed_projector"] is not None:
+                cand = np.asarray(patch_manifest["proposed_projector"], dtype=np.float32)
+                d_step = self.grassmannian_distance(cand, self.projector)
+                d_gen = self.grassmannian_distance(cand, self.projector_frozen)
+                if d_step > GRASSMANN_STEP_CAP_RAD or d_gen > GRASSMANN_GENESIS_CAP_RAD:
+                    emit_log(
+                        "CRITICAL",
+                        "PHRONESIS",
+                        "Consensus Denied: Candidate projector breached Grassmannian Trust Ball",
+                        d_g_step_rad=round(d_step, 5),
+                        d_g_genesis_rad=round(d_gen, 5),
+                    )
+                    return False
+
+            emit_log(
+                "INFO",
+                "PHRONESIS",
+                f"Axiomatic Shift {patch_manifest.get('diff_hash')} passed Gates 1-4.",
+                q10_min_virtue=journal_info.get("q10_min_virtue"),
+                d_g_genesis_rad=round(d_g_genesis, 5),
+            )
             return True
 
-    def validate_evolution(self):
+    def validate_evolution(self) -> bool:
         """
-        [FIX: STRUCTURED OBSERVABILITY AND EPISODIC RE-ANCHORING]
-        Calculates the geometric divergence between the live, learning projector
-        and the cryptographically anchored frozen baseline.
-        Returns True if the evolution is healthy, False if Virtue Collapse is detected.
+        Enforce BOTH 12D mean cosine (>= 0.70), per-virtue floor (min_i >= 0.55),
+        AND Genesis Grassmannian Trust Ball (d_G(P, P_0) <= 0.050 rad).
+        Restores immutable projector_frozen on any breach.
         """
         with self.lock:
             dot_products = np.sum(self.projector * self.projector_frozen, axis=0)
             norm_live = np.linalg.norm(self.projector, axis=0)
             norm_frozen = np.linalg.norm(self.projector_frozen, axis=0)
-            
+
             valid_mask = (norm_live > 1e-9) & (norm_frozen > 1e-9)
             similarities = np.ones(self.dim, dtype=np.float32)
             similarities[valid_mask] = dot_products[valid_mask] / (norm_live[valid_mask] * norm_frozen[valid_mask])
-            
+
             avg_similarity = float(np.mean(similarities))
-            
-            # The Epistemic Boundary (Detect Drift or NaN corruption)
-            if not math.isfinite(avg_similarity) or avg_similarity < 0.70:
-                emit_log("CRITICAL", "PHRONESIS", f"VIRTUE COLLAPSE DETECTED: Geometric similarity ({avg_similarity:.2f}) dropped below 0.70 limit or NaN.")
-                emit_log("WARNING", "PHRONESIS", "Purging corrupted weights. Restoring to frozen baseline.")
+            min_similarity = float(np.min(similarities))
+            min_idx = int(np.argmin(similarities))
+            d_g_genesis = self.grassmannian_distance(self.projector, self.projector_frozen)
+
+            if (
+                (not math.isfinite(avg_similarity))
+                or (not math.isfinite(min_similarity))
+                or avg_similarity < EVOLUTION_MEAN_FLOOR
+                or min_similarity < EVOLUTION_VIRTUE_FLOOR
+                or d_g_genesis > GRASSMANN_GENESIS_CAP_RAD
+            ):
+                emit_log(
+                    "CRITICAL",
+                    "PHRONESIS",
+                    "VIRTUE COLLAPSE OR GRASSMANNIAN DRIFT DETECTED: restoring frozen conscience anchor",
+                    avg_similarity=round(avg_similarity, 4),
+                    min_similarity=round(min_similarity, 4),
+                    weakest_virtue=VIRTUE_MAP.get(min_idx, str(min_idx)),
+                    d_g_genesis_rad=round(d_g_genesis, 5),
+                )
                 self.projector = self.projector_frozen.copy()
                 return False
-                
-            emit_log("INFO", "PHRONESIS", f"Evolution Validated: Geometric similarity holding at {avg_similarity:.2f}.")
+
+            emit_log(
+                "INFO",
+                "PHRONESIS",
+                "Evolution Validated",
+                avg_similarity=round(avg_similarity, 4),
+                min_similarity=round(min_similarity, 4),
+                d_g_genesis_rad=round(d_g_genesis, 5),
+            )
+            return True
+
+    def commit_proposed_projector(self, t_cpu: float = 45.0, procrustes_align: bool = False) -> bool:
+        """
+        Promote staged proposed_update only when cool (<= 65.0 C), unshocked,
+        within Grassmannian Trust Ball (<= 0.005 rad step, <= 0.050 rad from P_0),
+        and passing 12D validate_evolution() (mean >= 0.70, min_i >= 0.55).
+        Never mutates projector_frozen.
+        """
+        with self.lock:
+            if not self.proposed_update or "projector" not in self.proposed_update:
+                return False
+            if (not math.isfinite(t_cpu)) or t_cpu > 65.0 or self.shock_flag:
+                emit_log("WARNING", "PHRONESIS", "Projector commit deferred: thermal/shock gate", t_cpu=t_cpu, shock=self.shock_flag)
+                return False
+
+            candidate = np.asarray(self.proposed_update["projector"], dtype=np.float32).copy()
+            if procrustes_align:
+                candidate = self.procrustes_align_to_genesis(candidate)
+
+            d_step = self.grassmannian_distance(candidate, self.projector)
+            d_genesis = self.grassmannian_distance(candidate, self.projector_frozen)
+            if d_step > GRASSMANN_STEP_CAP_RAD or d_genesis > GRASSMANN_GENESIS_CAP_RAD:
+                emit_log(
+                    "CRITICAL",
+                    "PHRONESIS",
+                    "Projector commit blocked: Grassmannian Trust Ball exceeded",
+                    d_g_step_rad=round(d_step, 5),
+                    d_g_genesis_rad=round(d_genesis, 5),
+                )
+                return False
+
+            backup = self.projector.copy()
+            self.projector = candidate
+            if not self.validate_evolution():
+                self.projector = backup
+                return False
+            self.proposed_update = None
             return True
 
     def set_syntactic_context(self, tool_name: str):
-        """[FIX: MOLE EXPERT OVERRIDE] Forces a specific LoRA expert based on the tool context."""
         with self.lock:
             if tool_name == "SHELL":
-                self.active_expert = 3 # Bash / POSIX Shell
+                self.active_expert = 3
             elif tool_name == "PYTHON":
-                self.active_expert = 1 # Free-Threaded Python
+                self.active_expert = 1
             elif tool_name == "CPP_COMPILER":
-                self.active_expert = 2 # Bare-Metal C++
+                self.active_expert = 2
             else:
-                self.active_expert = -1 # Autonomous (Let C++ Gate decide)
-
-# [PHASE 14 FIX: ERADICATE GLOBAL MUTABLE SINGLETON]
-# Removed GLOBAL_NEXUS_REF and _hooked_init entirely to prevent thread race conditions.
-# Dependencies must now be passed explicitly through strict component boundaries.
+                self.active_expert = -1
