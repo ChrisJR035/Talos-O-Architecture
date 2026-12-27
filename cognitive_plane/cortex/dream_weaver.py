@@ -826,9 +826,14 @@ def _perform_vicreg_alignment(
         if not np.all(np.isfinite(grad_m)):
             return False
 
+        # P0-4 FIX: Maintain FP32 master accumulator so small VICReg gradients do not vanish under FP16 ULP
         eta_thermo = 0.01 * (45.0 / max(45.0, float(t_cpu) + 1e-4))
-        updated = (vocab_f32 - (eta_thermo * grad_m)).astype(np.float16)
-        ltn_ref.lorentz_vocab_matrix = np.ascontiguousarray(updated, dtype=np.float16)
+        master_f32 = getattr(ltn_ref, "_lorentz_vocab_fp32_master", None)
+        if master_f32 is None or master_f32.shape != vocab_f32.shape:
+            master_f32 = vocab_f32.copy()
+        master_f32 = (master_f32 - (eta_thermo * grad_m)).astype(np.float32)
+        ltn_ref._lorentz_vocab_fp32_master = master_f32
+        ltn_ref.lorentz_vocab_matrix = np.ascontiguousarray(master_f32, dtype=np.float16)
         # Invalidate GPU cache to eliminate CPU/GPU split-brain (A07xT12)
         ltn_ref._t_vocab_cuda = None
     return True
@@ -1065,10 +1070,11 @@ def _critic_gate(hypothesis: dict, N_sleep: Optional[np.ndarray], ham_instance) 
         except Exception as exc:
             emit_log("WARNING", "DREAM_CRITIC", "HRR fidelity computation fell back to latency score", error=str(exc))
 
+    # P0-1 FIX: Calibrated theta_critic strictly inside [0.30, 0.70] (eliminates 1.095 > 1.0 blockade)
     gaba = float(N_sleep[0]) if N_sleep is not None else 0.5
     serotonin = float(N_sleep[5]) if N_sleep is not None else 0.5
     bdnf = float(N_sleep[11]) if N_sleep is not None else 0.5
-    theta_critic = gaba - (0.5 * bdnf) + (0.2 * serotonin)
+    theta_critic = float(np.clip(0.55 + (0.25 * gaba) - (0.35 * bdnf) - (0.10 * serotonin), 0.30, 0.70))
     k_critic = math.exp(-((1.0 - score) ** 2) / 0.1)
     p_promote = 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, k_critic - theta_critic))))
     return bool(p_promote > 0.5)

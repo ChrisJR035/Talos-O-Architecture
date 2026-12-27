@@ -120,8 +120,9 @@ class EndocrineCockpit:
         self.W_bridge[2, 11] = 0.5; self.W_bridge[2, 10] = 0.5  # Noradrenaline <- Becoming + Empowerment
         self.W_bridge[4, 1] = 0.5;  self.W_bridge[4, 2] = 0.5   # Acetylcholine <- Efficiency + Accuracy
 
+        # P0-1 FIX: Never wire healthy V3 Robustness into Cortisol (row 3 stays strictly 0.0)
         for i in range(12):
-            if np.sum(self.W_bridge[i]) == 0:
+            if i != 3 and np.sum(self.W_bridge[i]) == 0:
                 self.W_bridge[i, i] = 1.0
 
     def log_map_origin(self, v: np.ndarray) -> np.ndarray:
@@ -134,21 +135,35 @@ class EndocrineCockpit:
         return (2.0 * math.atanh(norm_v_clamped) * (v_f32 / norm_v)).astype(np.float32)
 
     def pulse_metabolism(self, V_t: np.ndarray, S_chassis: list) -> np.ndarray:
-        """Synchronous Mechanic Loop execution mapping semantics to biology."""
+        """
+        Wave 14D (P0-1 / Q-34): Centered leaky endocrine ODE with parasympathetic cooling rebound.
+        Prevents Cortisol latching and BDNF=0.000 consolidation blockade at nominal temperatures.
+        """
         with self.lock:
-            log_V = self.log_map_origin(V_t)
-
+            v_arr = np.clip(np.asarray(V_t, dtype=np.float32), 0.0, 1.0)
             t_cpu, dE_dt, r_kura, friction = S_chassis
             gamma_S = np.zeros(12, dtype=np.float32)
 
-            gamma_S[3] = max(0.0, (t_cpu - 85.0) * 0.2)
-            gamma_S[2] = min(1.0, (friction / 2.5) + max(0.0, dE_dt * 0.1))
-            gamma_S[7] = min(1.0, self.N_t[7] + 0.005 + 0.01 * gamma_S[3])
+            # Cortisol (index 3) driven strictly by physical/epistemic duress; decays on cool-down
+            if float(t_cpu) >= 80.0 or float(r_kura) < 0.45:
+                gamma_S[3] = min(2.5, max(0.0, (float(t_cpu) - 80.0) * 0.25) + max(0.0, (0.45 - float(r_kura)) * 3.0))
+            elif float(t_cpu) < 65.0 and float(dE_dt) <= 0.0:
+                gamma_S[3] = -1.5  # Parasympathetic cooling rebound
+            else:
+                gamma_S[3] = -0.8
 
-            z = np.clip((self.W_bridge @ log_V) + (self.alpha * self.N_t) + gamma_S, -80.0, 80.0)
-            self.N_t = (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+            gamma_S[2] = min(1.5, (float(friction) / 2.5) + max(0.0, float(dE_dt) * 0.05))
+            gamma_S[7] = min(1.0, 0.02 + (0.15 * max(0.0, gamma_S[3])))
 
-            self.N_t[11] = max(0.0, float(self.N_t[1] - self.N_t[3]))
+            drive = np.clip((2.0 * (self.W_bridge @ (v_arr - np.float32(0.5)))) + gamma_S, -2.5, 2.5)
+            target_n = (1.0 / (1.0 + np.exp(-drive))).astype(np.float32)
+            leak = np.float32(0.15)
+            self.N_t = (((np.float32(1.0) - leak) * self.N_t) + (leak * target_n)).astype(np.float32)
+
+            # Smooth BDNF (index 11) drive from (Dopamine - Cortisol)
+            bdnf_drive = float(np.clip(2.0 * (float(self.N_t[1]) - float(self.N_t[3])), -2.5, 2.5))
+            bdnf_target = 1.0 / (1.0 + math.exp(-bdnf_drive))
+            self.N_t[11] = np.float32(((1.0 - float(leak)) * float(self.N_t[11])) + (float(leak) * bdnf_target))
             return self.N_t.copy()
 
 
@@ -293,7 +308,7 @@ class LogicTensorNetwork:
         self.momentum_mu = 0.85
 
         self.baseline_energy_to_virtue = 120.0
-        self.defcon_5_thermal_ceiling = 50.0
+        self.defcon_5_thermal_ceiling = 70.0  # P0-2 FIX: allow ARCHITECT across normal Strix Halo load
 
         # Stochastic exploration disequilibrium integrator (explicitly NOT Shannon entropy)
         self.entropy_integral = np.zeros(self.dim, dtype=np.float32)
@@ -1276,8 +1291,8 @@ class LogicTensorNetwork:
                 target_signal /= (float(np.sum(target_signal)) + 1e-9)
                 self.dynamic_target_dist = target_signal.astype(np.float32)
 
-            # Gradient of Aletheia
-            aletheic_scalar = r_kura * max(0.0, (95.0 - t_cpu) / 50.0)
+            # Gradient of Aletheia (P0-2 / Q-31 FIX: decoupled strictly from t_cpu)
+            aletheic_scalar = float(np.clip(r_kura, 0.0, 1.0))
             if actuation_success_scalar is not None:
                 aletheic_scalar *= 1.0 if actuation_success_scalar > 0.0 else 0.0
             epistemic_error = abs(1.0 - aletheic_scalar)
