@@ -71,7 +71,10 @@
 #include <mutex>
 #include <sched.h>
 #include <set>
-#include <shared_mutex>
+#include <array>
+#include <chrono>
+#include <thread>
+#include <vector>
 #include <sstream>
 #include <string>
 #include <sys/mman.h>
@@ -652,11 +655,199 @@ struct ThreadLiquidState {
 
 static thread_local ThreadLiquidState tls_liquid;
 
-static std::shared_mutex                  g_lifecycle_mtx;
-static std::shared_ptr<TalosCortexState>  g_cortex;
-static std::atomic<uint64_t>              g_cortex_epoch{1};
+// ============================================================================
+// WAVE 15A-3 (Q-18): C++23 3-EPOCH QSBR/EBR WAIT-FREE SNAPSHOT RECLAMATION
+// Eliminates reader-writer lock + refcount cache-line bouncing across CCD0.
+// ============================================================================
+static constexpr size_t kQsbrMaxSlots = 256;
 
-static std::atomic<bool> g_atexit_registered{false};
+struct alignas(64) QsbrThreadSlot {
+    std::atomic<uint64_t> epoch_state{0}; // bit 0 = active, bits 63..1 = reader epoch
+    std::atomic<bool>     in_use{false};
+};
+
+struct QsbrRetiredNode {
+    TalosCortexState* ptr          = nullptr;
+    uint64_t          retire_epoch = 0;
+};
+
+class CortexQsbrManager {
+public:
+    std::array<QsbrThreadSlot, kQsbrMaxSlots> slots_{};
+    std::atomic<uint64_t>                     global_epoch_{1};
+    std::atomic<TalosCortexState*>            active_ptr_{nullptr};
+    std::mutex                                writer_mtx_;
+    std::array<std::vector<QsbrRetiredNode>, 3> limbo_bags_{};
+    std::atomic<uint64_t>                     retired_total_{0};
+    std::atomic<uint64_t>                     reclaimed_total_{0};
+
+    QsbrThreadSlot* acquire_slot() noexcept {
+        for (size_t i = 0; i < kQsbrMaxSlots; ++i) {
+            bool expected = false;
+            if (slots_[i].in_use.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                slots_[i].epoch_state.store(0ULL, std::memory_order_release);
+                return &slots_[i];
+            }
+        }
+        return nullptr;
+    }
+
+    void release_slot(QsbrThreadSlot* slot) noexcept {
+        if (!slot) return;
+        slot->epoch_state.store(0ULL, std::memory_order_release);
+        slot->in_use.store(false, std::memory_order_release);
+    }
+
+    uint64_t active_reader_count() const noexcept {
+        uint64_t cnt = 0;
+        for (size_t i = 0; i < kQsbrMaxSlots; ++i) {
+            if ((slots_[i].epoch_state.load(std::memory_order_acquire) & 1ULL) != 0ULL) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    }
+
+    uint64_t min_active_epoch(uint64_t upper_bound) const noexcept {
+        uint64_t min_ep = upper_bound;
+        for (size_t i = 0; i < kQsbrMaxSlots; ++i) {
+            const uint64_t st = slots_[i].epoch_state.load(std::memory_order_seq_cst);
+            if ((st & 1ULL) != 0ULL) {
+                const uint64_t ep = st >> 1;
+                if (ep < min_ep) min_ep = ep;
+            }
+        }
+        return min_ep;
+    }
+
+    // Retire old snapshot pointer and reclaim unreachable limbo-bag entries outside writer_mtx_.
+    void retire_and_reclaim(TalosCortexState* old_ptr, bool drain_all) noexcept {
+        std::vector<TalosCortexState*> to_delete;
+        {
+            std::lock_guard<std::mutex> lk(writer_mtx_);
+            if (old_ptr != nullptr) {
+                const uint64_t r_ep = global_epoch_.load(std::memory_order_relaxed);
+                limbo_bags_[r_ep % 3ULL].push_back(QsbrRetiredNode{old_ptr, r_ep});
+                retired_total_.fetch_add(1, std::memory_order_relaxed);
+            }
+            const uint64_t new_ep = global_epoch_.fetch_add(1, std::memory_order_seq_cst) + 1ULL;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (true) {
+                const uint64_t min_ep = min_active_epoch(new_ep);
+                size_t remaining = 0;
+                for (auto& bag : limbo_bags_) {
+                    size_t dst = 0;
+                    for (size_t i = 0; i < bag.size(); ++i) {
+                        if (bag[i].retire_epoch < min_ep) {
+                            to_delete.push_back(bag[i].ptr);
+                        } else {
+                            bag[dst++] = bag[i];
+                        }
+                    }
+                    bag.resize(dst);
+                    remaining += dst;
+                }
+                if (!drain_all || remaining == 0) break;
+                if (std::chrono::steady_clock::now() >= deadline) break;
+                std::this_thread::yield();
+            }
+        }
+        for (TalosCortexState* p : to_delete) {
+            delete p;
+            reclaimed_total_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+};
+
+static CortexQsbrManager     g_qsbr;
+static std::atomic<uint64_t> g_cortex_epoch{1};
+static std::atomic<bool>     g_atexit_registered{false};
+
+struct QsbrThreadHandle {
+    QsbrThreadSlot* slot       = nullptr;
+    uint32_t        nest_depth = 0;
+
+    QsbrThreadSlot* ensure_slot() noexcept {
+        if (!slot) slot = g_qsbr.acquire_slot();
+        return slot;
+    }
+
+    ~QsbrThreadHandle() {
+        if (slot) {
+            g_qsbr.release_slot(slot);
+            slot = nullptr;
+        }
+    }
+};
+
+static thread_local QsbrThreadHandle tls_qsbr_handle;
+
+class CortexQsbrGuard {
+public:
+    explicit CortexQsbrGuard(bool enter_now = true) noexcept {
+        if (!enter_now) return;
+        QsbrThreadSlot* slot = tls_qsbr_handle.ensure_slot();
+        if (slot != nullptr) {
+            if (tls_qsbr_handle.nest_depth == 0) {
+                const uint64_t ep = g_qsbr.global_epoch_.load(std::memory_order_relaxed);
+                slot->epoch_state.store((ep << 1) | 1ULL, std::memory_order_seq_cst);
+            }
+            ++tls_qsbr_handle.nest_depth;
+            owns_guard_ = true;
+            // Formal Dekker seq_cst load (compiles to a plain mov on x86-64 Zen 5)
+            ptr_ = g_qsbr.active_ptr_.load(std::memory_order_seq_cst);
+        } else {
+            // Safe bounded fallback only if >256 threads are simultaneously active
+            std::lock_guard<std::mutex> lk(g_qsbr.writer_mtx_);
+            ptr_ = g_qsbr.active_ptr_.load(std::memory_order_acquire);
+        }
+    }
+
+    CortexQsbrGuard(const CortexQsbrGuard&) = delete;
+    CortexQsbrGuard& operator=(const CortexQsbrGuard&) = delete;
+
+    CortexQsbrGuard(CortexQsbrGuard&& other) noexcept
+        : ptr_(other.ptr_), owns_guard_(other.owns_guard_) {
+        other.ptr_ = nullptr;
+        other.owns_guard_ = false;
+    }
+
+    CortexQsbrGuard& operator=(CortexQsbrGuard&& other) noexcept {
+        if (this != &other) {
+            release();
+            ptr_ = other.ptr_;
+            owns_guard_ = other.owns_guard_;
+            other.ptr_ = nullptr;
+            other.owns_guard_ = false;
+        }
+        return *this;
+    }
+
+    ~CortexQsbrGuard() noexcept { release(); }
+
+    void release() noexcept {
+        if (owns_guard_) {
+            owns_guard_ = false;
+            if (tls_qsbr_handle.nest_depth > 0 && --tls_qsbr_handle.nest_depth == 0) {
+                if (tls_qsbr_handle.slot) {
+                    tls_qsbr_handle.slot->epoch_state.store(0ULL, std::memory_order_release);
+                }
+            }
+        }
+        ptr_ = nullptr;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+    [[nodiscard]] TalosCortexState* operator->() const noexcept { return ptr_; }
+    [[nodiscard]] TalosCortexState& operator*() const noexcept { return *ptr_; }
+    [[nodiscard]] TalosCortexState* get() const noexcept { return ptr_; }
+
+private:
+    TalosCortexState* ptr_        = nullptr;
+    bool              owns_guard_ = false;
+};
 
 // Release GPU tensors/streams cleanly during Py_Finalize BEFORE __cxa_finalize tears down libamdhip64
 static void talos_close_dmabuf_bridge() noexcept;
@@ -666,20 +857,19 @@ static void talos_core_py_atexit() noexcept {
         tls_liquid.release();
         g_gpu_metrics.close_fd();
         talos_close_dmabuf_bridge();
-        std::shared_ptr<TalosCortexState> old_ctx;
+        TalosCortexState* old_ctx = nullptr;
         {
-            std::unique_lock<std::shared_mutex> lk(g_lifecycle_mtx);
-            old_ctx = std::move(g_cortex);
+            std::lock_guard<std::mutex> lk(g_qsbr.writer_mtx_);
+            old_ctx = g_qsbr.active_ptr_.exchange(nullptr, std::memory_order_seq_cst);
         }
-        old_ctx.reset();
+        g_qsbr.retire_and_reclaim(old_ctx, /*drain_all=*/true);
         g_hip_tearing_down.store(true, std::memory_order_release);
     } catch (...) {
     }
 }
 
-static std::shared_ptr<TalosCortexState> acquire_cortex_snapshot() {
-    std::shared_lock<std::shared_mutex> lk(g_lifecycle_mtx);
-    return g_cortex;
+[[nodiscard]] static inline CortexQsbrGuard acquire_cortex_snapshot() noexcept {
+    return CortexQsbrGuard(true);
 }
 
 // ============================================================================
@@ -1324,8 +1514,8 @@ static bool run_jepa_gtt_fastpath(const TalosCortexState& ctx, float t_die, int 
 // ============================================================================
 static PyObject* init_cortex(PyObject* self, PyObject* args) {
     try {
-        std::unique_lock<std::shared_mutex> lk(g_lifecycle_mtx);
-        if (!g_cortex) {
+        std::lock_guard<std::mutex> lk(g_qsbr.writer_mtx_);
+        if (g_qsbr.active_ptr_.load(std::memory_order_relaxed) == nullptr) {
             bool has_gpu = torch::cuda::is_available();
             if (has_gpu) {
                 // Axiom 2.1: Blocking sync prevents Zen 5 active spin-polling inside HIP waits
@@ -1337,11 +1527,12 @@ static PyObject* init_cortex(PyObject* self, PyObject* args) {
 
             torch::Device dev(has_gpu ? torch::kCUDA : torch::kCPU);
             uint64_t ep = g_cortex_epoch.fetch_add(1, std::memory_order_relaxed);
-            g_cortex = std::make_shared<TalosCortexState>(dev, ep);
+            TalosCortexState* fresh = new TalosCortexState(dev, ep);
+            g_qsbr.active_ptr_.store(fresh, std::memory_order_release);
             if (!g_atexit_registered.exchange(true, std::memory_order_acq_rel)) {
                 Py_AtExit(talos_core_py_atexit);
             }
-            printf("\033[96m[C++ ENGINE] Liquid Cortex (Phase 8A TLS2 + Lock-Free LTC/MOLE) fused to %s.\033[0m\n",
+            printf("\033[96m[C++ ENGINE] Liquid Cortex (Wave 15A-3 3-Epoch QSBR + TLS2 + Wave32 LTC/MOLE) fused to %s.\033[0m\n",
                    has_gpu ? "GPU (RDNA 3.5)" : "CPU");
         }
         Py_RETURN_NONE;
@@ -1351,17 +1542,39 @@ static PyObject* init_cortex(PyObject* self, PyObject* args) {
     }
 }
 
+static PyObject* get_qsbr_stats(PyObject* self, PyObject* args) {
+    PyObject* d = PyDict_New();
+    if (!d) return nullptr;
+    uint64_t limbo_cnt = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_qsbr.writer_mtx_);
+        for (const auto& bag : g_qsbr.limbo_bags_) limbo_cnt += bag.size();
+    }
+    auto put_u64 = [&](const char* k, uint64_t v) {
+        PyObject* o = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
+        if (o) { PyDict_SetItemString(d, k, o); Py_DECREF(o); }
+    };
+    PyDict_SetItemString(d, "qsbr_enabled", Py_True);
+    put_u64("global_epoch", g_qsbr.global_epoch_.load(std::memory_order_acquire));
+    put_u64("active_readers", g_qsbr.active_reader_count());
+    put_u64("limbo_count", limbo_cnt);
+    put_u64("retired_total", g_qsbr.retired_total_.load(std::memory_order_acquire));
+    put_u64("reclaimed_total", g_qsbr.reclaimed_total_.load(std::memory_order_acquire));
+    put_u64("slot_capacity", kQsbrMaxSlots);
+    return d;
+}
+
 static PyObject* deinit_cortex(PyObject* self, PyObject* args) {
     try {
-        // Axiom 4.12: Swap pointer under lock, RELEASE lock immediately before destroying
-        // objects or touching Python C-API — permanently eliminates ABBA lock inversion.
-        std::shared_ptr<TalosCortexState> old_ctx;
+        // Axiom 4.12 + Q-18: Atomically unpublish pointer, advance 3-epoch QSBR, wait for
+        // microsecond active readers, and delete outside writer_mtx_ before Python C-API.
+        TalosCortexState* old_ctx = nullptr;
         {
-            std::unique_lock<std::shared_mutex> lk(g_lifecycle_mtx);
-            old_ctx = std::move(g_cortex);
+            std::lock_guard<std::mutex> lk(g_qsbr.writer_mtx_);
+            old_ctx = g_qsbr.active_ptr_.exchange(nullptr, std::memory_order_seq_cst);
             g_cortex_epoch.fetch_add(1, std::memory_order_relaxed);
         }
-        old_ctx.reset();
+        g_qsbr.retire_and_reclaim(old_ctx, /*drain_all=*/true);
 
         if (torch::cuda::is_available()) {
             PyObject* torch_cuda = PyImport_ImportModule("torch.cuda");
@@ -2987,6 +3200,7 @@ static PyMethodDef TalosCoreMethods[] = {
     {"status",                        status,                        METH_NOARGS,  "Returns physical GPU substrate status."},
     {"init_cortex",                   init_cortex,                   METH_NOARGS,  "Initialize lock-free C++ Cortex on RDNA 3.5."},
     {"deinit_cortex",                 deinit_cortex,                 METH_NOARGS,  "Deadlock-free C++ Cortex teardown & VRAM flush."},
+    {"get_qsbr_stats", get_qsbr_stats, METH_NOARGS, "Return Wave 15A-3 3-epoch QSBR telemetry."},
     {"forward_cortex",                forward_cortex,                METH_VARARGS, "Lock-free FP16 MALL + Coarse GTT + HIP Graph forward pass."},
     {"forward_cortex_dlpack",         forward_cortex_dlpack,         METH_VARARGS, "Zero-copy kDLROCM DLPack GPU forward pass."},
     {"get_gpu_metrics",               get_gpu_metrics,               METH_NOARGS,  "Direct 264B amdgpu gpu_metrics v3.0 hardware telemetry."},
