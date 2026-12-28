@@ -286,7 +286,16 @@ def _stage_projector_update_gated(ltn_ref, candidate: np.ndarray, t_cpu: float, 
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "t_cpu": float(t_cpu),
         }
-    committed = bool(ltn_ref.commit_proposed_projector(t_cpu=float(t_cpu)))
+    try:
+        committed = bool(
+            ltn_ref.commit_proposed_projector(
+                t_cpu=float(t_cpu),
+                procrustes_align=True,
+                apply_iss_tether=True,
+            )
+        )
+    except TypeError:
+        committed = bool(ltn_ref.commit_proposed_projector(t_cpu=float(t_cpu)))
     emit_log("INFO" if committed else "WARNING", "DREAM_GATE", "Projector update evaluated", reason=reason, committed=committed)
     return committed
 
@@ -638,6 +647,95 @@ class DaydreamDaemon(threading.Thread):
                     # S4 CONSTITUTIONAL LAW: NEVER rebase self.ltn_ref.projector_frozen!
                 _perform_vicreg_alignment(self.ltn_ref, current_t_cpu, self, current_r=current_r, dE_dt_current=current_dE_dt)
                 _perform_cool_valley_trauma_extinction(self.ham_instance, self.ltn_ref, current_t_cpu, self)
+
+
+VIB_MAX_COMPRESSION_RATIO = 0.75
+
+
+def _effective_spectral_rank(z_batch: np.ndarray) -> float:
+    """Roy-Vetterli effective spectral rank exp(H(p_k)) over singular energy spectrum."""
+    Z = np.asarray(z_batch, dtype=np.float64)
+    if Z.ndim != 2 or Z.shape[0] < 2:
+        return 1.0
+    Zc = Z - np.mean(Z, axis=0, keepdims=True)
+    # Use smaller Gram matrix (N x N when N <= D) for <50 us spectral entropy
+    gram = (Zc @ Zc.T) if Zc.shape[0] <= Zc.shape[1] else (Zc.T @ Zc)
+    eigs = np.maximum(np.linalg.eigvalsh(gram), 0.0)
+    tot = float(np.sum(eigs))
+    if tot <= 1e-12:
+        return 1.0
+    p = eigs / tot
+    p = p[p > 1e-15]
+    ent = float(-np.sum(p * np.log(p)))
+    return float(math.exp(ent))
+
+
+def apply_vib_bounded_compression(
+    z_batch: np.ndarray,
+    beta_vib: float = 0.25,
+    max_compression_ratio: float = VIB_MAX_COMPRESSION_RATIO,
+) -> Dict[str, Any]:
+    """
+    Wave 15B-2 (Q-30): Variational Information Bottleneck (VIB) with Hard <= 0.75 Compression Cap.
+    Applies exact Gaussian-VIB spectral posterior filtering w_k = s_k^2 / (s_k^2 + beta * mean(s^2)).
+    If requested beta_vib would compress >75% of effective spectral rank (risking creative mode collapse),
+    bisects beta_eff downward so compression_ratio <= max_compression_ratio (retaining >=25% rank).
+    """
+    Z = np.asarray(z_batch, dtype=np.float64)
+    if Z.ndim != 2 or Z.shape[0] < 2 or not np.all(np.isfinite(Z)):
+        raise ValueError(f"Expected finite 2D batch for VIB compression, got shape={Z.shape}")
+
+    cap = max(0.05, min(0.75, float(max_compression_ratio)))
+    mu = np.mean(Z, axis=0, keepdims=True)
+    Zc = Z - mu
+    U, S, Vt = np.linalg.svd(Zc, full_matrices=False)
+    s2 = S * S
+    s2_mean = max(float(np.mean(s2)), 1e-12)
+
+    def _rank_from_s2(vals: np.ndarray) -> float:
+        tot = float(np.sum(vals))
+        if tot <= 1e-12:
+            return 1.0
+        p = vals / tot
+        p = p[p > 1e-15]
+        return float(math.exp(-float(np.sum(p * np.log(p)))))
+
+    r_in = _rank_from_s2(s2)
+
+    def _comp_at_beta(b: float) -> Tuple[np.ndarray, float, float]:
+        w = s2 / (s2 + (max(0.0, b) * s2_mean))
+        s_out = S * w
+        r_out = _rank_from_s2(s_out * s_out)
+        ratio = max(0.0, 1.0 - (r_out / max(r_in, 1e-9)))
+        return s_out, r_out, ratio
+
+    b_req = max(0.0, float(beta_vib))
+    s_out, r_out, ratio = _comp_at_beta(b_req)
+    beta_eff = b_req
+    capped = False
+
+    if ratio > cap:
+        capped = True
+        lo_b, hi_b = 0.0, b_req
+        for _ in range(14):
+            mid_b = 0.5 * (lo_b + hi_b)
+            _, _, r_mid = _comp_at_beta(mid_b)
+            if r_mid <= cap:
+                lo_b = mid_b
+            else:
+                hi_b = mid_b
+        beta_eff = lo_b
+        s_out, r_out, ratio = _comp_at_beta(beta_eff)
+
+    z_comp = (mu + ((U * s_out) @ Vt)).astype(np.float32)
+    return {
+        "z_compressed": z_comp,
+        "r_eff_in": float(r_in),
+        "r_eff_out": float(r_out),
+        "compression_ratio": float(ratio),
+        "beta_effective": float(beta_eff),
+        "cap_enforced": capped,
+    }
 
 
 def _perform_cool_valley_trauma_extinction(
