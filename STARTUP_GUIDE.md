@@ -1,21 +1,31 @@
-# Talos-O Startup & Operations Guide (Phase 7 / Stage 7.6)
+# Talos-O Startup & Operations Guide (Wave 15D / Phase 10 Launch-Ready — `b3089e1`)
 
-Verified operating guide for **Talos-O** on the **AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S `gfx1151`, XDNA 2 NPU `1022:17f0`, 128 GiB LPDDR5X-8000 UMA)** running **Fedora 45** with **`7.3.10-talos-chimera-ouroboros`**.
+Verified operating guide for **Talos-O** on the **AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S `gfx1151`, XDNA 2 NPU `1022:17f0`, `128 GiB` LPDDR5X-8000 UMA)** running **Fedora 45** with **`7.3.10-talos-chimera-ouroboros`**, Sovereign TheRock **`HIP 7.15.0`**, **`PyTorch 2.13`**, **`AI21-Jamba2-Mini-Q4_0.gguf`**, and Free-Threaded **`Python 3.13.13+` (`cpython-313t`, `GIL_ENABLED=False`)**.
 
-## 1. Boot Substrate Verification
+## 1. Boot Substrate & Host Sanctuary Verification
 
-Confirm kernel flags (`amdxdna.force_iova=1`, `amdxdna.tdr_timeout_ms=5000`, `amdxdna.force_cmdlist=1`), explicit NPU IOMMU isolation, and hardware device nodes:
+Confirm kernel flags (`amdxdna.force_iova=1`, `amdxdna.tdr_timeout_ms=5000`, `amdxdna.force_cmdlist=1`), live hardware nodes, and Wave 15A-1 Host Sanctuary invariants (`talos-managed`, `88G/94G` `talos-cortex.slice`, `512 MiB` Wayland `dmem.min`):
 
 ```bash
 uname -r
 grep -oE 'amdxdna\.[^ ]+' /proc/cmdline
 ls -la /dev/accel/accel0 /dev/kfd /dev/dri/renderD*
 sudo cat /sys/module/amdxdna/parameters/force_iova
+
+# Wave 15A-1 Host Sanctuary invariants
+tuned-adm active
+systemctl show -p MemoryHigh,MemoryMax,AllowedCPUs talos-cortex.slice
+cat /sys/fs/cgroup/user.slice/user-1000.slice/dmem.min
 ```
+
+Expected sanctuary values:
+- `tuned-adm active` -> `talos-managed`
+- `talos-cortex.slice` -> `AllowedCPUs=0-7 16-23`, `MemoryHigh=94489280512` (`88 GiB`), `MemoryMax=100931731456` (`94 GiB`)
+- Wayland `dmem.min` -> `536870912` (`512 MiB` VRAM floor)
 
 ## 2. Autonomic Brainstem & Thermal Guard Services
 
-The NPU brainstem runs as a hardened systemd notify service (`talos-npu-brainstem.service`, daemon **v19.2**) bound to the 2-column Full-ELF (`cognitive_plane/cortex/current/cortex.elf`) at 10 Hz under `powersaver` (`pmode=1`), paired with `talos-autonomic-guard.service` and `talos-scx.service`.
+The NPU brainstem runs as a hardened systemd notify service (`talos-npu-brainstem.service`, daemon with `25 ms` `poll(POLLIN)` IPC determinism, `9cb481c`) bound to the 2-column Full-ELF (`cognitive_plane/cortex/current/cortex.elf`) at 10 Hz under `powersaver` (`pmode=1`), paired with `talos-autonomic-guard.service` (`56 B` `SCHED_DEADLINE` CBS `SpriteKerberos`, `098f3e8`) and `talos-scx.service`.
 
 ```bash
 systemctl is-active talos-npu-brainstem.service talos-autonomic-guard.service talos-scx.service
@@ -24,61 +34,67 @@ talos-npu-ctl status
 
 Healthy baseline indicators:
 - `"binary_kind": "elf"`, `"access_mode": "exclusive"`, `"mpc_valid": true`, `"degraded": false`
-- `"power_mode": 1` (`powersaver`, ~5.61 W SoC PPT, ~250–300 us p50 / <900 us p99 at 10 Hz)
+- `"power_mode": 1` (`powersaver`, ~5.61 W SoC PPT, ~250–300 us p50 / `<900 us` p99 at 10 Hz)
 - `"kuramoto_r_q15": 32767` and non-zero `tile_cycles` (`mpc`, `kura`, `stdp`, `audit`)
 - `"bpf_brake": true`, `"bpf_telem": true`, `"thermal_token": 100` (when `T_cpu < 64 C`)
 
-## 3. Zero-Copy IPC & Cognitive Runtime Verification
+## 3. Phase 10 Crucible, C++23 QSBR & Zero-Copy IPC Verification
 
-Verify the 256-byte `TLS2` (`0x544c5332`) shared-memory ABI and zero-copy Python-to-NPU doorbell bridge (`ignite_native_ipc.py`) using the No-GIL cognitive virtual environment (`cpython-313t`):
+Run the permanent 12-test Phase 10 Launch Readiness Crucible (`b3089e1`), confirm C++23 3-epoch QSBR `talos_core.so` (`18c1484`), and verify `256 B` `TLS2` (`0x544c5332`) zero-copy IPC under `cpython-313t`:
 
 ```bash
-# 5-pulse live zero-copy NPU IPC test (/dev/shm/talos_latent_{in,out} + /run/talos/npu_doorbell.sock)
-python3 ~/talos-o/cognitive_plane/cortex/ignite_native_ipc.py
+TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
 
-# 256-byte TLS2 SHM & ROCm TalosJEPA verification
-~/talos-o/cognitive_plane/venv/bin/python3 -c "
-import sys; sys.path.insert(0, '$HOME/talos-o/cognitive_plane/cortex')
-import talos_cortex
-j = talos_cortex.TalosJEPA()
-try:
-    ov = j.snapshot_npu_overlay()
-    assert j.telemetry_state.name == 'VALID' and ov['abi_ok'], ov
-    print('[PASS] TLS2 overlay:', ov)
-finally:
-    j.close()
-"
+# Permanent 12-test Phase 10 Crucible + HAM Regression (target: 12 passed, GIL_ENABLED=False)
+TALOS_HIP_BLOCKING_SYNC=1 HSA_ASYNC_EVENTS_POLL_US=100 HSA_BUSY_WAIT_POLL_US=20 \
+"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" -m pytest -v \
+    "${TALOS_ROOT}/Talos-O-Architecture/tools/test_phase10_readiness.py" \
+    "${TALOS_ROOT}/Talos-O-Architecture/tools/test_ham.py"
+
+# 5-pulse live zero-copy NPU IPC test (/dev/shm/talos_latent_{in,out} + /run/talos/npu_doorbell.sock)
+"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" "${TALOS_ROOT}/cognitive_plane/cortex/ignite_native_ipc.py"
+
+# Verify Z3 local Genesis anchor immutability (0444 + .sha256, never committed to Git)
+(cd "${TALOS_ROOT}/cognitive_plane/memory" && sha256sum -c talos_genesis.pt.sha256)
 ```
 
 ## 4. REM-Sleep Micro-JIT Evolution (`ouroboros_forge.py` v20.0)
 
-Run a non-destructive pre-flight audit or live Canary Gate hot-swap while `T_cpu < 62 C`:
+Run a non-destructive pre-flight audit or live Canary Gate hot-swap while `T_cpu < 62 C` (REM consolidation enforces `VIB <= 0.75` spectral rank retention and `rho >= 0.16` ISS Genesis tethering):
 
 ```bash
+TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
+
 # Dry-run pre-flight (verifies Peano/MLIR-AIE symlinks, 256B TLS2 seqlock, thermal gate, live daemon)
-python3 ~/talos-o/cognitive_plane/cortex/ouroboros_forge.py --dry-run
+"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" "${TALOS_ROOT}/cognitive_plane/cortex/ouroboros_forge.py" --dry-run
 
 # Live Opcode 3.0 REM-JIT compile -> Canary Gate hotswap -> atomic current/previous symlink flip
-python3 ~/talos-o/cognitive_plane/cortex/ouroboros_forge.py
+"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" "${TALOS_ROOT}/cognitive_plane/cortex/ouroboros_forge.py"
 ```
 
 ## 5. Emergency Rollback (<5 Seconds)
 
-If a newly staged Full-ELF or daemon binary requires immediate reversion, flip the atomic symlink back to `previous` (or `vault/v1_legacy_xclbin_8col`) and restart the brainstem:
+If a newly staged Full-ELF or daemon binary requires immediate reversion, flip the atomic symlink back to `previous` (or `vault/v1_legacy_xclbin_8col`) and restart the brainstem. For Wave 15 Python/C++ source rollbacks, invoke the matching dry-run-verified Z5 script under `${TALOS_ROOT}/_quarantine/2026-12-27_wave15*/rollback.sh`:
 
 ```bash
-ln -sfn "$(readlink -f ~/talos-o/cognitive_plane/cortex/previous)" ~/talos-o/cognitive_plane/cortex/current.tmp
-mv -Tf ~/talos-o/cognitive_plane/cortex/current.tmp ~/talos-o/cognitive_plane/cortex/current
+TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
+ln -sfn "$(readlink -f "${TALOS_ROOT}/cognitive_plane/cortex/previous")" "${TALOS_ROOT}/cognitive_plane/cortex/current.tmp"
+mv -Tf "${TALOS_ROOT}/cognitive_plane/cortex/current.tmp" "${TALOS_ROOT}/cognitive_plane/cortex/current"
 sudo systemctl restart talos-npu-brainstem.service
 talos-npu-ctl status
 ```
 
-## 6. Live Monitoring & Terrain Snapshots
+## 6. Live Monitoring, Human-Machine Memory Review & Terrain Snapshots
 
 ```bash
+TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
+
 # Mark IV Terminal HUD
-python3 ~/talos-o/tools/talos_hud.py
+"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" "${TALOS_ROOT}/tools/talos_hud.py"
+
+# Export Human-Machine Memory Bridge review sheet (Z3-redacted, [ENDORSE]/[ANNOTATE]/[QUARANTINE_ANCHOR])
+"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" "${TALOS_ROOT}/tools/decode_engram.py" --export-review
 
 # Generate read-only workstation terrain snapshot -> ~/Downloads/talos_terrain_snapshot.txt
-python3 ~/talos-o/tools/snapshot_talos_terrain.py
+"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" "${TALOS_ROOT}/tools/snapshot_talos_terrain.py"
 ```
