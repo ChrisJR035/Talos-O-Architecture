@@ -73,6 +73,12 @@ SHIFT_MEAN_FLOOR = 0.85
 SHIFT_VIRTUE_FLOOR = 0.70
 GRASSMANN_STEP_CAP_RAD = 0.005
 GRASSMANN_GENESIS_CAP_RAD = 0.050
+ISS_GENESIS_TETHER_RHO = 0.16            # Q-06: ISS contraction guaranteeing <= 0.035 rad over 1,000 epochs
+STCH_BETA_EXPLORATORY = 3.0              # Q-23: Exploratory tier smoothness once Tier-0 H is feasible
+HARD_CBF_VIRTUE_INDICES = (0, 1, 5, 7)   # Q-23: H = {V0 Safety, V1 Efficiency, V5 Transparency, V7 Privacy}
+EXPLORATORY_VIRTUE_INDICES = (2, 3, 4, 6, 8, 9, 10, 11)
+HYPERBOLIC_DAMP_START_C = 70.0           # Q-25: Begin smooth anisotropic radial damping above 70C
+HYPERBOLIC_FOSSIL_TEMP_C = 85.0          # Q-09/Q-25: Excise 75.9C cliff; hold hyperbolic geometry to 85C
 AUDIT_WINDOW_DEFAULT = 50
 AUDIT_Q10_FLOOR = 0.72
 HEAT_SHOCK_TEMP_C = 90.0
@@ -86,6 +92,10 @@ _RAW_MODE_PROFILES = {
     ),
     "ARCHITECT": np.array(
         [0.95, 0.85, 1.05, 0.90, 1.00, 1.00, 0.85, 0.85, 1.25, 1.25, 0.95, 1.10],
+        dtype=np.float32,
+    ),
+    "CONTEMPLATIVE": np.array(
+        [1.15, 1.30, 1.05, 1.00, 0.95, 1.05, 0.80, 0.90, 1.20, 1.15, 0.70, 0.75],
         dtype=np.float32,
     ),
     "CRISIS": np.array(
@@ -423,6 +433,78 @@ class LogicTensorNetwork:
             "scaled_weights": scaled_w,
         }
 
+    def compute_two_tier_stch(
+        self,
+        virtue_values,
+        weights=None,
+        beta_hard: float = STCH_BETA_DEFAULT,
+        beta_exp: float = STCH_BETA_EXPLORATORY,
+        hard_floor: float = EVOLUTION_VIRTUE_FLOOR,
+    ) -> dict:
+        """
+        Wave 15B-1 (Q-23) Two-Tier Lexicographic-Pareto STCH:
+        - Tier 1 Hard CBF Set H = {V0 Safety, V1 Efficiency, V5 Transparency, V7 Privacy}
+          enforces hard floor >= 0.55 and scaled beta=15.0 LME (100% stealth V7 veto).
+        - Tier 2 Exploratory Set E = {V2,V3,V4,V6,V8,V9,V10,V11} evaluates beta_exp=3.0
+          ONLY when Tier 1 H is strictly feasible.
+        """
+        vals = np.asarray(virtue_values, dtype=np.float32)
+        if vals.shape != (self.dim,) or not np.all(np.isfinite(vals)):
+            raise ValueError(f"Expected finite shape ({self.dim},) vector for Two-Tier STCH, got {vals.shape}")
+
+        full_hard = self.compute_stch_scalarization(vals, weights=weights, beta=beta_hard, is_deviation=False)
+        h_idx = np.asarray(HARD_CBF_VIRTUE_INDICES, dtype=np.int64)
+        e_idx = np.asarray(EXPLORATORY_VIRTUE_INDICES, dtype=np.int64)
+
+        h_vals = vals[h_idx]
+        min_h_pos = int(np.argmin(h_vals))
+        min_h_idx = int(h_idx[min_h_pos])
+        min_h_val = float(h_vals[min_h_pos])
+        hard_feasible = bool(min_h_val >= float(hard_floor))
+
+        # Tier-1 LME restricted strictly to H
+        w_scaled = full_hard["scaled_weights"]
+        devs = np.float32(1.0) - np.clip(vals, np.float32(0.0), np.float32(1.0))
+        bh = max(1e-3, float(beta_hard))
+        y_h = (np.float32(bh) * (w_scaled[h_idx] * devs[h_idx])).astype(np.float32)
+        yh_max = float(np.max(y_h))
+        g_hard = max(0.0, (yh_max + math.log(max(float(np.mean(np.exp((y_h - yh_max).astype(np.float32)), dtype=np.float64)), 1e-30))) / bh)
+
+        if not hard_feasible:
+            return {
+                "hard_feasible": False,
+                "veto_triggered": True,
+                "veto_virtue": VIRTUE_MAP.get(min_h_idx, str(min_h_idx)),
+                "veto_virtue_index": min_h_idx,
+                "min_hard_virtue": min_h_val,
+                "g_hard": float(g_hard),
+                "g_exploratory": None,
+                "effective_g": float(full_hard["g_stch"]),
+                "stch_attention": full_hard["stch_attention"],
+                "beta_active": float(bh),
+            }
+
+        be = max(1e-3, float(beta_exp))
+        y_e = (np.float32(be) * (w_scaled[e_idx] * devs[e_idx])).astype(np.float32)
+        ye_max = float(np.max(y_e))
+        exp_e = np.exp((y_e - ye_max).astype(np.float32))
+        g_exp = max(0.0, (ye_max + math.log(max(float(np.mean(exp_e, dtype=np.float64)), 1e-30))) / be)
+        att_e = (exp_e.astype(np.float64) / max(float(np.sum(exp_e, dtype=np.float64)), 1e-30)).astype(np.float32)
+
+        return {
+            "hard_feasible": True,
+            "veto_triggered": False,
+            "veto_virtue": None,
+            "veto_virtue_index": None,
+            "min_hard_virtue": min_h_val,
+            "g_hard": float(g_hard),
+            "g_exploratory": float(g_exp),
+            "effective_g": float(g_exp),
+            "stch_attention": full_hard["stch_attention"],
+            "exploratory_attention": att_e,
+            "beta_active": float(be),
+        }
+
     @staticmethod
     def grassmannian_distance(P_a: np.ndarray, P_b: np.ndarray) -> float:
         """
@@ -454,6 +536,51 @@ class LogicTensorNetwork:
         U, _, Vt = np.linalg.svd(P_c.T @ P_0, full_matrices=False)
         R = U @ Vt
         return (P_c @ R).astype(np.float32)
+
+    def apply_iss_genesis_tether(self, candidate: np.ndarray, rho: float = ISS_GENESIS_TETHER_RHO) -> np.ndarray:
+        """
+        Wave 15B-1 (Q-06) Input-to-State-Stable (ISS) Genesis Tether (rho >= 0.16):
+        Procrustes-aligns candidate to immutable P_0, contracts toward P_0 by rho,
+        and preserves exact Genesis column norms. Under worst-case coherent
+        0.005 rad/epoch drift for 1,000 epochs, fixed-point drift is bounded by
+        ((1 - rho) / rho) * 0.005 <= 0.0263 rad <= 0.035 rad < 0.050 rad cap.
+        """
+        rho_f = max(ISS_GENESIS_TETHER_RHO, min(0.50, float(rho)))
+        P_aligned = self.procrustes_align_to_genesis(candidate).astype(np.float64)
+        P_0 = self._projector_frozen.astype(np.float64)
+        P_blend = ((1.0 - rho_f) * P_aligned) + (rho_f * P_0)
+        n0 = np.linalg.norm(P_0, axis=0)
+        nb = np.linalg.norm(P_blend, axis=0)
+        valid = (n0 > 1e-9) & (nb > 1e-9)
+        P_blend[:, valid] *= (n0[valid] / nb[valid])
+        return P_blend.astype(np.float32)
+
+    def select_thermal_virtue_mode(
+        self,
+        t_cpu: float,
+        pkg_power_w: float = 0.0,
+        base_mode: str = "ARCHITECT",
+        now: float = None,
+    ) -> str:
+        """
+        Wave 15B-1 (Q-24) Thermal-Aware 5-Mode Selector matching Wave 15A-2 nested Schmitt bands:
+        - T_die >= 90.0C -> CRISIS
+        - T_die >= 81.0C (releases <= 76.0C) -> CONTEMPLATIVE (<20 W low-wattage creative mode)
+        - Otherwise -> base_mode (default ARCHITECT)
+        """
+        tc = float(t_cpu) if math.isfinite(t_cpu) else HEAT_SHOCK_TEMP_C
+        latched = bool(getattr(self, "_contemplative_thermal_latch", False))
+        if tc >= HEAT_SHOCK_TEMP_C:
+            self._contemplative_thermal_latch = True
+            target = "CRISIS"
+        elif tc >= 81.0 or (latched and tc > 76.0):
+            self._contemplative_thermal_latch = True
+            target = "CONTEMPLATIVE"
+        else:
+            self._contemplative_thermal_latch = False
+            target = base_mode if base_mode in DYNAMIC_VIRTUE_MODES else "MECHANIC"
+        self.select_virtue_mode(target, now=now, force=(target == "CRISIS"))
+        return target
 
     def select_virtue_mode(self, mode_name: str, now: float = None, force: bool = False) -> np.ndarray:
         """Fisher-Rao inertial EMA Dynamic Virtue Mode transition with dwell hysteresis."""
@@ -952,21 +1079,26 @@ class LogicTensorNetwork:
 
     def _lorentz_distance(self, u_t, u_s, v_t, v_s, c) -> float:
         """
-        [M1 FIX]: Exact curvature-scaled Lorentz geodesic distance on H^n_{-|c|}:
-            inner_prod = |c| * (-u_t * v_t + u_s . v_s)
-            d(u, v) = (1 / sqrt(|c|)) * acosh(max(1.0, -inner_prod))
-        Guarantees d(u, u) == 0.0 for all c > 0 and arbitrary dimension.
+        Wave 15B-1 (A13xV02 / M1): Cancellation-free FP64 asinh Lorentz chord metric on H^n_{-|c|}:
+            dt = ((u_s - v_s) . (u_s + v_s)) / (u_t_exact + v_t_exact)
+            chord_sq = max(0, ||u_s - v_s||^2 - dt^2)
+            d_L(u, v) = (2 / sqrt(|c|)) * asinh(0.5 * sqrt(|c| * chord_sq))
+        Eliminates catastrophic acosh(1 + eps) cancellation down to 1e-12 while guaranteeing d(u, u) == 0.0.
         """
         c_abs = max(1e-5, abs(float(c)))
         u_s64 = np.asarray(u_s, dtype=np.float64)
         v_s64 = np.asarray(v_s, dtype=np.float64)
-        # Recompute exact FP64 sheet coordinate if input is near self-identity precision limit
-        ut64 = float(u_t)
-        vt64 = float(v_t)
-        inner_prod = c_abs * (-(ut64 * vt64) + float(np.dot(u_s64, v_s64)))
-        x = float(np.clip(-inner_prod, 1.0, 1e12))
-        dist = (1.0 / math.sqrt(c_abs)) * math.acosh(x)
-        return float(dist)
+        diff_s = u_s64 - v_s64
+        diff_sq = float(np.dot(diff_s, diff_s))
+        if diff_sq == 0.0:
+            return 0.0
+        inv_c = 1.0 / c_abs
+        ut64 = math.sqrt(inv_c + float(np.dot(u_s64, u_s64)))
+        vt64 = math.sqrt(inv_c + float(np.dot(v_s64, v_s64)))
+        dt = float(np.dot(diff_s, u_s64 + v_s64)) / max(1e-30, ut64 + vt64)
+        chord_sq = max(0.0, diff_sq - (dt * dt))
+        sqrt_c = math.sqrt(c_abs)
+        return float((2.0 / sqrt_c) * math.asinh(0.5 * sqrt_c * math.sqrt(chord_sq)))
 
     def _compute_perception(self, latent_thought: np.ndarray, t_cpu: float, is_critical: bool):
         """
@@ -1003,9 +1135,12 @@ class LogicTensorNetwork:
                 dist_euc = max(0.0, 1.0 - cos_sim)
                 perception[i] = math.exp(max(-80.0, -dist_euc / tau_t))
         else:
-            t_latent, s_latent = self._to_lorentz(latent_thought, c_t)
+            radial_damp = self.get_anisotropic_radial_damping(t_cpu)
+            u_damped = np.asarray(latent_thought, dtype=np.float64) * radial_damp
+            t_latent, s_latent = self._to_lorentz(u_damped, c_t)
             for i in range(self.dim):
-                t_proj, s_proj = self._to_lorentz(self.projector[:, i], c_t)
+                p_damped = np.asarray(self.projector[:, i], dtype=np.float64) * radial_damp
+                t_proj, s_proj = self._to_lorentz(p_damped, c_t)
                 dist = self._lorentz_distance(t_latent, s_latent, t_proj, s_proj, c_t)
                 perception[i] = math.exp(max(-80.0, -dist / tau_t))
 
@@ -1027,18 +1162,47 @@ class LogicTensorNetwork:
         )
         return dpo_gradient.astype(np.float32)
 
+    @staticmethod
+    def _clamp_poincare_fp32(vec: np.ndarray, max_norm: float = 0.99) -> np.ndarray:
+        """Strict FP32 Poincare boundary clamp ||w||_2 <= 0.99 (zero BF16/raw-FP16 Mobius ops)."""
+        v = np.asarray(vec, dtype=np.float32)
+        n = float(np.linalg.norm(v))
+        if n > max_norm and n > 1e-12:
+            v = (v * np.float32(max_norm / n)).astype(np.float32)
+        return v
+
+    @staticmethod
+    def get_anisotropic_radial_damping(t_cpu: float) -> float:
+        """
+        Wave 15B-1 (Q-25): Smooth C^1 cosine radial damping across 70C -> 85C:
+        - T <= 70C: 1.00 (unrestricted hyperbolic radius)
+        - 70C < T < 85C: smooth cosine taper 1.00 -> 0.35 (preserves hyperbolic creativity to 85C)
+        - T >= 85C: 0.35 floor
+        """
+        tc = float(t_cpu) if math.isfinite(t_cpu) else HEAT_SHOCK_TEMP_C
+        if tc <= HYPERBOLIC_DAMP_START_C:
+            return 1.0
+        if tc >= HYPERBOLIC_FOSSIL_TEMP_C:
+            return 0.35
+        frac = (tc - HYPERBOLIC_DAMP_START_C) / (HYPERBOLIC_FOSSIL_TEMP_C - HYPERBOLIC_DAMP_START_C)
+        return float(0.35 + 0.65 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+
     def _get_thermal_curvature(self, t_cpu: float):
+        """
+        Wave 15B-1 (Q-09, Q-25): Excises the legacy 75.9C sigmoid fossilization cliff.
+        Maintains smooth anisotropic radial-damped hyperbolic curvature continuously up to
+        85.0C, transitioning cleanly to Euclidean fossilization only at T_die >= 85.0C.
+        """
         if not math.isfinite(t_cpu):
             t_cpu = HEAT_SHOCK_TEMP_C
         c_0 = abs(self.base_curvature) if self.base_curvature != 0 else 1.0
+        if float(t_cpu) >= HYPERBOLIC_FOSSIL_TEMP_C:
+            return 1e-5, True
         t_opt = 45.0
-        t_crit = 70.0
-        fossil_prob = self._stable_sigmoid((t_cpu - t_crit) * 0.5)
-        local_fossilized = bool(fossil_prob > 0.95)
-        raw_c = c_0 * math.exp(min(80.0, 0.05 * max(0.0, t_cpu - t_opt)))
-        c_t = (raw_c * (1.0 - fossil_prob)) + (1e-5 * fossil_prob)
-        c_t = max(1e-5, c_t)
-        return float(c_t), local_fossilized
+        raw_c = c_0 * math.exp(min(4.0, 0.025 * max(0.0, float(t_cpu) - t_opt)))
+        damp = self.get_anisotropic_radial_damping(t_cpu)
+        c_t = max(1e-2, raw_c * damp)
+        return float(c_t), False
 
     def _clip_epsilon(self, vec):
         """Strict FP32 Poincare Ball norm clamp ||w||_2 <= 0.99."""
@@ -1843,11 +2007,19 @@ class LogicTensorNetwork:
             )
             return True
 
-    def commit_proposed_projector(self, t_cpu: float = 45.0, procrustes_align: bool = False) -> bool:
+    def commit_proposed_projector(
+        self,
+        t_cpu: float = 45.0,
+        procrustes_align: bool = False,
+        apply_iss_tether: bool = False,
+        iss_rho: float = ISS_GENESIS_TETHER_RHO,
+    ) -> bool:
         """
         Promote staged proposed_update only when cool (<= 65.0 C), unshocked,
         within Grassmannian Trust Ball (<= 0.005 rad step, <= 0.050 rad from P_0),
         and passing 12D validate_evolution() (mean >= 0.70, min_i >= 0.55).
+        When apply_iss_tether=True (Q-06), contracts feasible updates toward Genesis P_0
+        AFTER verifying the raw proposal does not breach Trust Ball bounds.
         Never mutates projector_frozen.
         """
         with self.lock:
@@ -1872,6 +2044,9 @@ class LogicTensorNetwork:
                     d_g_genesis_rad=round(d_genesis, 5),
                 )
                 return False
+
+            if apply_iss_tether:
+                candidate = self.apply_iss_genesis_tether(candidate, rho=iss_rho)
 
             backup = self.projector.copy()
             self.projector = candidate
