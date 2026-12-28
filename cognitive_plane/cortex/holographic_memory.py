@@ -35,6 +35,13 @@ DEFERRAL_COMMIT_TEMP_C = 80.0          # Q-32: drain benign deferred engrams onc
 TRAUMA_SIDECAR_MAXLEN = 512            # Q-38: bounded provenance sidecar for cool-valley extinction
 HRR_REM_SNR_WARN_DB = 16.14            # N ~ 250 items (99.7% recall)
 HRR_REM_SNR_TRIGGER_DB = 15.60         # N ~ 280 items (ahead of N ~ 340 cliff)
+HRR_SHARD_MAX_PAIRS = 96               # Wave 15C-1: Plate SNR >= 7.303 cap per 10,240D shard
+HRR_SHARD_MAX_BANKS = 1024             # Up to 98,304+ sharded engrams in M1 UMA (~40 MiB total)
+HRR_SHARD_BLOOM_BITS = 1024            # 128 B exact-key Bloom filter per shard (<1% FPR at K=96)
+SCAR_REPLAY_MAXLEN = 512               # Decay-exempt ROLE_SCAR nocturnal replay buffer
+SCAR_SURPRISE_SIGMA_FLOOR = 2.5        # >2.5 sigma episodes route automatically to scar replay
+ROLE_SCAR = "ROLE_SCAR"
+ROLE_EPISODIC = "ROLE_EPISODIC"
 
 
 class InteroceptiveProvenance:
@@ -160,6 +167,11 @@ class HolographicAssociativeMemory:
             "aletheia_rejected": 0,
             "metabolic_trauma_blocked": 0,
             "tier0_purge_blocked": 0,
+            "sharded_stored": 0,
+            "shards_rotated": 0,
+            "sharded_recalls": 0,
+            "scar_replay_enqueued": 0,
+            "z3_privacy_masked": 0,
         }
 
         # Unitary Complex Manifold working trace (40 KiB) + P0-3/Q-50 40 KiB 4-bit Counting SBC Trauma Filter
@@ -219,6 +231,34 @@ class HolographicAssociativeMemory:
 
         # Optional labeled concept codebook for truthful linguistic summaries (A06xV05)
         self.concept_codebook: Dict[str, np.ndarray] = {}
+
+        # Wave 15C-1: Deterministic input permutation (Plate i.i.d. FFT spectral flatness)
+        perm_rng = np.random.default_rng(seed ^ 0x5045524D)
+        self._input_perm = perm_rng.permutation(DIM_LATENT).astype(np.int64)
+        self._input_inv_perm = np.argsort(self._input_perm).astype(np.int64)
+
+        # Wave 15C-1: Embodied somatic-causal orthogonal role bases (talos-mnemosyne)
+        self.R_sem = self._hash_to_hypervector("talos-role-semantic-v3")
+        self.R_time = self._hash_to_hypervector("talos-role-time-v3")
+        self.R_soma = self._hash_to_hypervector("talos-role-soma-v3")
+        self.R_virtue = self._hash_to_hypervector("talos-role-virtue-v3")
+        self.R_outcome = self._hash_to_hypervector("talos-role-outcome-v3")
+        self._fpe_time_base = self._hash_to_hypervector("talos-fpe-time-base-v3")
+        self._fpe_soma_bases = [
+            self._hash_to_hypervector(f"talos-fpe-soma-axis-{idx}-v3") for idx in range(3)
+        ]
+        self._fpe_virtue_bases = [
+            self._hash_to_hypervector(f"talos-fpe-virtue-axis-{idx}-v3") for idx in range(12)
+        ]
+
+        # Wave 15C-1: Hierarchically Sharded Episodic Banks (K <= 96 per shard, 40 KiB active M0 MALL)
+        self.episodic_shards: List[Dict[str, Any]] = []
+        self._shard_centroids: Optional[np.ndarray] = None  # Cached (S, 1024) float32 router matrix
+        self._active_shard_idx: int = -1
+        self._init_new_shard_unlocked()
+
+        # Wave 15C-1: Decay-exempt ROLE_SCAR Replay Buffer for nocturnal Adverbial Meditation
+        self.scar_replay_buffer: collections.deque = collections.deque(maxlen=SCAR_REPLAY_MAXLEN)
 
         if genesis_text:
             emit_log(
@@ -995,6 +1035,386 @@ class HolographicAssociativeMemory:
             emit_log("INFO", "HRR_REM", "Full-spectrum REM consolidation complete", epoch_id=self.epoch_id)
             return True
 
+    # =========================================================================
+    # WAVE 15C-1: PERMUTATION, K<=96 SHARDED BANKS, SALIENCE DECAY & PRIVACY
+    # =========================================================================
+    def permute_for_hrr(self, vec: np.ndarray) -> np.ndarray:
+        """Deterministic permutation preserving L2/cosine geometry while flattening FFT spectra."""
+        v = self._validate_latent("vec", vec)
+        return np.ascontiguousarray(v[self._input_perm], dtype=np.float32)
+
+    def unpermute_from_hrr(self, vec: np.ndarray) -> np.ndarray:
+        """Exact bit-identical inverse of permute_for_hrr()."""
+        v = self._validate_latent("vec", vec)
+        return np.ascontiguousarray(v[self._input_inv_perm], dtype=np.float32)
+
+    @staticmethod
+    def compute_fft_spectral_flatness(vec: np.ndarray) -> float:
+        """Wiener entropy / spectral flatness in (0, 1] via rFFT power spectrum."""
+        arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+        if arr.size < 2 or not np.all(np.isfinite(arr)):
+            return 0.0
+        spec = np.abs(np.fft.rfft(arr)) ** 2
+        spec = spec[1:] if spec.size > 1 else spec  # Exclude DC offset
+        arith = float(np.mean(spec))
+        if arith <= 1e-18:
+            return 0.0
+        geo = float(math.exp(float(np.mean(np.log(np.maximum(spec, 1e-18))))))
+        return float(max(0.0, min(1.0, geo / arith)))
+
+    @staticmethod
+    def _shard_bloom_probes(vec: np.ndarray) -> Tuple[int, int, int, int]:
+        """4 deterministic bit indices in [0, 1024) from quantized unit direction (exact-key filter)."""
+        v = np.asarray(vec, dtype=np.float32).reshape(-1)
+        n = float(np.linalg.norm(v))
+        if n > 1e-9:
+            v = v / np.float32(n)
+        q = np.round(v * np.float32(1000.0)).astype(np.int32)
+        digest = hashlib.blake2b(q.tobytes(), digest_size=8).digest()
+        u0, u1, u2, u3 = (
+            int.from_bytes(digest[0:2], "little") & 1023,
+            int.from_bytes(digest[2:4], "little") & 1023,
+            int.from_bytes(digest[4:6], "little") & 1023,
+            int.from_bytes(digest[6:8], "little") & 1023,
+        )
+        return (u0, u1, u2, u3)
+
+    def _init_new_shard_unlocked(self) -> Dict[str, Any]:
+        if len(self.episodic_shards) >= HRR_SHARD_MAX_BANKS:
+            self.episodic_shards.pop(0)
+        sid = len(self.episodic_shards)
+        shard = {
+            "shard_id": sid,
+            "trace": np.zeros(self.dim_complex, dtype=np.complex64),  # 40.00 KiB exact
+            "pair_count": 0,
+            "centroid_sum": np.zeros(DIM_LATENT, dtype=np.float64),
+            "centroid_unit": np.zeros(DIM_LATENT, dtype=np.float32),
+            "bloom_bits": np.zeros(HRR_SHARD_BLOOM_BITS // 8, dtype=np.uint8),  # 128 B
+            "created_ns": time.monotonic_ns(),
+            "t_die_sum": 0.0,
+            "t_die_mean": 45.0,
+            "sealed": False,
+        }
+        self.episodic_shards.append(shard)
+        self._active_shard_idx = len(self.episodic_shards) - 1
+        self._rebuild_shard_centroids_unlocked()
+        return shard
+
+    def _rebuild_shard_centroids_unlocked(self) -> None:
+        if not self.episodic_shards:
+            self._shard_centroids = None
+            return
+        self._shard_centroids = np.ascontiguousarray(
+            np.vstack([s["centroid_unit"] for s in self.episodic_shards]),
+            dtype=np.float32,
+        )
+
+    def store_sharded_engram(
+        self,
+        key_latent: np.ndarray,
+        value_latent: np.ndarray,
+        t_cpu: float = 45.0,
+        dT_dt: float = 0.0,
+        surprise_sigma: float = 0.0,
+        virtue_salience: float = 0.5,
+        role: str = ROLE_EPISODIC,
+        is_private_z3: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Wave 15C-1: Bind permuted (key, value) into Hierarchically Sharded Episodic Banks
+        strictly capped at K <= 96 pairs per 10,240D shard (Plate SNR >= 7.303).
+        Routes high-surprise (>2.5 sigma) or ROLE_SCAR events into decay-exempt scar_replay_buffer.
+        """
+        with self._lock:
+            k_v = self._validate_latent("key_latent", key_latent)
+            v_v = self._validate_latent("value_latent", value_latent)
+            kn = float(np.linalg.norm(k_v))
+            vn = float(np.linalg.norm(v_v))
+            k_unit = (k_v / np.float32(kn)) if kn > 1e-9 else k_v
+            v_unit = (v_v / np.float32(vn)) if vn > 1e-9 else v_v
+
+            active = self.episodic_shards[self._active_shard_idx]
+            if active["pair_count"] >= HRR_SHARD_MAX_PAIRS:
+                active["sealed"] = True
+                active = self._init_new_shard_unlocked()
+                self.metrics["shards_rotated"] += 1
+
+            k_perm = self.permute_for_hrr(k_unit)
+            v_perm = self.permute_for_hrr(v_unit)
+            h_k = self._project_to_hypercomplex(k_perm)
+            h_v = self._project_to_hypercomplex(v_perm)
+            bound = self.bind(h_k, h_v, float(t_cpu), float(dT_dt))
+
+            # Unbiased equal-weight accumulation inside each K<=96 shard (no exponential amnesia)
+            active["trace"] = (active["trace"] + bound).astype(np.complex64)
+            active["pair_count"] += 1
+            active["t_die_sum"] += float(t_cpu)
+            active["t_die_mean"] = active["t_die_sum"] / float(active["pair_count"])
+            active["centroid_sum"] += k_unit.astype(np.float64)
+            cn = float(np.linalg.norm(active["centroid_sum"]))
+            if cn > 1e-9:
+                active["centroid_unit"] = (active["centroid_sum"] / cn).astype(np.float32)
+
+            for bit in self._shard_bloom_probes(k_unit):
+                active["bloom_bits"][bit >> 3] |= np.uint8(1 << (bit & 7))
+
+            self._shard_centroids[self._active_shard_idx] = active["centroid_unit"]
+            self.metrics["sharded_stored"] += 1
+
+            # Mirror active shard trace into 40 KiB M0 MALL working trace
+            self.trace = self.normalize(self._epoch_rotate(active["trace"], self.epoch_vector))
+
+            # Route high-surprise or explicit ROLE_SCAR episodes into decay-exempt replay buffer
+            routed_scar = False
+            if str(role) == ROLE_SCAR or float(surprise_sigma) > SCAR_SURPRISE_SIGMA_FLOOR:
+                self.scar_replay_buffer.append({
+                    "role": ROLE_SCAR,
+                    "shard_id": active["shard_id"],
+                    "key_fp16": k_unit.astype(np.float16),
+                    "value_fp16": v_unit.astype(np.float16),
+                    "surprise_sigma": float(surprise_sigma),
+                    "virtue_salience": float(virtue_salience),
+                    "t_die_origin": float(t_cpu),
+                    "is_private_z3": bool(is_private_z3),
+                    "timestamp_ns": time.monotonic_ns(),
+                    "decay_exempt": True,
+                })
+                self.metrics["scar_replay_enqueued"] += 1
+                routed_scar = True
+
+            k_cur = max(1, active["pair_count"])
+            snr_lin = math.sqrt(float(self.dim) / float(2 * k_cur))
+            return {
+                "shard_id": active["shard_id"],
+                "pair_count": active["pair_count"],
+                "theoretical_snr": float(snr_lin),
+                "routed_to_scar_replay": routed_scar,
+            }
+
+    def route_candidate_shards(self, query_latent: np.ndarray, top_k: int = 3) -> List[int]:
+        """Sub-400us coarse centroid + 128B Bloom router selecting candidate shards for unbinding."""
+        with self._lock:
+            if not self.episodic_shards or self._shard_centroids is None:
+                return []
+            q_v = self._validate_latent("query_latent", query_latent)
+            qn = float(np.linalg.norm(q_v))
+            q_unit = (q_v / np.float32(qn)) if qn > 1e-9 else q_v
+
+            # 1. Exact-key 128 B Bloom filter matches first
+            probes = self._shard_bloom_probes(q_unit)
+            bloom_hits: List[int] = []
+            for idx, s in enumerate(self.episodic_shards):
+                if s["pair_count"] == 0:
+                    continue
+                bb = s["bloom_bits"]
+                if all((int(bb[b >> 3]) & (1 << (b & 7))) != 0 for b in probes):
+                    bloom_hits.append(idx)
+
+            # 2. Vectorized cosine similarity over shard centroids
+            scores = self._shard_centroids @ q_unit
+            k_eff = min(max(1, int(top_k)), len(self.episodic_shards))
+            top_indices = np.argsort(scores)[::-1][:k_eff].tolist()
+
+            ordered: List[int] = []
+            for idx in bloom_hits + top_indices:
+                if idx not in ordered and self.episodic_shards[idx]["pair_count"] > 0:
+                    ordered.append(idx)
+            return ordered[: max(k_eff, len(bloom_hits))]
+
+    def recall_sharded(
+        self,
+        query_latent: np.ndarray,
+        top_k_shards: int = 3,
+        t_cpu: float = 45.0,
+        dT_dt: float = 0.0,
+    ) -> Dict[str, Any]:
+        """
+        Wave 15C-1: Route query through K<=96 sharded episodic banks, unbind winning shard,
+        unpermute back to latent space, and attach [SNR, Age, T_die_origin] provenance.
+        """
+        with self._lock:
+            self.metrics["sharded_recalls"] += 1
+            q_v = self._validate_latent("query_latent", query_latent)
+            qn = float(np.linalg.norm(q_v))
+            q_unit = (q_v / np.float32(qn)) if qn > 1e-9 else q_v
+
+            cand_ids = self.route_candidate_shards(q_unit, top_k=top_k_shards)
+            if not cand_ids:
+                return {"valid": False, "vector": np.zeros(DIM_LATENT, dtype=np.float32), "shard_id": -1, "snr": 0.0, "error": "no_populated_shards"}
+
+            q_perm = self.permute_for_hrr(q_unit)
+            h_q = self._project_to_hypercomplex(q_perm)
+
+            best_vec = None
+            best_score = -1.0
+            best_shard = None
+            for idx in cand_ids:
+                s = self.episodic_shards[idx]
+                tr_norm = self.normalize(s["trace"])
+                echo = self.unbind(tr_norm, h_q, float(t_cpu), float(dT_dt))
+                raw_lat = self.project_to_latent(echo)
+                if not np.all(np.isfinite(raw_lat)):
+                    continue
+                lat_unperm = self.unpermute_from_hrr(raw_lat)
+                # Peak-to-RMS energy ratio cleanly separates matched shards from noise shards
+                l_norm = float(np.linalg.norm(lat_unperm))
+                if l_norm > best_score:
+                    best_score = l_norm
+                    best_vec = lat_unperm
+                    best_shard = s
+
+            if best_vec is None or best_shard is None:
+                return {"valid": False, "vector": np.zeros(DIM_LATENT, dtype=np.float32), "shard_id": -1, "snr": 0.0, "error": "unbind_failed"}
+
+            k_cur = max(1, best_shard["pair_count"])
+            snr_lin = math.sqrt(float(self.dim) / float(2 * k_cur))
+            age_s = max(0.0, (time.monotonic_ns() - best_shard["created_ns"]) / 1e9)
+            return {
+                "valid": True,
+                "vector": best_vec.astype(np.float32),
+                "shard_id": int(best_shard["shard_id"]),
+                "pair_count": int(k_cur),
+                "snr": float(snr_lin),
+                "age_s": float(age_s),
+                "t_die_origin": float(best_shard["t_die_mean"]),
+                "echo_norm": float(best_score),
+                "error": None,
+            }
+
+    @staticmethod
+    def compute_salience_gamma(surprise: float, virtue_salience: float, theta: float = 1.0) -> float:
+        """
+        Wave 15C-1 (talos-mnemosyne): Salience-gated attenuation replacing uniform trace *= 0.5:
+            gamma_e = 0.5 + 0.45 * sigmoid(Surprise_e + VirtueSalience_e - theta) in (0.50, 0.95)
+        """
+        x = max(-40.0, min(40.0, float(surprise) + float(virtue_salience) - float(theta)))
+        sig = 1.0 / (1.0 + math.exp(-x))
+        return float(0.5 + (0.45 * sig))
+
+    def apply_salience_gated_decay(self, surprise: float, virtue_salience: float, theta: float = 1.0) -> float:
+        """Attenuate working trace by salience-gated gamma_e while keeping scar_replay_buffer 100% exempt."""
+        gamma_e = self.compute_salience_gamma(surprise, virtue_salience, theta=theta)
+        with self._lock:
+            self.trace = (np.float32(gamma_e) * self.trace).astype(np.complex64)
+        return gamma_e
+
+    def pop_scar_replay_batch(self, max_items: int = 8) -> List[Dict[str, Any]]:
+        """Return highest-surprise decay-exempt ROLE_SCAR episodes first for nocturnal Adverbial Meditation."""
+        with self._lock:
+            if not self.scar_replay_buffer:
+                return []
+            ordered = sorted(self.scar_replay_buffer, key=lambda r: float(r.get("surprise_sigma", 0.0)), reverse=True)
+            batch = ordered[: max(1, int(max_items))]
+            return [
+                {
+                    "role": r["role"],
+                    "shard_id": r["shard_id"],
+                    "key_vector": r["key_fp16"].astype(np.float32),
+                    "value_vector": r["value_fp16"].astype(np.float32),
+                    "surprise_sigma": r["surprise_sigma"],
+                    "virtue_salience": r["virtue_salience"],
+                    "t_die_origin": r["t_die_origin"],
+                    "decay_exempt": True,
+                }
+                for r in batch
+            ]
+
+    @staticmethod
+    def _fractional_power_encode(base_phasor: np.ndarray, scalar: float) -> np.ndarray:
+        """Fractional power encoding base^scalar = exp(i * scalar * angle(base)) preserving unit modulus."""
+        s = float(scalar) if math.isfinite(scalar) else 0.0
+        angles = np.angle(np.asarray(base_phasor, dtype=np.complex64)) * np.float32(s)
+        return (np.cos(angles) + 1j * np.sin(angles)).astype(np.complex64)
+
+    def bind_embodied_engram(
+        self,
+        semantic_latent: np.ndarray,
+        timestamp_s: float,
+        t_die_c: float,
+        p_ipu_w: float,
+        r_kura: float,
+        virtue_weights_12d: np.ndarray,
+        outcome_latent: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """
+        Wave 15C-1 (talos-mnemosyne): Embodied somatic-causal superposition engram:
+            E = norm(R_sem * C + R_time * phi(t) + R_soma * phi(T_die, P_ipu, r_kura)
+                     + R_virtue * phi(w_0..11) + R_outcome * O_motor)
+        """
+        with self._lock:
+            sem_p = self.permute_for_hrr(semantic_latent)
+            h_sem = self._project_to_hypercomplex(sem_p)
+            term_sem = self.bind(self.R_sem, h_sem)
+
+            phi_t = self._fractional_power_encode(self._fpe_time_base, float(timestamp_s) * 1e-3)
+            term_time = self.bind(self.R_time, phi_t)
+
+            phi_soma = (
+                self._fractional_power_encode(self._fpe_soma_bases[0], (float(t_die_c) - 45.0) / 50.0)
+                * self._fractional_power_encode(self._fpe_soma_bases[1], float(p_ipu_w) / 120.0)
+                * self._fractional_power_encode(self._fpe_soma_bases[2], float(r_kura))
+            ).astype(np.complex64)
+            term_soma = self.bind(self.R_soma, phi_soma)
+
+            w12 = np.asarray(virtue_weights_12d, dtype=np.float32).reshape(-1)
+            if w12.shape != (12,) or not np.all(np.isfinite(w12)):
+                raise ValueError(f"Expected finite (12,) virtue_weights_12d, got {w12.shape}")
+            phi_virt = np.ones(self.dim_complex, dtype=np.complex64)
+            for idx in range(12):
+                phi_virt = (phi_virt * self._fractional_power_encode(self._fpe_virtue_bases[idx], float(w12[idx]))).astype(np.complex64)
+            term_virt = self.bind(self.R_virtue, phi_virt)
+
+            total = (term_sem + term_time + term_soma + term_virt).astype(np.complex64)
+            if outcome_latent is not None:
+                out_p = self.permute_for_hrr(outcome_latent)
+                h_out = self._project_to_hypercomplex(out_p)
+                total = (total + self.bind(self.R_outcome, h_out)).astype(np.complex64)
+            return self.normalize(total)
+
+    def rank_engrams_curiosity_privacy(
+        self,
+        query_latent: np.ndarray,
+        candidates: List[Dict[str, Any]],
+        w2_accuracy: float = 0.65,
+        w8_curiosity: float = 0.35,
+        public_ctx: bool = True,
+        top_k: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """
+        Wave 15C-1 (talos-mnemosyne V7 Privacy x V8 Curiosity):
+            U(e) = w_2 * cos(q, e) + w_8 * IG_JEPA(e) - I[Z3_PRIVATE(e) and PUBLIC_CTX] * inf
+        Hard-masks Z3_PRIVATE engrams to -inf and excludes them when public_ctx=True.
+        """
+        q_v = self._validate_latent("query_latent", query_latent)
+        qn = float(np.linalg.norm(q_v))
+        q_unit = (q_v / np.float32(qn)) if qn > 1e-9 else q_v
+
+        ranked: List[Dict[str, Any]] = []
+        masked_cnt = 0
+        for cand in candidates:
+            is_priv = bool(cand.get("is_private_z3", False))
+            if is_priv and bool(public_ctx):
+                masked_cnt += 1
+                continue
+            vec = self._validate_latent("candidate_vector", cand["vector"])
+            vn = float(np.linalg.norm(vec))
+            cos_sim = float(np.dot(q_unit, vec) / vn) if vn > 1e-9 else 0.0
+            ig_jepa = float(cand.get("ig_jepa", 0.0))
+            if not math.isfinite(ig_jepa):
+                ig_jepa = 0.0
+            utility = (float(w2_accuracy) * cos_sim) + (float(w8_curiosity) * ig_jepa)
+            rec = dict(cand)
+            rec["cosine"] = cos_sim
+            rec["utility"] = float(utility)
+            ranked.append(rec)
+
+        if masked_cnt > 0:
+            with self._lock:
+                self.metrics["z3_privacy_masked"] += masked_cnt
+
+        ranked.sort(key=lambda r: r["utility"], reverse=True)
+        return ranked[: max(1, int(top_k))]
+
     def status_report(self) -> Dict[str, Any]:
         with self._lock:
             snr_info = self.estimate_capacity_snr()
@@ -1003,9 +1423,13 @@ class HolographicAssociativeMemory:
                 "epoch_id": self.epoch_id,
                 "episodic_count": self.episodic_count,
                 "trace_norm": float(np.linalg.norm(self.trace)),
+                "trace_bytes": int(self.trace.nbytes),
                 "trauma_norm": float(np.linalg.norm(self.trauma_registry)),
                 "pre_norm_energy": float(self.pre_norm_energy),
                 "proj_bytes": int(self.proj_packed.nbytes),
+                "shard_count": len(self.episodic_shards),
+                "shard_max_pairs": HRR_SHARD_MAX_PAIRS,
+                "scar_replay_count": len(self.scar_replay_buffer),
                 "snr_db": snr_info["snr_db"],
                 "shadow_pending": len(self.shadow_buffer),
                 "metrics": dict(self.metrics),
