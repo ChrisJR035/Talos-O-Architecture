@@ -1,3 +1,4 @@
+import errno
 """
 Talos-O Autonomic Reflex Watchdog (SpriteKerberos) — Phase 9 / Wave 11.
 - Single canonical run() loop (shadowed stub eliminated)
@@ -37,6 +38,7 @@ from governance.cerberus_hardware import (
 )
 from telemetry_schema import (
     BiophysicalState,
+    NpuBrainstemOverlay,
     emit_structured_log as emit_log,
     read_biophysical_state_safe,
 )
@@ -95,10 +97,77 @@ def read_biophysical_state_seqlock(shm_buf) -> Optional[BiophysicalState]:
     return state
 
 
+SCHED_DEADLINE_CBS_WAVE15A2 = True
+_SCHED_DEADLINE = 6
+_SCHED_FLAG_RESET_ON_FORK = 0x01
+_SYS_SCHED_SETATTR_X86_64 = 314
+
+# Q-17 Strictly Non-Overlapping Nested Schmitt Bands across the 5 thermal loops
+NESTED_SCHMITT_BANDS = {
+    "contemplative": (81.0, 76.0),
+    "cerberus_ceil": 83.0,
+    "plasticity_lock": (89.0, 84.0),
+    "heat_shock": (90.0, 84.0),
+    "silicon_limit": 95.0,
+}
+
+
+class _SchedAttr(ctypes.Structure):
+    """Linux x86_64 struct sched_attr (56 bytes exact) for SCHED_DEADLINE CBS (Q-12)."""
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("sched_policy", ctypes.c_uint32),
+        ("sched_flags", ctypes.c_uint64),
+        ("sched_nice", ctypes.c_int32),
+        ("sched_priority", ctypes.c_uint32),
+        ("sched_runtime", ctypes.c_uint64),
+        ("sched_deadline", ctypes.c_uint64),
+        ("sched_period", ctypes.c_uint64),
+        ("sched_util_min", ctypes.c_uint32),
+        ("sched_util_max", ctypes.c_uint32),
+    ]
+
+
+def _set_sched_deadline_cbs(
+    runtime_ns: int = 1_500_000,
+    deadline_ns: int = 5_000_000,
+    period_ns: int = 100_000_000,
+) -> Tuple[bool, int]:
+    """
+    Q-12: Elevate current watchdog thread (tid=0) to bounded SCHED_DEADLINE CBS
+    (1.5 ms runtime / 5 ms deadline / 100 ms period = 1.5% max RT share, RESET_ON_FORK)
+    so Cerberus guarantees <150 us wakeup without starving sched_ext workers.
+    """
+    if not (0 < runtime_ns <= deadline_ns <= period_ns):
+        return False, errno.EINVAL
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    attr = _SchedAttr(
+        size=ctypes.sizeof(_SchedAttr),
+        sched_policy=_SCHED_DEADLINE,
+        sched_flags=_SCHED_FLAG_RESET_ON_FORK,
+        sched_nice=0,
+        sched_priority=0,
+        sched_runtime=int(runtime_ns),
+        sched_deadline=int(deadline_ns),
+        sched_period=int(period_ns),
+        sched_util_min=0,
+        sched_util_max=0,
+    )
+    rc = libc.syscall(
+        ctypes.c_long(_SYS_SCHED_SETATTR_X86_64),
+        ctypes.c_int(0),
+        ctypes.byref(attr),
+        ctypes.c_uint(0),
+    )
+    if rc == 0:
+        return True, 0
+    return False, ctypes.get_errno()
+
+
 class ThermodynamicGovernor:
     """
-    2-State RC Model Predictive Thermal Governor (die + heatsink thermal mass — A02xV03).
-    Handles irregular timesteps cleanly without discarding dT/dt (A08xV01).
+    Wave 15A-2 (Q-11, Q-17): 2-State RC Smith Predictor + Hanus (1987) Conditioned
+    Back-Calculation Anti-Windup + Strictly Non-Overlapping Nested Schmitt Bands.
     """
 
     def __init__(self, target_temp: float = TEMP_CPU_TARGET, max_epp: float = 255.0, sample_rate: float = 0.1):
@@ -115,10 +184,124 @@ class ThermodynamicGovernor:
 
         self.last_derivative = 0.0
         self.t_sink_est = 35.0
+        self.dT_sink_dt = 0.0
         self.scheduler_stall_count = 0
         self.chassis_state = "NOMINAL"
         self.tau_forecast = 3.0
         self.tactile_spam_integrator = 0.0
+
+        # Q-11 Discrete 2-State RC Smith Predictor (tau_d = 0.20 s -> 2 ticks @ 10 Hz)
+        self.c_core = 15.0
+        self.c_shell = 150.0
+        self.r_cs = 0.10
+        self.r_sa = 0.50
+        self.t_ambient = 21.0
+        self._smith_t_core = 45.0
+        self._smith_t_shell = 35.0
+        self._smith_delay_ring = collections.deque([45.0, 45.0], maxlen=2)
+        self.last_smith_temp = 45.0
+
+        # Q-17 Hanus Conditioned Back-Calculation Anti-Windup (EPP + Power Cap)
+        self.kp_epp = 12.0
+        self.ki_epp = 3.0
+        self.kt_epp = 6.0
+        self._epp_int = 0.0
+        self.kp_pwr = 24.2
+        self.ki_pwr = 21.6
+        self.kt_pwr = 30.0
+        self._pwr_int = 0.0
+
+        # Q-17 Strictly Non-Overlapping Nested Schmitt Latches
+        self.schmitt_band = "NOMINAL"
+        self._latched_contemplative = False
+        self._latched_plasticity = False
+        self._latched_heat_shock = False
+
+    def reset_hanus_power_controller(self, init_power_w: float = 10.0) -> None:
+        self._pwr_int = float(init_power_w) / max(1e-6, self.ki_pwr)
+
+    def step_hanus_power_cap(
+        self,
+        t_meas: float,
+        t_setpoint: float,
+        demand_power_w: float,
+        dt: float = 0.1,
+        p_min_w: float = 10.0,
+        p_max_w: float = 120.0,
+        enable_anti_windup: bool = True,
+    ) -> Tuple[float, float]:
+        """
+        Q-17 Hanus (1987) Conditioned Back-Calculation Anti-Windup power-cap law:
+            e = T_sp - T_meas
+            u_raw = Kp * e + Ki * e_int
+            u_act = min(P_demand, clip(u_raw, P_min, P_max))
+            e_int += (e + (Kt / Ki) * (u_act - u_raw)) * dt
+        """
+        dt_s = max(0.005, min(1.0, float(dt)))
+        e = float(t_setpoint) - float(t_meas)
+        u_raw = (self.kp_pwr * e) + (self.ki_pwr * self._pwr_int)
+        u_cap = max(float(p_min_w), min(float(p_max_w), u_raw))
+        u_act = min(float(demand_power_w), u_cap)
+        if enable_anti_windup:
+            aw_gain = (self.kt_pwr * dt_s) / (1.0 + (self.kt_pwr * dt_s))
+            self._pwr_int += (e * dt_s) + (aw_gain * ((u_act - u_raw) / max(1e-6, self.ki_pwr)))
+        else:
+            self._pwr_int += e * dt_s
+        return float(u_cap), float(u_act)
+
+    def predict_smith_temp(self, t_meas: float, pkg_power_w: float, dt: float) -> float:
+        """Q-11 Discrete 2-state RC Smith Predictor canceling SMU transport lag tau_d."""
+        dt_s = max(0.01, min(1.0, float(dt)))
+        p_w = max(0.0, float(pkg_power_w))
+        if not self._smith_delay_ring:
+            self._smith_t_core = float(t_meas)
+            self._smith_t_shell = float(self.t_sink_est)
+            self._smith_delay_ring.extend([float(t_meas), float(t_meas)])
+        q_cs = (self._smith_t_core - self._smith_t_shell) / self.r_cs
+        q_sa = (self._smith_t_shell - self.t_ambient) / self.r_sa
+        self._smith_t_core += ((p_w - q_cs) / self.c_core) * dt_s
+        self._smith_t_shell += ((q_cs - q_sa) / self.c_shell) * dt_s
+        t_delayed = self._smith_delay_ring[0]
+        self._smith_delay_ring.append(self._smith_t_core)
+        # Re-anchor slow model drift gently to measured plant
+        self._smith_t_core += 0.05 * (float(t_meas) - t_delayed)
+        t_smith = float(t_meas) + (self._smith_t_core - t_delayed)
+        self.last_smith_temp = max(float(t_meas) - 5.0, min(105.0, t_smith))
+        return self.last_smith_temp
+
+    def evaluate_nested_schmitt_band(self, t_core: float, dT_shell_dt: Optional[float] = None) -> str:
+        """Q-17 Strictly Non-Overlapping Nested Schmitt Bands (81/76, 83, 89/84, 90/84+cooling, 95C)."""
+        tc = float(t_core)
+        sh_dt = float(self.dT_sink_dt if dT_shell_dt is None else dT_shell_dt)
+
+        if tc >= NESTED_SCHMITT_BANDS["contemplative"][0]:
+            self._latched_contemplative = True
+        elif tc <= NESTED_SCHMITT_BANDS["contemplative"][1]:
+            self._latched_contemplative = False
+
+        if tc >= NESTED_SCHMITT_BANDS["plasticity_lock"][0]:
+            self._latched_plasticity = True
+        elif tc <= NESTED_SCHMITT_BANDS["plasticity_lock"][1]:
+            self._latched_plasticity = False
+
+        if tc >= NESTED_SCHMITT_BANDS["heat_shock"][0]:
+            self._latched_heat_shock = True
+        elif tc <= NESTED_SCHMITT_BANDS["heat_shock"][1] and sh_dt < 0.0:
+            self._latched_heat_shock = False
+
+        if tc >= NESTED_SCHMITT_BANDS["silicon_limit"]:
+            self.schmitt_band = "SILICON_LIMIT"
+        elif self._latched_heat_shock:
+            self.schmitt_band = "HEAT_SHOCK_QUIESCENCE"
+        elif self._latched_plasticity:
+            self.schmitt_band = "PLASTICITY_LOCK"
+        elif tc >= NESTED_SCHMITT_BANDS["cerberus_ceil"]:
+            self.schmitt_band = "CERBERUS_CEIL"
+        elif self._latched_contemplative:
+            self.schmitt_band = "CONTEMPLATIVE"
+        else:
+            self.schmitt_band = "NOMINAL"
+        return self.schmitt_band
 
     def authorize_crucible_ignition(self, current_temp: float, current_power: float, power_limit: float = 120.0) -> bool:
         t_projected = current_temp + (self.last_derivative * self.tau_forecast)
@@ -139,7 +322,6 @@ class ThermodynamicGovernor:
 
         thermal_pressure = current_temp - self.target
 
-        # Continuous-time normalized derivative (never erases dT/dt on OS stall — A08xV01)
         if abs(dt - self.sample_rate) > 0.08:
             self.scheduler_stall_count += 1
         else:
@@ -150,19 +332,32 @@ class ThermodynamicGovernor:
         self.last_derivative = (alpha_v * raw_derivative) + ((1.0 - alpha_v) * self.last_derivative)
         self.last_error = thermal_pressure
 
-        # 2-state RC heatsink observer (C_sink ~ 140 J/K, tau_sink ~ 30 s — A02xV03)
+        # 2-state RC heatsink observer + dT_sink_dt
         alpha_sink = 1.0 - math.exp(-dt / 30.0)
+        prev_sink = self.t_sink_est
         self.t_sink_est += alpha_sink * (current_temp - self.t_sink_est)
-        t_projected = current_temp + max(0.0, self.last_derivative) * self.tau_forecast
+        self.dT_sink_dt = (self.t_sink_est - prev_sink) / dt
 
-        # Bounded asymmetric free energy (thermal + kinetic + heatsink soak)
+        # Q-11 Smith-predicted delay-free temperature + Q-17 Nested Schmitt classification
+        t_smith = self.predict_smith_temp(current_temp, package_power_w, dt)
+        t_projected = max(current_temp, t_smith) + max(0.0, self.last_derivative) * self.tau_forecast
+        band = self.evaluate_nested_schmitt_band(current_temp, self.dT_sink_dt)
+
+        # Q-17 Hanus Conditioned Back-Calculation Anti-Windup on continuous numeric EPP [32, 255]
+        e_epp = t_smith - self.target
+        u_raw_epp = 64.0 + (self.kp_epp * e_epp) + (self.ki_epp * self._epp_int) + (15.0 * max(0.0, self.last_derivative))
+        u_act_epp = max(32.0, min(self.max_epp, u_raw_epp))
+        aw_epp = (self.kt_epp * dt) / (1.0 + (self.kt_epp * dt))
+        self._epp_int += (e_epp * dt) + (aw_epp * ((u_act_epp - u_raw_epp) / max(1e-6, self.ki_epp)))
+        self.error_sum = self._epp_int
+
         variance = 100.0
         thermal_surprise = ((current_temp - self.target) ** 2) / (2.0 * variance) if current_temp > self.target else 0.0
         kinetic_surprise = (self.last_derivative ** 2) / 50.0 if self.last_derivative > 0.0 else 0.0
         soak_surprise = max(0.0, (self.t_sink_est - 62.0) / 10.0)
         free_energy = thermal_surprise + kinetic_surprise + soak_surprise
 
-        if free_energy > 4.5 or current_temp >= 90.0 or t_projected >= 92.0:
+        if band in ("HEAT_SHOCK_QUIESCENCE", "SILICON_LIMIT") or free_energy > 4.5 or t_projected >= 92.0:
             self.chassis_state = "EXTREME"
             self.min_epp_floor = 128.0
             self.last_epp_output = 255.0
@@ -172,21 +367,21 @@ class ThermodynamicGovernor:
                     daemon_pid = int(Path(pid_path).read_text(encoding="utf-8").strip())
                     if daemon_pid > 0:
                         os.kill(daemon_pid, signal.SIGRTMIN)
-                        emit_log("CRITICAL", "THERMODYNAMIC_GOVERNOR", "Thermal horizon breached; fired SIGRTMIN", pid=daemon_pid, t_cpu=current_temp)
+                        emit_log("CRITICAL", "THERMODYNAMIC_GOVERNOR", "Thermal horizon breached; fired SIGRTMIN", pid=daemon_pid, t_cpu=current_temp, band=band)
             except Exception as exc:
                 emit_log("ERROR", "THERMODYNAMIC_GOVERNOR", "Failed to dispatch SIGRTMIN", error=str(exc))
-        elif free_energy > 1.5 or t_projected >= 78.0:
+        elif band in ("PLASTICITY_LOCK", "CERBERUS_CEIL", "CONTEMPLATIVE") or free_energy > 1.5 or t_projected >= 78.0:
             self.chassis_state = "THROTTLE"
             self.min_epp_floor = 64.0
-            self.last_epp_output = max(128.0, min(200.0, 128.0 + (free_energy * 20.0)))
-        elif free_energy < 0.2 and current_temp < 60.0:
+            self.last_epp_output = max(128.0, min(255.0, u_act_epp))
+        elif free_energy < 0.2 and current_temp < 60.0 and band == "NOMINAL":
             self.chassis_state = "FAST_COLD"
             self.min_epp_floor = 32.0
-            self.last_epp_output = 32.0
+            self.last_epp_output = max(32.0, min(64.0, u_act_epp))
         else:
             self.chassis_state = "NOMINAL"
             self.min_epp_floor = 64.0
-            self.last_epp_output = 64.0
+            self.last_epp_output = max(64.0, min(160.0, u_act_epp))
 
         if actuator_success and loop_dt < 0.25:
             self.tactile_spam_integrator = min(50.0, self.tactile_spam_integrator + 1.0)
@@ -346,8 +541,8 @@ class SpriteKerberos(threading.Thread):
                 self.engine.defcon_state = self.defcon_state
                 if hasattr(self.engine, "body") and self.engine.body is not None:
                     self.engine.body.defcon_state = self.defcon_state
-            except Exception:
-                pass
+            except Exception as exc:
+                emit_log("WARNING", "CERBERUS", "Failed propagating DEFCON state to engine", defcon=self.defcon_state, error=str(exc))
 
     def _ping_systemd_watchdog(self) -> None:
         """Health-gated WATCHDOG=1 keepalive (withheld on SENSOR_BLIND / EMERGENCY — A10xV10)."""
@@ -360,8 +555,8 @@ class SpriteKerberos(threading.Thread):
             addr = ("\0" + notify_socket[1:]) if notify_socket.startswith("@") else notify_socket
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
                 sock.sendto(b"WATCHDOG=1", addr)
-        except OSError:
-            pass
+        except OSError as exc:
+            emit_log("WARNING", "CERBERUS", "Systemd watchdog datagram ping failed", error=str(exc))
 
     def _publish_advisory(self, payload: dict, level: str = "WARNING") -> bool:
         if self.event_bus is not None and hasattr(self.event_bus, "publish"):
@@ -381,13 +576,14 @@ class SpriteKerberos(threading.Thread):
             try:
                 os.sched_setaffinity(0, ccd1_cores)
                 emit_log("INFO", "CERBERUS", "Watchdog isolated to Zen 5 CCD1 primary cores", cores=sorted(ccd1_cores))
-            except (PermissionError, AttributeError, OSError):
-                pass
-            try:
-                os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(99))
-                emit_log("INFO", "CERBERUS", "Watchdog elevated to SCHED_FIFO(99)")
-            except (PermissionError, AttributeError, OSError):
-                emit_log("INFO", "CERBERUS", "Running unprivileged (SCHED_FIFO delegated to talos-npu-brainstem)")
+            except (PermissionError, AttributeError, OSError) as exc:
+                emit_log("WARNING", "CERBERUS", "CCD1 affinity pinning skipped", error=str(exc))
+
+            cbs_ok, cbs_err = _set_sched_deadline_cbs(1_500_000, 5_000_000, 100_000_000)
+            if cbs_ok:
+                emit_log("INFO", "CERBERUS", "Watchdog elevated to SCHED_DEADLINE CBS (1.5ms/5ms/100ms, 1.5% cap)")
+            else:
+                emit_log("INFO", "CERBERUS", "Running unprivileged (SCHED_DEADLINE CBS delegated to talos-npu-brainstem)", errno=cbs_err)
 
             emit_log("INFO", "CERBERUS", "Autonomic Watchdog active", t_target_c=self.pid.target)
             last_loop_time = time.monotonic()
@@ -416,8 +612,9 @@ class SpriteKerberos(threading.Thread):
                         current_r = float(snap_shm.kuramoto_r)
                         current_sat = float(snap_shm.satisfaction)
                         live_certx_drift = float(snap_shm.certx_drift_d)
-                        npu_brake_vote = int(snap_shm.npu_ext.npu_brake_vote)
-                        npu_thermal_token = int(snap_shm.npu_ext.npu_thermal_token)
+                        _ov = NpuBrainstemOverlay.from_buffer_copy(snap_shm._tail)
+                        npu_brake_vote = int(_ov.npu_brake_vote)
+                        npu_thermal_token = int(_ov.npu_thermal_token)
                     else:
                         self.consecutive_torn_reads += 1
                         if self.consecutive_torn_reads in (1, 10, 50):
@@ -446,8 +643,8 @@ class SpriteKerberos(threading.Thread):
                 if snapshot.virtue_weights is not None and self.engine is not None and hasattr(self.engine, "conscience"):
                     try:
                         self.engine.conscience.external_virtue_weights = snapshot.virtue_weights
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        emit_log("WARNING", "CERBERUS", "Failed forwarding 12D virtue_weights to conscience", error=str(exc))
 
                 # 3. Validate hardware state & propagate DEFCON 1..5 (Matrix A10xV05)
                 defcon = snapshot.defcon_level

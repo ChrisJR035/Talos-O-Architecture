@@ -40,8 +40,9 @@ except ImportError:
         try:
             sys.stderr.write(json.dumps(record, default=str, separators=(",", ":"), allow_nan=False) + "\n")
             sys.stderr.flush()
-        except Exception:
-            pass
+        except Exception as _log_exc:
+            emit_log._write_errors = getattr(emit_log, "_write_errors", 0) + 1
+            emit_log._last_error = str(_log_exc)
 
 
 class SystemState(Enum):
@@ -163,8 +164,8 @@ def discover_zen5_ccd_topology() -> Dict[str, List[int]]:
                 cl = tuple(sorted(_parse_cpu_list(Path(l3_path).read_text(encoding="utf-8"))))
                 if cl:
                     l3_clusters[cl] = list(cl)
-            except OSError:
-                pass
+            except OSError as exc:
+                emit_log("WARNING", "CERBERUS_HW", "Skipped unreadable L3 cache topology node", path=l3_path, error=str(exc))
 
     ordered = sorted(l3_clusters.values(), key=lambda c: c[0])
     if len(ordered) >= 2:
@@ -387,6 +388,17 @@ class BioIOS:
         self.capability_manifest = self._build_capability_manifest()
         emit_log("INFO", "HARDWARE_CAPABILITY_MANIFEST", "BioIOS deterministic topology resolved", manifest=self.capability_manifest)
 
+    def _record_fault(self, fault_key: str, exc: Exception, level: str = "WARNING") -> None:
+        """Rate-limited White-Box fault counter registry (Axiom 6 / A08xV05)."""
+        counts = getattr(self, "_fault_counts", None)
+        if counts is None:
+            counts = {}
+            self._fault_counts = counts
+        cnt = counts.get(fault_key, 0) + 1
+        counts[fault_key] = cnt
+        if cnt in (1, 10, 100) or (cnt % 500 == 0):
+            emit_log(level, "CERBERUS_HW", f"Hardware fault recorded: {fault_key}", fault_key=fault_key, count=cnt, error=str(exc))
+
     def _read_text_file(self, path: str) -> str:
         with open(path, "rb") as f:
             return f.read().decode("utf-8", errors="ignore").strip()
@@ -491,15 +503,15 @@ class BioIOS:
         if self.cpu_freq_paths:
             try:
                 self.original_max_freq = self._read_text_file(self.cpu_freq_paths[0])
-            except OSError:
-                pass
+            except OSError as exc:
+                self._record_fault("read_original_max_freq", exc)
 
         for path in self.cpu_freq_paths:
             try:
                 fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
                 self.cpu_freq_fds.append(fd)
-            except OSError:
-                pass
+            except OSError as exc:
+                self._record_fault("open_cpu_freq_fd", exc, level="INFO")
         self.hard_power_limit_available = bool(self.cpu_freq_fds)
 
         self.epp_paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"))
@@ -510,13 +522,13 @@ class BioIOS:
                 try:
                     with open(gov_path, "w", encoding="utf-8") as gf:
                         gf.write("powersave\n")
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._record_fault("write_scaling_governor", exc, level="INFO")
             try:
                 fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
                 self.epp_fds.append({"fd": fd, "path": path, "rdwr": True})
-            except OSError:
-                pass
+            except OSError as exc:
+                self._record_fault("open_epp_fd", exc, level="INFO")
 
         if is_root:
             try:
@@ -621,8 +633,8 @@ class BioIOS:
                             limit = max(limit, val)
                         else:
                             used += val
-        except OSError:
-            pass
+        except OSError as exc:
+            self._record_fault("read_dmem_cgroup", exc, level="INFO")
         if used == 0 and self.drm_card_path:
             try:
                 u_p = os.path.join(self.drm_card_path, "mem_info_gtt_used")
@@ -631,8 +643,8 @@ class BioIOS:
                     used = int(self._read_text_file(u_p))
                 if os.path.exists(t_p) and limit == 0:
                     limit = int(self._read_text_file(t_p))
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                self._record_fault("read_drm_vram_fallback", exc)
         return used, limit
 
     def _read_sensor_float(self, sensor: SensorDescriptor, scale: float = 1.0) -> float:
@@ -657,8 +669,8 @@ class BioIOS:
                 val = self._read_text_file(os.path.join(d, "energy_uj"))
                 if val:
                     total += float(val)
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                self._record_fault("read_rapl_energy_uj", exc, level="INFO")
         return total
 
     def read_sensor_snapshot(self) -> dict:
@@ -687,8 +699,8 @@ class BioIOS:
                         raw_data["package_power_w"] = w
                         self._last_wattage = w
                         power_ok = True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._record_fault("read_package_power_w", exc)
 
             if not power_ok and gm.get("valid") and gm.get("socket_power_w", 0.0) > 0.0:
                 w = float(gm["socket_power_w"])
@@ -759,8 +771,8 @@ class BioIOS:
                     v *= 0.001
                 if 5.0 < v < 115.0:
                     measured_chassis = v
-            except Exception:
-                pass
+            except Exception as exc:
+                self._record_fault("read_chassis_temp", exc)
 
         if measured_chassis is not None:
             self.simulated_t_mem = measured_chassis
@@ -880,14 +892,24 @@ class BioIOS:
         if qnvm_hard_brake:
             return SystemState.HARD_BRAKE_ACTIVE
 
+        # Wave 15A-2 (Q-17): Matched 5.0C Schmitt hysteresis latch eliminates boundary chattering
+        SCHMITT_HYSTERESIS_WAVE15A2 = True
         proactive_throttle_c = float(HARDWARE_PROFILE.get("cpu_soft_throttle_c", 75.0))
+        release_throttle_c = proactive_throttle_c - 5.0
+        was_throttled = bool(getattr(self, "_schmitt_throttle_latched", False))
+        mem_soft = float(HARDWARE_PROFILE["memory_soft_cap_c"])
+
         if (
             raw_t_cpu >= proactive_throttle_c
             or projected_t_cpu >= proactive_throttle_c
-            or simulated_t_mem >= float(HARDWARE_PROFILE["memory_soft_cap_c"])
+            or simulated_t_mem >= mem_soft
             or certx_drift > 1.125
         ):
+            self._schmitt_throttle_latched = True
             return SystemState.THERMAL_THROTTLE
+        if was_throttled and (raw_t_cpu > release_throttle_c or simulated_t_mem > (mem_soft - 5.0)):
+            return SystemState.THERMAL_THROTTLE
+        self._schmitt_throttle_latched = False
         return SystemState.NORMAL
 
     def apply_control_action(self, target_state: SystemState, thermal_state: dict) -> None:
@@ -895,13 +917,20 @@ class BioIOS:
         simulated_t_mem = float(thermal_state["simulated_t_mem"])
         certx_drift = float(thermal_state["certx_drift"])
 
-        # Guarded endocrine coupling (cures AttributeError when engine is None — Matrix A06xV05)
-        if raw_t_cpu > 85.0 or target_state == SystemState.EMERGENCY:
-            eng = self.engine
-            if eng is not None and hasattr(eng, "conscience") and hasattr(eng.conscience, "endocrine"):
-                eng.conscience.endocrine.N_t[3] = 1.0  # Cortisol
-                eng.conscience.endocrine.N_t[8] = 0.0  # Orexin
+        # Guarded No-GIL lock-safe endocrine coupling + smooth sigmoid Orexin recovery (A10xV09)
+        eng = self.engine
+        if eng is not None and hasattr(eng, "conscience") and hasattr(eng.conscience, "endocrine"):
+            endo = eng.conscience.endocrine
+            if raw_t_cpu > 85.0 or target_state == SystemState.EMERGENCY:
+                with endo.lock:
+                    endo.N_t[3] = 1.0  # Cortisol
+                    endo.N_t[8] = 0.0  # Orexin
                 emit_log("CRITICAL", "CERBERUS", "Cortisol override engaged (>85C)", t_cpu=raw_t_cpu)
+            elif raw_t_cpu <= 75.0:
+                # Smooth sigmoid allostatic Orexin recovery across 75C -> 65C
+                rec_orexin = 1.0 / (1.0 + math.exp(0.45 * (raw_t_cpu - 70.0)))
+                with endo.lock:
+                    endo.N_t[8] = max(float(endo.N_t[8]), float(rec_orexin))
 
         if target_state == SystemState.EMERGENCY:
             self.system_state = SystemState.EMERGENCY
@@ -1096,26 +1125,26 @@ class BioIOS:
             for item in self.epp_fds:
                 try:
                     os.close(item["fd"] if isinstance(item, dict) else item)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._record_fault("close_epp_fd", exc)
             self.epp_fds.clear()
             for fd in self.cpu_freq_fds:
                 try:
                     os.close(fd)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._record_fault("close_cpu_freq_fd", exc)
             self.cpu_freq_fds.clear()
             if self.sysrq_fd is not None:
                 try:
                     os.close(self.sysrq_fd)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._record_fault("close_sysrq_fd", exc)
                 self.sysrq_fd = None
             if self._gpu_metrics_fd is not None:
                 try:
                     os.close(self._gpu_metrics_fd)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._record_fault("close_gpu_metrics_fd", exc)
                 self._gpu_metrics_fd = None
 
     def apply_epp_state(self, epp_val_0_to_255: float) -> List[ActuatorResult]:
@@ -1163,8 +1192,8 @@ class BioIOS:
                     os.lseek(fd, 0, os.SEEK_SET)
                     if os.write(fd, target_bytes) == len(target_bytes):
                         ok_cnt += 1
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._record_fault("write_cpu_freq_brake", exc)
 
             if ok_cnt == len(self.cpu_freq_fds):
                 return [ActuatorResult("FREQ_CLAMP", target_freq, target_freq, True, ActuationOutcome.APPLIED)]
