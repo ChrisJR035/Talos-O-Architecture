@@ -495,3 +495,153 @@ class HRRCleanup:
         cleaned, entropy = self.forward_tuple(compressed_trace, t_cpu=t_cpu, dT_dt=dT_dt)
         # Return the cleaned vector and entropy — caller (dream_weaver) owns the write-back and up-projection
         return cleaned, entropy
+
+    @staticmethod
+    def compute_adaptive_noise_ceiling(
+        k_pairs: int,
+        codebook_size: int,
+        hyper_dim: int = 10240,
+    ) -> float:
+        """
+        Wave 15C-2 (talos-mnemosyne Stage 1 Hallucination Firewall):
+            tau_noise(K, M, D) = sqrt(4 * K * ln(M) / D)
+        Yields ~0.5877 (~0.59) at K=96, M=10,000, D=10,240.
+        """
+        k_eff = max(1, int(k_pairs))
+        m_eff = max(2, int(codebook_size))
+        d_eff = max(1, int(hyper_dim))
+        return float(math.sqrt((4.0 * float(k_eff) * math.log(float(m_eff))) / float(d_eff)))
+
+    def firewall_recall(
+        self,
+        recalled_vector: np.ndarray,
+        k_pairs: int = 96,
+        codebook_size: int = None,
+        hyper_dim: int = 10240,
+        snr: float = 7.30,
+        age_s: float = 0.0,
+        t_die_origin: float = 45.0,
+        max_hopfield_steps: int = 5,
+        max_entropy_bits: float = 0.35,
+        beta_hopfield: float = None,
+        context_text: str = "",
+    ) -> dict:
+        """
+        Wave 15C-2 (talos-mnemosyne): 3-Stage Associative Hallucination Firewall before Jamba2-Mini context:
+        - Stage 1: Reject vectors whose max codebook cosine falls below tau_noise(K, M, D).
+        - Stage 2: Require Modern Hopfield basin convergence in <= 5 steps with entropy < 0.35 bits.
+        - Stage 3: Prepend canonical [SNR, Age, T_die_origin] provenance confidence metadata.
+        """
+        with self._lock:
+            self.metrics.setdefault("firewall_calls", 0)
+            self.metrics.setdefault("firewall_passed", 0)
+            self.metrics.setdefault("firewall_stage1_rejects", 0)
+            self.metrics.setdefault("firewall_stage2_rejects", 0)
+            self.metrics["firewall_calls"] += 1
+
+            q = self._validate_single_vector("recalled_vector", recalled_vector).astype(np.float64)
+            q_norm = float(np.linalg.norm(q))
+            m_eff = int(codebook_size) if codebook_size is not None else int(self.codebook.shape[0])
+            tau_noise = self.compute_adaptive_noise_ceiling(k_pairs, m_eff, hyper_dim)
+
+            if q_norm <= 1e-9:
+                self.metrics["firewall_stage1_rejects"] += 1
+                return {
+                    "valid": False,
+                    "stage_failed": "STAGE1_ZERO_VECTOR",
+                    "vector": np.zeros(self.dim, dtype=np.float32),
+                    "peak_cos": 0.0,
+                    "tau_noise": tau_noise,
+                    "hopfield_steps": 0,
+                    "entropy_bits": float("inf"),
+                    "provenance_prefix": "",
+                    "annotated_context": "",
+                    "error": "Zero-norm recalled vector rejected by Stage 1 firewall.",
+                }
+
+            q_unit = q / q_norm
+            cb = np.asarray(self.codebook, dtype=np.float64)
+            cb_norms = np.maximum(np.linalg.norm(cb, axis=1, keepdims=True), 1e-9)
+            cb_unit = cb / cb_norms
+
+            sims = cb_unit @ q_unit
+            top1_idx = int(np.argmax(sims))
+            peak_cos = float(sims[top1_idx])
+
+            # Stage 1: Adaptive Noise Ceiling Gate
+            if (not math.isfinite(peak_cos)) or peak_cos < tau_noise:
+                self.metrics["firewall_stage1_rejects"] += 1
+                return {
+                    "valid": False,
+                    "stage_failed": "STAGE1_NOISE_CEILING",
+                    "vector": np.zeros(self.dim, dtype=np.float32),
+                    "top1_idx": top1_idx,
+                    "peak_cos": peak_cos,
+                    "tau_noise": tau_noise,
+                    "hopfield_steps": 0,
+                    "entropy_bits": float("inf"),
+                    "provenance_prefix": "",
+                    "annotated_context": "",
+                    "error": f"Stage 1 Firewall: peak_cos={peak_cos:.4f} < tau_noise={tau_noise:.4f}",
+                }
+
+            # Stage 2: Modern Hopfield Basin Convergence (<= 5 steps, entropy < 0.35 bits)
+            beta_eff = float(beta_hopfield) if beta_hopfield is not None else max(20.0, 1.0 / max(1e-3, float(self.base_temperature)))
+            h = q_unit.copy()
+            converged = False
+            steps_used = 0
+            h_bits = float("inf")
+            final_idx = top1_idx
+
+            for step_i in range(1, max(1, int(max_hopfield_steps)) + 1):
+                steps_used = step_i
+                logits = beta_eff * (cb_unit @ h)
+                logits -= float(np.max(logits))
+                weights = np.exp(logits)
+                w_sum = float(np.sum(weights))
+                p = weights / max(w_sum, 1e-300)
+                h_bits = float(-np.sum(p * np.log2(np.maximum(p, 1e-300))))
+                h_next = p @ cb_unit
+                hn = float(np.linalg.norm(h_next))
+                if hn > 1e-9:
+                    h_next = h_next / hn
+                delta = float(np.linalg.norm(h_next - h))
+                h = h_next
+                final_idx = int(np.argmax(p))
+                if delta < 1e-3 and h_bits < float(max_entropy_bits):
+                    converged = True
+                    break
+
+            if (not converged) or h_bits >= float(max_entropy_bits):
+                self.metrics["firewall_stage2_rejects"] += 1
+                return {
+                    "valid": False,
+                    "stage_failed": "STAGE2_HOPFIELD_AMBIGUOUS",
+                    "vector": np.zeros(self.dim, dtype=np.float32),
+                    "top1_idx": final_idx,
+                    "peak_cos": peak_cos,
+                    "tau_noise": tau_noise,
+                    "hopfield_steps": steps_used,
+                    "entropy_bits": h_bits,
+                    "provenance_prefix": "",
+                    "annotated_context": "",
+                    "error": f"Stage 2 Firewall: Hopfield did not crystallize (steps={steps_used}, H={h_bits:.4f} bits)",
+                }
+
+            # Stage 3: Prepend [SNR, Age, T_die_origin] Confidence Metadata
+            prefix = f"[SNR={float(snr):.2f}, Age={float(age_s):.1f}s, T_die_origin={float(t_die_origin):.1f}C]"
+            annotated = f"{prefix} {context_text}".strip() if context_text else prefix
+            self.metrics["firewall_passed"] += 1
+            return {
+                "valid": True,
+                "stage_failed": None,
+                "vector": h.astype(np.float32),
+                "top1_idx": final_idx,
+                "peak_cos": peak_cos,
+                "tau_noise": tau_noise,
+                "hopfield_steps": steps_used,
+                "entropy_bits": h_bits,
+                "provenance_prefix": prefix,
+                "annotated_context": annotated,
+                "error": None,
+            }

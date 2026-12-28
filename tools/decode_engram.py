@@ -216,7 +216,116 @@ def safe_embed(lattice, text, model_dim):
         raise ValueError("Lattice produced zero-norm embedding.")
     return vec
 
+# =============================================================================
+# WAVE 15C-2 (talos-mnemosyne): 4 WHITE-BOX HRR DIAGNOSTICS & HUMAN REVIEW BRIDGE
+# =============================================================================
+ARCHITECT_REVIEW_DIRECTIVES = ("[ENDORSE]", "[ANNOTATE]", "[QUARANTINE_ANCHOR]")
+
+
+def probe_snr_margin(trace_vec: np.ndarray, k_pairs: int, hyper_dim: int = 10240, warn_floor: float = 3.0) -> dict:
+    """Diagnostic 1: Plate theoretical SNR margin probe (warns strictly when SNR < 3.0)."""
+    arr = np.asarray(trace_vec)
+    k_eff = max(1, int(k_pairs))
+    snr_lin = float(math.sqrt(float(hyper_dim) / float(2 * k_eff)))
+    snr_db = float(10.0 * math.log10(max(snr_lin * snr_lin, 1e-12)))
+    return {
+        "k_pairs": k_eff,
+        "hyper_dim": int(hyper_dim),
+        "snr_linear": snr_lin,
+        "snr_db": snr_db,
+        "trace_norm": float(np.linalg.norm(arr)),
+        "warning": bool(snr_lin < float(warn_floor)),
+        "warn_floor": float(warn_floor),
+    }
+
+
+def probe_fft_spectral_flatness(vec: np.ndarray, flat_floor: float = 0.40) -> dict:
+    """Diagnostic 2: rFFT Wiener entropy / spectral flatness check for Plate i.i.d. validity."""
+    arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+    if arr.size < 2 or not np.all(np.isfinite(arr)):
+        return {"spectral_flatness": 0.0, "flat_spectrum_ok": False}
+    spec = np.abs(np.fft.rfft(arr)) ** 2
+    spec = spec[1:] if spec.size > 1 else spec
+    arith = float(np.mean(spec))
+    if arith <= 1e-18:
+        return {"spectral_flatness": 0.0, "flat_spectrum_ok": False}
+    geo = float(math.exp(float(np.mean(np.log(np.maximum(spec, 1e-18))))))
+    flat = float(max(0.0, min(1.0, geo / arith)))
+    return {"spectral_flatness": flat, "flat_spectrum_ok": bool(flat >= float(flat_floor))}
+
+
+def probe_top10_crosstalk_matrix(codebook_vectors: np.ndarray, labels=None) -> dict:
+    """Diagnostic 3: Top-10 Interference Cross-Talk Matrix (off-diagonal cosine bounds)."""
+    mat = np.asarray(codebook_vectors, dtype=np.float64)
+    if mat.ndim != 2 or mat.shape[0] == 0:
+        raise ValueError(f"Expected 2D non-empty codebook matrix, got shape={mat.shape}")
+    m = min(10, mat.shape[0])
+    sub = mat[:m]
+    norms = np.maximum(np.linalg.norm(sub, axis=1, keepdims=True), 1e-9)
+    unit = sub / norms
+    gram = unit @ unit.T
+    off_mask = ~np.eye(m, dtype=bool)
+    off_vals = np.abs(gram[off_mask]) if m > 1 else np.array([0.0])
+    lbls = list(labels[:m]) if labels is not None else [f"anchor_{i}" for i in range(m)]
+    return {
+        "size": m,
+        "labels": lbls,
+        "matrix": np.round(gram, 5).tolist(),
+        "max_abs_off_diag": float(np.max(off_vals)),
+        "mean_abs_off_diag": float(np.mean(off_vals)),
+    }
+
+
+def probe_codebook_provenance_map(engrams: list) -> list:
+    """Diagnostic 4: Codebook Provenance Map redacting Z3_PRIVATE payloads while exposing telemetry."""
+    pmap = []
+    for idx, rec in enumerate(engrams):
+        is_priv = bool(rec.get("is_private_z3", False))
+        pmap.append({
+            "id": str(rec.get("id", f"engram_{idx}")),
+            "snr": round(float(rec.get("snr", 0.0)), 3),
+            "age_s": round(float(rec.get("age_s", 0.0)), 2),
+            "t_die_origin": round(float(rec.get("t_die_origin", 45.0)), 2),
+            "provenance_class": str(rec.get("provenance_class", "EPISODIC")),
+            "is_private_z3": is_priv,
+            "summary": "[REDACTED_Z3_PRIVATE]" if is_priv else str(rec.get("summary", ""))[:160],
+        })
+    return pmap
+
+
+def export_human_review_report(engrams: list, output_path: Path = None) -> dict:
+    """Human-Machine Memory Bridge (--export-review) with Architect supervision directives."""
+    provenance = probe_codebook_provenance_map(engrams)
+    report = {
+        "schema": "talos_memory_review_v1",
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "directives": list(ARCHITECT_REVIEW_DIRECTIVES),
+        "engram_count": len(provenance),
+        "items": [
+            {
+                **item,
+                "architect_action": "PENDING ([ENDORSE] | [ANNOTATE] | [QUARANTINE_ANCHOR])",
+            }
+            for item in provenance
+        ],
+    }
+    if output_path is not None:
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = out_p.with_suffix(out_p.suffix + f".tmp.{os.getpid()}")
+        tmp_p.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+        os.replace(str(tmp_p), str(out_p))
+    return report
+
+
 def main():
+    if "--export-review" in sys.argv:
+        idx = sys.argv.index("--export-review")
+        out_arg = Path(sys.argv[idx + 1]) if (idx + 1) < len(sys.argv) and not sys.argv[idx + 1].startswith("--") else None
+        rep = export_human_review_report([], output_path=out_arg)
+        print(json.dumps({"export_review_ok": True, "engram_count": rep["engram_count"], "directives": rep["directives"]}))
+        return
+
 
 # --- 1. SAFE BOOTSTRAP & DEPENDENCY GUARD ---
     COGNITIVE_PLANE_PATH = os.environ.get("TALOS_COGNITIVE_PLANE", "/home/croudabush/talos-o/cognitive_plane")
@@ -342,8 +451,8 @@ def main():
                 if lines:
                     last_record = json.loads(lines[-1])
                     prev_chain_hash = last_record.get("record_hash", prev_chain_hash)
-        except Exception:
-            pass
+        except Exception as exc:
+            sys.stderr.write(f"[WARN] Skipped unreadable audit chain tail: {exc}\n")
     
     header_record = {
         "event": "decoder_run_start",

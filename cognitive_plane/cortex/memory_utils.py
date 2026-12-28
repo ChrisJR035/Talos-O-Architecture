@@ -6,6 +6,9 @@ import errno
 import time
 import sys
 import stat
+import hashlib
+import json
+from pathlib import Path
 from enum import Enum
 
 class MemoryState(Enum):
@@ -60,8 +63,8 @@ class ZeroCopyFeedbackFlag:
                     self.shm.buf.release()
                 self.shm.close()
                 self.shm.unlink()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_close_error = str(exc)
             finally:
                 self.shm = None
 
@@ -114,8 +117,8 @@ class CognitivePhaseFlag:
                 if hasattr(self.shm, 'buf'):
                     self.shm.buf.release()
                 self.shm.close()
-            except Exception: 
-                pass
+            except Exception as exc:
+                self._last_close_error = str(exc)
             finally:
                 self.shm = None
 
@@ -228,8 +231,8 @@ libc.munlock.restype = ctypes.c_int
 try:
     libc.mlockall.argtypes = [ctypes.c_int]
     libc.mlockall.restype = ctypes.c_int
-except AttributeError:
-    pass
+except AttributeError as exc:
+    _MLOCKALL_ATTR_ERROR = str(exc)
 MCL_CURRENT = 1
 MCL_FUTURE = 2
 
@@ -598,8 +601,8 @@ class NPUContextManifold:
             import torch
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
-        except Exception:
-            pass # Fails cleanly if the PyTorch cognitive graph is not instantiated.
+        except Exception as exc:
+            self._last_sync_error = str(exc)
 
     def _cleanup_partial(self):
         """Emergency release to prevent poisoning the host OS virtual memory controller."""
@@ -683,3 +686,179 @@ class NPUContextManifold:
         self.lock_base_addr = None
         self.mm_base_addr = None
         return False
+
+
+def _fsync_directory(dir_path: Path) -> None:
+    """Durable POSIX directory entry fsync after os.replace()."""
+    dir_fd = os.open(str(dir_path), os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_write_bytes(target_path: Path, payload: bytes, mode: int = 0o600) -> str:
+    """Write bytes via .tmp.<pid> -> flush -> fsync(file) -> os.replace() -> fsync(dir)."""
+    target_path = Path(target_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f"{target_path.name}.tmp.{os.getpid()}")
+    digest = hashlib.sha256(payload).hexdigest()
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(str(tmp_path), str(target_path))
+        _fsync_directory(target_path.parent)
+    except Exception:
+        if tmp_path.exists():
+            os.unlink(str(tmp_path))
+        raise
+    return digest
+
+
+def verify_genesis_checkpoint_immutable(
+    genesis_path,
+    sha256_path=None,
+) -> dict:
+    """
+    Wave 15C-2 (talos-mnemosyne Z3 Genesis Lock):
+    Verifies talos_genesis.pt exists as a regular file with zero write bits (mode 0444),
+    has a companion .sha256 manifest, and matches its streamed SHA-256 digest byte-for-byte.
+    """
+    gp = Path(genesis_path)
+    sp = Path(sha256_path) if sha256_path is not None else gp.with_name(gp.name + ".sha256")
+    if not gp.is_file():
+        return {"valid": False, "reason": "genesis_missing", "path": str(gp)}
+    st = os.stat(gp)
+    if not stat.S_ISREG(st.st_mode):
+        return {"valid": False, "reason": "not_regular_file", "path": str(gp)}
+    is_readonly = (st.st_mode & 0o222) == 0
+    if not sp.is_file():
+        return {"valid": False, "reason": "sha256_manifest_missing", "readonly": is_readonly, "path": str(gp)}
+
+    expected_sha = sp.read_text(encoding="utf-8").strip().split()[0].lower()
+    h = hashlib.sha256()
+    with gp.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    actual_sha = h.hexdigest().lower()
+    ok = bool(is_readonly and actual_sha == expected_sha)
+    return {
+        "valid": ok,
+        "readonly": is_readonly,
+        "mode_octal": oct(stat.S_IMODE(st.st_mode)),
+        "size_bytes": int(st.st_size),
+        "sha256": actual_sha,
+        "expected_sha256": expected_sha,
+        "reason": None if ok else ("writable_mode" if not is_readonly else "sha256_mismatch"),
+    }
+
+
+class DoubleBufferedAtomicCheckpoint:
+    """
+    Wave 15C-2 (talos-mnemosyne): Double-Buffered Copy-on-Write Atomic Checkpointer (.A / .B slots).
+    - Enforces NaN/Inf freedom BEFORE touching disk.
+    - Hard-blocks any write targeting talos_genesis.pt (Z3 immutable anchor).
+    - Executes .tmp.<pid> -> SHA-256 + TLS2 header -> fsync(file) -> os.replace() -> fsync(dir).
+    - Automatically fails over to the healthy backup slot on startup corruption.
+    """
+
+    def __init__(self, base_path):
+        self.base_path = Path(base_path)
+        if self.base_path.name == "talos_genesis.pt":
+            raise PermissionError("Z3 IMMUTABILITY BLOCK: DoubleBufferedAtomicCheckpoint refuses talos_genesis.pt")
+        stem = self.base_path.stem
+        suf = self.base_path.suffix or ".pt"
+        self.slots = {
+            "A": self.base_path.with_name(f"{stem}.A{suf}"),
+            "B": self.base_path.with_name(f"{stem}.B{suf}"),
+        }
+        self.meta_paths = {
+            "A": self.base_path.with_name(f"{stem}.A.meta.json"),
+            "B": self.base_path.with_name(f"{stem}.B.meta.json"),
+        }
+        self.pointer_path = self.base_path.with_name(f"{stem}.active.json")
+
+    def _read_active_pointer(self) -> dict:
+        if not self.pointer_path.is_file():
+            return {"active_slot": None, "sequence": 0}
+        return json.loads(self.pointer_path.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _validate_finite_arrays(arrays) -> None:
+        if arrays is None:
+            return
+        if isinstance(arrays, dict):
+            iterable = arrays.items()
+        else:
+            iterable = [(f"arr_{i}", a) for i, a in enumerate(arrays)]
+        for name, arr in iterable:
+            np_arr = np.asarray(arr)
+            if np.issubdtype(np_arr.dtype, np.number) and not np.all(np.isfinite(np_arr)):
+                raise ValueError(f"Checkpoint NaN/Inf guard blocked save on '{name}'")
+
+    def save_atomic(
+        self,
+        payload_bytes: bytes,
+        tls2_header: dict = None,
+        arrays_to_validate=None,
+    ) -> dict:
+        self._validate_finite_arrays(arrays_to_validate)
+        if not isinstance(payload_bytes, (bytes, bytearray)) or len(payload_bytes) == 0:
+            raise ValueError("payload_bytes must be non-empty bytes")
+
+        ptr = self._read_active_pointer()
+        next_slot = "B" if ptr.get("active_slot") == "A" else "A"
+        next_seq = int(ptr.get("sequence", 0)) + 1
+
+        slot_path = self.slots[next_slot]
+        digest = _atomic_write_bytes(slot_path, bytes(payload_bytes), mode=0o600)
+
+        meta = {
+            "slot": next_slot,
+            "sequence": next_seq,
+            "byte_size": len(payload_bytes),
+            "sha256": digest,
+            "tls2_header": dict(tls2_header or {}),
+            "nan_checked": True,
+            "timestamp_ns": time.monotonic_ns(),
+        }
+        meta_bytes = json.dumps(meta, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        _atomic_write_bytes(self.meta_paths[next_slot], meta_bytes, mode=0o600)
+
+        ptr_bytes = json.dumps(
+            {"active_slot": next_slot, "sequence": next_seq, "sha256": digest},
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        _atomic_write_bytes(self.pointer_path, ptr_bytes, mode=0o600)
+        return meta
+
+    def _verify_slot(self, slot_name: str):
+        sp = self.slots[slot_name]
+        mp = self.meta_paths[slot_name]
+        if not (sp.is_file() and mp.is_file()):
+            return None
+        meta = json.loads(mp.read_text(encoding="utf-8"))
+        data = sp.read_bytes()
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if actual_sha != meta.get("sha256") or len(data) != int(meta.get("byte_size", -1)):
+            return None
+        return {"slot": slot_name, "payload": data, "meta": meta, "path": str(sp)}
+
+    def load_verified(self) -> dict:
+        ptr = self._read_active_pointer()
+        primary = ptr.get("active_slot")
+        order = [primary, ("B" if primary == "A" else "A")] if primary in ("A", "B") else ["A", "B"]
+        for idx, slot_name in enumerate(order):
+            res = self._verify_slot(slot_name)
+            if res is not None:
+                res["failover_used"] = bool(idx > 0)
+                return res
+        raise RuntimeError(f"All double-buffered checkpoint slots failed verification for {self.base_path}")

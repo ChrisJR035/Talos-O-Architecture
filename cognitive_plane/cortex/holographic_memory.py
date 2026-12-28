@@ -1350,9 +1350,9 @@ class HolographicAssociativeMemory:
             term_time = self.bind(self.R_time, phi_t)
 
             phi_soma = (
-                self._fractional_power_encode(self._fpe_soma_bases[0], (float(t_die_c) - 45.0) / 50.0)
-                * self._fractional_power_encode(self._fpe_soma_bases[1], float(p_ipu_w) / 120.0)
-                * self._fractional_power_encode(self._fpe_soma_bases[2], float(r_kura))
+                self._fractional_power_encode(self._fpe_soma_bases[0], (float(t_die_c) - 45.0) / 50.0) *
+                self._fractional_power_encode(self._fpe_soma_bases[1], float(p_ipu_w) / 120.0) *
+                self._fractional_power_encode(self._fpe_soma_bases[2], float(r_kura))
             ).astype(np.complex64)
             term_soma = self.bind(self.R_soma, phi_soma)
 
