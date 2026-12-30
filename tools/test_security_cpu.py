@@ -19,9 +19,8 @@ Covers:
 - Conscience math & anchor invariants: d(u,u)=0, STCH ideal minimum 0, read-only projector_frozen.
 - Static compile/AST/portability/size gates + pure-Python F821-style undefined-name scan
   (plus ruff --select F821 if installed).
-- W5 (sensory_cortex.py os/state_flag + read-only TLS2 seqlock) and W7 (forge_nogil.py DNF)
-  promoted to hard PASS; genesis_pulse.py W2 SovereignToolPolicy & Axiom 10 fail-closed verified.
-- Sole remaining open defect tracked via xfail(strict=True): G-01 (virtue_nexus.py Rule 4 hold).
+- W1-W7, I-01..I-03, D-01..D-03 (decode_engram.py), and G-01/G-02/W5/W6 (virtue_nexus.py)
+  all enforced as hard PASS with 0 XFAIL across all 9 Wave 17B hardened files.
 """
 
 from __future__ import annotations
@@ -906,20 +905,46 @@ def test_frozen_anchor_readonly_surface() -> None:
         ltn.projector_frozen = np.zeros_like(pf)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="G-01 open pending Rule 4 explicit Architect sign-off on governance/virtue_nexus.py",
-)
 def test_frozen_anchor_g01_flag_flip_blocked() -> None:
     ltn = vn.LogicTensorNetwork(skip_vocab_load=True)
     pf = ltn.projector_frozen
-    orig = float(pf[0, 0])
-    try:
+    assert pf.flags.writeable is False and pf.flags.owndata is False
+    root = pf
+    while getattr(root, "base", None) is not None:
+        root = root.base
+    root = getattr(root, "obj", root)
+    assert isinstance(root, bytes), f"G-01 FAIL: expected immutable bytes root, got {type(root)}"
+    with pytest.raises(ValueError):
         pf.flags.writeable = True
-        pf[0, 0] = orig + 1.0
-    except ValueError:
-        return
-    assert float(ltn.projector_frozen[0, 0]) == orig, "G-01 confirmed: owning array writeable flag was reversed"
+
+
+def test_cs7_governance_g02_w5_w6(tmp_path: Path) -> None:
+    anch = tmp_path / "anchor.npy"
+    np.save(anch, np.ones((1024, 12), dtype=np.float32) * 0.01)
+    os.chmod(anch, 0o600)
+    real_fstat = os.fstat
+
+    class _FakeStat:
+        def __init__(self, st, uid):
+            self.st_mode = st.st_mode
+            self.st_uid = uid
+
+    with (
+        mock.patch.dict(os.environ, {"SUDO_UID": "99999"}),
+        mock.patch.object(os, "geteuid", return_value=1000),
+        mock.patch.object(os, "getuid", return_value=1000),
+        mock.patch.object(os, "fstat", side_effect=lambda fd: _FakeStat(real_fstat(fd), 99999)),
+    ):
+        with pytest.raises(RuntimeError, match="owner mismatch"):
+            vn.LogicTensorNetwork(anchor_path=anch, skip_vocab_load=True)
+
+    with mock.patch.dict(os.environ, {"TALOS_AUTO_JOURNAL": "1"}):
+        assert vn.LogicTensorNetwork(skip_vocab_load=True).auto_journal_enabled is True
+        assert vn.LogicTensorNetwork(skip_vocab_load=True, auto_journal_enabled=False).auto_journal_enabled is False
+
+    ltn = vn.LogicTensorNetwork(skip_vocab_load=True)
+    ltn.update_interoceptive_calibration(0.25, calibration_source="CS8_REGRESSION")
+    assert ltn.interoceptive_calibration_source == "CS8_REGRESSION"
 
 
 # ---------------------------------------------------------------------------
@@ -932,6 +957,8 @@ def test_static_gates_hardened_files() -> None:
         REPO_ROOT / "cognitive_plane/genesis_pulse.py",
         REPO_ROOT / "cognitive_plane/cortex/ouroboros_forge.py",
         REPO_ROOT / "cognitive_plane/cortex/sensory_cortex.py",
+        REPO_ROOT / "cognitive_plane/governance/virtue_nexus.py",
+        REPO_ROOT / "tools/decode_engram.py",
         REPO_ROOT / "tools/test_security_cpu.py",
     ]
     forge_nogil_p = REPO_ROOT / "sys_builder/drivers/forge_nogil.py"
@@ -1006,3 +1033,46 @@ def test_w5_sensory_cortex_state_flag_and_readonly_tls2(tmp_path: Path) -> None:
             _, meta_bad = proj.forward(frame, modality="vision", state_flag=bad_flag)
             assert meta_bad["valid"] is False and meta_bad["state"] == bad_flag
             assert np.array_equal(proj.prior_p["vision"], prior_snap)
+
+
+def test_cs6_decode_engram_tls2_and_d01_d02_d03(tmp_path: Path) -> None:
+    tools_dir = str(REPO_ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import decode_engram as de
+
+    assert Path(de.__file__).resolve().is_relative_to(REPO_ROOT)
+
+    # 256B TLS2 read-only seqlock + symlink rejection
+    shm_ok = tmp_path / "tls2_ok.bin"
+    st = de.BiophysicalState()
+    st.sequence = 12
+    st.thermal_state = 1
+    st.kuramoto_r = 0.95
+    st.t_cpu = 41.0
+    st.npu_ext.abi_magic = de.ABI_MAGIC_TLS2
+    shm_ok.write_bytes(bytes(st))
+    tel = de.capture_telemetry(shm_ok)
+    assert tel["status"] == "VALID" and abs(tel["t_cpu"] - 41.0) < 1e-6
+
+    shm_sym = tmp_path / "tls2_sym.bin"
+    shm_sym.symlink_to(shm_ok)
+    assert de.capture_telemetry(shm_sym)["status"] == "DEGRADED"
+
+    # D-03 honest theoretical vs empirical labels
+    snr = de.probe_snr_margin(np.ones(5120, dtype=np.complex64), k_pairs=96)
+    assert snr["snr_basis"] == "THEORETICAL_PLATE_IID_BOUND" and snr["measured_from_trace"] is False
+
+    # D-01 + D-02 real sidecar loading & Z3_PRIVATE redaction
+    eng_dir = tmp_path / "engrams"
+    eng_dir.mkdir()
+    (eng_dir / "talos_engram_priv.json").write_text(
+        json.dumps({"id": "priv_1", "zone": "Z3", "snr": 7.5, "summary": "SENSITIVE_Z3_PAYLOAD"}),
+        encoding="utf-8",
+    )
+    loaded = de.load_engram_sidecars(eng_dir)
+    assert len(loaded) == 1
+    rep = de.export_human_review_report(loaded, source_mode="LIVE_SIDECAR_DIR", redact_private_ids=True)
+    assert rep["engram_count"] == 1
+    assert rep["items"][0]["summary"] == "[REDACTED_Z3_PRIVATE]"
+    assert rep["items"][0]["id"].startswith("z3_redacted_")
