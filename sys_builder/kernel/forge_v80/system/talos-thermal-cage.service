@@ -7,7 +7,7 @@ Before=talos-brainstem.service talos-omni.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/bin/talos-mode-switch.sh thermal-cage
+ExecStart=/usr/local/bin/talos-mode-switch.sh mechanic
 ExecStart=/bin/sh -c 'echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag || true'
 ExecStart=/bin/sh -c 'echo madvise > /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled || true'
 ExecStart=/bin/sh -c 'echo madvise > /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled || true'

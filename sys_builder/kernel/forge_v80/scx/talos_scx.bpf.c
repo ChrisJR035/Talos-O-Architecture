@@ -8,9 +8,11 @@
 char _license[] SEC("license") = "GPL";
 
 #define DSQ_AUTONOMIC        0ULL
-#define DSQ_GENERAL          1ULL
-#define DSQ_CORTEX           2ULL
+#define DSQ_INTERACTIVE      1ULL
+#define DSQ_GENERAL          2ULL
+#define DSQ_CORTEX           3ULL
 
+#define SLICE_INTERACTIVE_NS (4ULL * 1000000ULL)    /* 4 ms low-jitter Wayland/Chrome compositor slice */
 #define SLICE_SOFT_NS        (2ULL * 1000000ULL)    /* 2 ms under SOFT_BRAKE */
 #define SLICE_HARD_NS        (500ULL * 1000ULL)     /* 500 us under HARD_BRAKE */
 #define HARD_BRAKE_PERIOD_NS (200ULL * 1000000ULL)  /* 1 burst / 200 ms on CPU 0 */
@@ -68,6 +70,33 @@ static __always_inline __u64 classify_task(struct task_struct *p)
             return DSQ_CORTEX;
         kn = BPF_CORE_READ(kn, __parent);
     }
+    char comm[16] = {};
+    if (BPF_CORE_READ_INTO(&comm, p, comm) == 0) {
+        /* gnome-shell / Mutter */
+        if (comm[0] == 'g' && comm[1] == 'n' && comm[2] == 'o' && comm[3] == 'm' &&
+            comm[4] == 'e' && comm[5] == '-' && comm[6] == 's' && comm[7] == 'h')
+            return DSQ_INTERACTIVE;
+        /* Xwayland */
+        if (comm[0] == 'X' && comm[1] == 'w' && comm[2] == 'a' && comm[3] == 'y' &&
+            comm[4] == 'l' && comm[5] == 'a' && comm[6] == 'n' && comm[7] == 'd')
+            return DSQ_INTERACTIVE;
+        /* Mutter KMS atomic modesetting thread */
+        if (comm[0] == 'K' && comm[1] == 'M' && comm[2] == 'S' && comm[3] == ' ' &&
+            comm[4] == 't' && comm[5] == 'h')
+            return DSQ_INTERACTIVE;
+        /* Chromium VizCompositorTh */
+        if (comm[0] == 'V' && comm[1] == 'i' && comm[2] == 'z' && comm[3] == 'C' &&
+            comm[4] == 'o' && comm[5] == 'm' && comm[6] == 'p' && comm[7] == 'o')
+            return DSQ_INTERACTIVE;
+        /* Chromium CrGpuMain */
+        if (comm[0] == 'C' && comm[1] == 'r' && comm[2] == 'G' && comm[3] == 'p' &&
+            comm[4] == 'u' && comm[5] == 'M' && comm[6] == 'a' && comm[7] == 'i')
+            return DSQ_INTERACTIVE;
+        /* Wayland/Blink Compositor thread */
+        if (comm[0] == 'C' && comm[1] == 'o' && comm[2] == 'm' && comm[3] == 'p' &&
+            comm[4] == 'o' && comm[5] == 's' && comm[6] == 'i' && comm[7] == 't')
+            return DSQ_INTERACTIVE;
+    }
     return DSQ_GENERAL;
 }
 
@@ -89,7 +118,7 @@ s32 BPF_PROG(talos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
                 __sync_fetch_and_add(&st->autonomic_dispatches, 1);
             else if (cls == DSQ_CORTEX && st)
                 __sync_fetch_and_add(&st->cortex_dispatches, 1);
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, 0);
+            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, (cls == DSQ_INTERACTIVE) ? SLICE_INTERACTIVE_NS : SCX_SLICE_DFL, 0);
         }
     }
     return cpu;
@@ -116,6 +145,8 @@ void BPF_PROG(talos_enqueue, struct task_struct *p, u64 enq_flags)
         if (st)
             __sync_fetch_and_add(&st->cortex_dispatches, 1);
         scx_bpf_dsq_insert(p, DSQ_CORTEX, slice, enq_flags);
+    } else if (cls == DSQ_INTERACTIVE) {
+        scx_bpf_dsq_insert(p, DSQ_INTERACTIVE, SLICE_INTERACTIVE_NS, enq_flags);
     } else {
         scx_bpf_dsq_insert(p, DSQ_GENERAL, SCX_SLICE_DFL, enq_flags);
     }
@@ -125,6 +156,8 @@ SEC("struct_ops/talos_dispatch")
 void BPF_PROG(talos_dispatch, s32 cpu, struct task_struct *prev)
 {
     if (scx_bpf_dsq_move_to_local(DSQ_AUTONOMIC))
+        return;
+    if (scx_bpf_dsq_move_to_local(DSQ_INTERACTIVE))
         return;
     if (scx_bpf_dsq_move_to_local(DSQ_GENERAL))
         return;
@@ -166,6 +199,9 @@ s32 BPF_PROG(talos_init)
 {
     s32 err;
     err = scx_bpf_create_dsq(DSQ_AUTONOMIC, -1);
+    if (err)
+        return err;
+    err = scx_bpf_create_dsq(DSQ_INTERACTIVE, -1);
     if (err)
         return err;
     err = scx_bpf_create_dsq(DSQ_GENERAL, -1);
