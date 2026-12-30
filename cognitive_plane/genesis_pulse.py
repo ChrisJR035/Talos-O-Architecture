@@ -1,6 +1,8 @@
+import errno
+import os
 import sys
 import time
-import os
+from pathlib import Path
 
 # [FIX: STABLE PATH INJECTION WITH O.S. LINKER RE-ENTRY]
 # Modifying os.environ inside Python does NOT affect the Linux dynamic linker (ld.so)
@@ -8,7 +10,8 @@ import os
 # but we use a custom environment flag ("TALOS_ENV_INJECTED") to prevent infinite loops.
 
 if os.environ.get("TALOS_ENV_INJECTED") != "1":
-    LD_PATHS = ["/home/croudabush/rocm-native/lib", "/home/croudabush/rocm-native/lib64"]
+    rocm_base = Path(os.environ.get("TALOS_ROCM_NATIVE", str(Path.home() / "rocm-native")))
+    LD_PATHS = [str(rocm_base / "lib"), str(rocm_base / "lib64")]
     current_ld = os.environ.get("LD_LIBRARY_PATH", "")
     
     os.environ["LD_LIBRARY_PATH"] = ":".join(LD_PATHS) + (":" + current_ld if current_ld else "")
@@ -62,16 +65,16 @@ try:
     # The 'governance' import now resolves via the __init__.py we just created
     from governance.cerberus_daemon import SpriteKerberos 
     import talos_daemon  # [FIX: EXPLICIT DAEMON RESOLUTION]
-    from talos_daemon import NerveCenter
-    
+    from talos_daemon import (
+        DurableNonceStore,
+        NerveCenter,
+        SovereignToolPolicy,
+        _default_nonce_ledger_path,
+        get_hmac_key,
+    )
+
     # [FIX: IMPORT THE HANDS]
     from motor.motor_cortex import MotorCortex
-    
-    # [FIX: BASIC TOOL POLICY]
-    class BasicToolPolicy:
-        def validate_and_authorize(self, actions, context):
-            """Always authorizes proposed actions for Genesis Phase."""
-            return actions
             
 except ImportError as e:
     # [FIX: DIAGNOSTIC IMPORT TRACE]
@@ -108,11 +111,20 @@ nerve = None
 
 # [FIX: DEFER WARNING UNTIL SUBSTRATE IS INJECTED]
 # We temporarily suppress the lattice's warning, build the engine, attach the body, and then verify.
-# [FIX: WIRE THE HANDS] We inject the MotorCortex and ToolPolicy into the engine.
+# [FIX: WIRE THE HANDS] Inject MotorCortex and default-deny SovereignToolPolicy (Wave 17B-CS5A / W2).
 toolbelt = MotorCortex()
-tool_policy = BasicToolPolicy()
+policy_nonce_store = DurableNonceStore(
+    ledger_path=_default_nonce_ledger_path().with_name("talos_tool_policy_nonces.jsonl"),
+    max_nonces=4096,
+)
+tool_policy = SovereignToolPolicy(
+    hmac_key=get_hmac_key(),
+    nonce_store=policy_nonce_store,
+)
 
 engine = IADCS_Engine(suppress_blind_warning=True, toolbelt=toolbelt, tool_policy=tool_policy)
+if hasattr(toolbelt, "patch_tool") and hasattr(engine, "conscience"):
+    toolbelt.patch_tool.virtue_nexus_ref = engine.conscience
 
 # 5. Summon Subsystems (Watchdog & Nerve Center)
 try:
@@ -135,10 +147,9 @@ try:
     # Ignite the Thalamus (Socket Listener)
     nerve = NerveCenter(engine)
     nerve.start()
-except NameError:
-    print("[!] Subsystems missing. Running without safety rails.")
-    kerberos = None
-    nerve = None
+except (NameError, RuntimeError, OSError) as boot_exc:
+    print(f"[CRITICAL] Axiom 10 Fail-Closed: safety subsystems failed to ignite ({boot_exc}). Aborting boot.", file=sys.stderr)
+    sys.exit(1)
 
 # 6. Begin Life
 try:
@@ -170,5 +181,6 @@ finally:
         # Cleanup the IPC Membrane socket file if the thread failed to remove it
         try:
             os.unlink("/tmp/talos_ast_membrane.sock")
-        except OSError:
-            pass
+        except OSError as unlink_exc:
+            if unlink_exc.errno != errno.ENOENT:
+                print(f"[WARNING] Failed to unlink /tmp/talos_ast_membrane.sock: {unlink_exc}", file=sys.stderr)
