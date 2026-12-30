@@ -1,18 +1,46 @@
-import numpy as np
-import os
-import sys
-import json
+import ctypes
 import glob
-import stat
 import hashlib
 import hmac
-import ctypes
+import json
 import math
-from pathlib import Path
+import mmap
+import os
+import secrets
+import stat
+import sys
 from datetime import datetime, timezone
-from multiprocessing import shared_memory
+from pathlib import Path
 
-# --- PHYSICAL TELEMETRY STRUCTURE ---
+import numpy as np
+
+# --- PORTABLE HOST PATHS (Wave 17B-CS6) ---
+TALOS_ROOT = Path(os.environ.get("TALOS_ROOT", str(Path.home() / "talos-o")))
+LOG_DIR = Path(os.environ.get("TALOS_LOG_DIR", str(TALOS_ROOT / "logs")))
+HMAC_KEY_PATH = os.environ.get("TALOS_DECODER_HMAC_KEY", str(LOG_DIR / ".audit_key"))
+TELEMETRY_SHM_PATH = Path(os.environ.get("TALOS_TELEMETRY_SHM_PATH", "/dev/shm/talos_telemetry"))
+ABI_MAGIC_TLS2 = 0x544C5332
+MAX_SIDECAR_BYTES = 1024 * 1024
+_PRIVATE_LABELS = frozenset({"Z3_PRIVATE", "PRIVATE", "SECRET", "Z3"})
+_SENSITIVE_ID_TOKENS = ("projector_frozen", "talos_genesis", ".env", ".key", "audit_key")
+
+
+# --- CANONICAL 256-BYTE TLS2 BIOPHYSICAL TELEMETRY STRUCTURE ---
+class NpuBrainstemOverlay(ctypes.Structure):
+    _fields_ = [
+        ("npu_cycle_count", ctypes.c_uint64),
+        ("npu_last_disp_us", ctypes.c_uint32),
+        ("npu_p99_disp_us", ctypes.c_uint32),
+        ("npu_free_energy", ctypes.c_float),
+        ("npu_binary_crc32", ctypes.c_uint32),
+        ("npu_power_mode", ctypes.c_uint8),
+        ("npu_brake_vote", ctypes.c_uint8),
+        ("npu_thermal_token", ctypes.c_uint8),
+        ("npu_health_flags", ctypes.c_uint8),
+        ("abi_magic", ctypes.c_uint32),
+    ]
+
+
 class BiophysicalState(ctypes.Structure):
     _fields_ = [
         ("sequence", ctypes.c_uint64),
@@ -28,33 +56,130 @@ class BiophysicalState(ctypes.Structure):
         ("certx_zeta_stability", ctypes.c_double),
         ("certx_rigidity_tau_r", ctypes.c_double),
         ("certx_coord_ratio", ctypes.c_double),
-        ("certx_padding", ctypes.c_uint8 * 32)
+        ("t_cpu", ctypes.c_double),
+        ("dT_dt", ctypes.c_double),
+        ("projected_constraint_deviation", ctypes.c_float * 5),
+        ("tau_manifold_hmac", ctypes.c_uint8 * 32),
+        ("implicit_padding", ctypes.c_uint8 * 4),
+        ("gbnf_friction_index", ctypes.c_double),
+        ("ebpf_psi_mem_some_us", ctypes.c_uint64),
+        ("ebpf_psi_cpu_some_us", ctypes.c_uint64),
+        ("ebpf_sched_max_lat_ns", ctypes.c_uint64),
+        ("ebpf_kfd_evictions", ctypes.c_uint64),
+        ("ebpf_gtt_used_mb", ctypes.c_uint32),
+        ("ebpf_cma_free_mb", ctypes.c_uint32),
+        ("ebpf_pkg_power_mw", ctypes.c_uint32),
+        ("ebpf_npu_active_cols", ctypes.c_uint16),
+        ("ebpf_taint_mask", ctypes.c_uint16),
+        ("npu_ext", NpuBrainstemOverlay),
     ]
 
-if ctypes.sizeof(BiophysicalState) != 128:
-    raise RuntimeError(f"ABI Layout Fracture: BiophysicalState is {ctypes.sizeof(BiophysicalState)} bytes, expected 128.")
+
+if ctypes.sizeof(NpuBrainstemOverlay) != 32:
+    raise RuntimeError(f"ABI Layout Fracture: NpuBrainstemOverlay is {ctypes.sizeof(NpuBrainstemOverlay)}B, expected 32B.")
+if ctypes.sizeof(BiophysicalState) != 256:
+    raise RuntimeError(f"ABI Layout Fracture: BiophysicalState is {ctypes.sizeof(BiophysicalState)}B, expected 256B.")
+if BiophysicalState.t_cpu.offset != 96 or BiophysicalState.npu_ext.offset != 224:
+    raise RuntimeError("ABI Layout Fracture: TLS2 field offset drift detected.")
 
 THERMAL_STATE_MAP = {
     0: "UNKNOWN",
     1: "NOMINAL",
     2: "ELEVATED",
-    3: "CRITICAL"
+    3: "CRITICAL",
 }
+
 
 def get_max_engram_bytes(dim):
     return dim * 8 + 4096  # Strict upper bound based on dimension
 
-HMAC_KEY_PATH = "/home/croudabush/talos-o/logs/.audit_key"
 
-def get_hmac_key():
-    if not os.path.exists(HMAC_KEY_PATH):
-        os.makedirs(os.path.dirname(HMAC_KEY_PATH), exist_ok=True)
-        os.chmod(os.path.dirname(HMAC_KEY_PATH), 0o700)
-        fd = os.open(HMAC_KEY_PATH, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o600)
-        with os.fdopen(fd, 'wb') as f:
+def get_hmac_key(key_path: Path | str | None = None) -> bytes:
+    target = Path(key_path) if key_path is not None else Path(HMAC_KEY_PATH)
+    if not target.exists() and not target.is_symlink():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(target.parent), 0o700)
+        fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as f:
             f.write(os.urandom(32))
-    with open(HMAC_KEY_PATH, 'rb') as f:
-        return f.read()
+            f.flush()
+            os.fsync(f.fileno())
+    fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"HMAC key target is not a regular file: {target}")
+        if st.st_uid != os.getuid():
+            raise ValueError(f"HMAC key ownership violation: uid={st.st_uid}")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH | stat.S_IRGRP | stat.S_IROTH):
+            raise ValueError(f"HMAC key permissions too permissive: {oct(stat.S_IMODE(st.st_mode))}")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read()
+        if len(data) < 16:
+            raise ValueError("HMAC key too short.")
+        return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_json_sidecar_secure(sidecar_path: Path | str, allowed_uids: set[int] | None = None) -> dict:
+    uids = allowed_uids if allowed_uids is not None else {os.getuid()}
+    fd = os.open(str(sidecar_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Sidecar is not a regular file: {sidecar_path}")
+        if st.st_nlink != 1:
+            raise ValueError(f"Sidecar unexpected hardlink count ({st.st_nlink}): {sidecar_path}")
+        if st.st_uid not in uids:
+            raise ValueError(f"Sidecar ownership violation (uid={st.st_uid}): {sidecar_path}")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ValueError(f"Sidecar is group/world writable: {sidecar_path}")
+        if st.st_size <= 0 or st.st_size > MAX_SIDECAR_BYTES:
+            raise ValueError(f"Sidecar size out of bounds ({st.st_size}B): {sidecar_path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as sf:
+            fd = -1
+            obj = json.load(sf)
+        if not isinstance(obj, dict):
+            raise ValueError(f"Sidecar JSON root must be an object: {sidecar_path}")
+        return obj
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _is_private_z3_record(rec: dict) -> bool:
+    if bool(rec.get("is_private_z3", False)):
+        return True
+    for k in ("provenance_class", "privacy_tier", "zone"):
+        if str(rec.get(k, "")).strip().upper() in _PRIVATE_LABELS:
+            return True
+    rec_id = str(rec.get("id", "")).lower()
+    return any(tok in rec_id for tok in _SENSITIVE_ID_TOKENS)
+
+
+def _sanitize_engram_metadata_for_log(metadata: dict) -> dict:
+    """Strip sensitive payload keys and redact summaries on Z3_PRIVATE engrams prior to audit logging."""
+    if not isinstance(metadata, dict):
+        return {"redacted": True, "reason": "non_dict_metadata"}
+    is_priv = _is_private_z3_record(metadata)
+    allowed_keys = (
+        "id", "snr", "age_s", "t_die_origin", "provenance_class", "privacy_tier",
+        "zone", "telemetry_sequence", "dtype", "vector_sha256",
+    )
+    if is_priv:
+        clean = {k: metadata[k] for k in allowed_keys if k in metadata}
+        clean["is_private_z3"] = True
+        clean["summary"] = "[REDACTED_Z3_PRIVATE]"
+        clean["metadata_policy"] = "Z3_PRIVATE_REDACTED"
+        return clean
+    clean = {k: v for k, v in metadata.items() if k not in ("raw_text", "content", "payload", "vector")}
+    if "summary" in clean:
+        clean["summary"] = str(clean["summary"])[:160]
+    clean["is_private_z3"] = False
+    return clean
 
 def hash_record(record, key):
     """Generates a deterministic HMAC-SHA256 hash of a JSON-serializable dict."""
@@ -82,13 +207,12 @@ def secure_load_engram(directory="/dev/shm", expected_dim=1024):
         
     valid_candidates.sort(reverse=True, key=lambda x: x[0])
     sidecar_path = valid_candidates[0][1]
-    engram_path = sidecar_path.replace('.json', '.npy')
+    engram_path = str(Path(sidecar_path).with_suffix(".npy"))
     expected_uid = os.getuid()
     allowed_uids = {expected_uid}
-    
-    # Verify Sidecar Metadata
-    with open(sidecar_path, 'r') as sf:
-        metadata = json.load(sf)
+
+    # Verify Sidecar Metadata via strict O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+    metadata = _read_json_sidecar_secure(sidecar_path, allowed_uids=allowed_uids)
         
     try:
         # [FIX: ENFORCED O_CLOEXEC & NOFOLLOW]
@@ -119,7 +243,13 @@ def secure_load_engram(directory="/dev/shm", expected_dim=1024):
         if vector_sha256 != metadata.get("vector_sha256"):
             raise ValueError("Integrity Clash: .npy payload hash does not match .json sidecar metadata.")
             
-        vector = np.frombuffer(raw_bytes, dtype=np.dtype(metadata.get("dtype", "float32")))
+        dtype_name = str(metadata.get("dtype", "float32"))
+        if dtype_name not in ("float32", "float64"):
+            raise ValueError(f"Disallowed sidecar dtype: {dtype_name!r}. Expected 'float32' or 'float64'.")
+        item_sz = np.dtype(dtype_name).itemsize
+        if len(raw_bytes) % item_sz != 0:
+            raise ValueError(f"Engram payload size ({len(raw_bytes)}B) misaligned for {dtype_name}.")
+        vector = np.frombuffer(raw_bytes, dtype=np.dtype(dtype_name))
         
         vector = np.asarray(vector)
         if vector.dtype not in (np.float32, np.float64):
@@ -142,35 +272,47 @@ def secure_load_engram(directory="/dev/shm", expected_dim=1024):
             os.close(fd)
         raise Exception(f"Schema Validation Failed: {e}")
 
-def capture_telemetry():
-    """Reads synchronized biophysical state using Seqlock paradigm."""
+def capture_telemetry(shm_path: Path | str | None = None):
+    """Reads synchronized 256B TLS2 biophysical state via O_RDONLY|O_NOFOLLOW mmap seqlock."""
+    target = Path(shm_path) if shm_path is not None else TELEMETRY_SHM_PATH
+    expected_size = ctypes.sizeof(BiophysicalState)
     try:
-        shm = shared_memory.SharedMemory(name="talos_telemetry")
-        expected_size = ctypes.sizeof(BiophysicalState)
-        if len(shm.buf) < expected_size:
-            shm.close()
-            return {"status": "DEGRADED", "error": "talos_telemetry SHM size mismatch"}
-            
+        fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return {"status": "DEGRADED", "error": "talos_telemetry SHM missing"}
+    except OSError as e:
+        return {"status": "DEGRADED", "error": f"talos_telemetry SHM open rejected: {e}"}
+
+    try:
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode) or st_f.st_size < expected_size:
+            return {"status": "DEGRADED", "error": f"talos_telemetry SHM size/type mismatch ({st_f.st_size}B < {expected_size}B)"}
+        mm = mmap.mmap(fd, expected_size, mmap.MAP_SHARED, mmap.PROT_READ)
         try:
-            # [FIX: SEQLOCK PROTOCOL TO PREVENT TORN READS]
             max_retries = 100
             for _ in range(max_retries):
-                seq1 = int.from_bytes(shm.buf[:8], sys.byteorder)
-                if seq1 % 2 != 0: continue
-                
-                raw_data = bytearray(shm.buf[:expected_size])
-                seq2 = int.from_bytes(raw_data[:8], sys.byteorder)
-                
-                if seq1 == seq2:
+                seq1 = int.from_bytes(mm[:8], sys.byteorder)
+                if seq1 & 1:
+                    continue
+                raw_data = bytes(mm[:expected_size])
+                seq2 = int.from_bytes(mm[:8], sys.byteorder)
+                if seq1 == seq2 and (seq1 & 1) == 0:
                     state = BiophysicalState.from_buffer_copy(raw_data)
-                    
-                    if not (math.isfinite(state.gradient_dvdt) and math.isfinite(state.kuramoto_r) and math.isfinite(state.certx_drift_d)):
+                    if int(state.npu_ext.abi_magic) != ABI_MAGIC_TLS2:
+                        return {
+                            "status": "DEGRADED",
+                            "error": f"TLS2 ABI magic mismatch: 0x{int(state.npu_ext.abi_magic):08x}",
+                        }
+                    if not (
+                        math.isfinite(state.gradient_dvdt)
+                        and math.isfinite(state.kuramoto_r)
+                        and math.isfinite(state.certx_drift_d)
+                        and math.isfinite(state.t_cpu)
+                    ):
                         return {"status": "DEGRADED", "error": "Non-finite values in telemetry payload"}
-                        
                     therm_state_int = int(state.thermal_state)
                     if therm_state_int not in THERMAL_STATE_MAP:
                         return {"status": "DEGRADED", "error": f"Unknown thermal_state enum: {therm_state_int}"}
-                        
                     return {
                         "status": "VALID",
                         "sequence": int(state.sequence),
@@ -178,15 +320,19 @@ def capture_telemetry():
                         "thermal_state": THERMAL_STATE_MAP[therm_state_int],
                         "gradient_dvdt": float(state.gradient_dvdt),
                         "kuramoto_r": float(state.kuramoto_r),
-                        "certx_drift": float(state.certx_drift_d)
+                        "certx_drift": float(state.certx_drift_d),
+                        "t_cpu": float(state.t_cpu),
+                        "dT_dt": float(state.dT_dt),
+                        "npu_brake_vote": int(state.npu_ext.npu_brake_vote),
+                        "abi_magic": f"0x{ABI_MAGIC_TLS2:08x}",
                     }
             return {"status": "DEGRADED", "error": "Seqlock torn read threshold exceeded"}
         finally:
-            shm.close()
-    except FileNotFoundError:
-        return {"status": "DEGRADED", "error": "talos_telemetry SHM missing"}
+            mm.close()
     except Exception as e:
         return {"status": "DEGRADED", "error": str(e)}
+    finally:
+        os.close(fd)
 
 def compute_cosine(vec_a, vec_b):
     if vec_a.ndim != 1 or vec_b.ndim != 1:
@@ -223,7 +369,7 @@ ARCHITECT_REVIEW_DIRECTIVES = ("[ENDORSE]", "[ANNOTATE]", "[QUARANTINE_ANCHOR]")
 
 
 def probe_snr_margin(trace_vec: np.ndarray, k_pairs: int, hyper_dim: int = 10240, warn_floor: float = 3.0) -> dict:
-    """Diagnostic 1: Plate theoretical SNR margin probe (warns strictly when SNR < 3.0)."""
+    """Diagnostic 1: Plate theoretical SNR bound (NOT measured from trace_vec; warns when SNR < 3.0)."""
     arr = np.asarray(trace_vec)
     k_eff = max(1, int(k_pairs))
     snr_lin = float(math.sqrt(float(hyper_dim) / float(2 * k_eff)))
@@ -233,6 +379,10 @@ def probe_snr_margin(trace_vec: np.ndarray, k_pairs: int, hyper_dim: int = 10240
         "hyper_dim": int(hyper_dim),
         "snr_linear": snr_lin,
         "snr_db": snr_db,
+        "theoretical_snr_linear": snr_lin,
+        "theoretical_snr_db": snr_db,
+        "snr_basis": "THEORETICAL_PLATE_IID_BOUND",
+        "measured_from_trace": False,
         "trace_norm": float(np.linalg.norm(arr)),
         "warning": bool(snr_lin < float(warn_floor)),
         "warn_floor": float(warn_floor),
@@ -240,22 +390,37 @@ def probe_snr_margin(trace_vec: np.ndarray, k_pairs: int, hyper_dim: int = 10240
 
 
 def probe_fft_spectral_flatness(vec: np.ndarray, flat_floor: float = 0.40) -> dict:
-    """Diagnostic 2: rFFT Wiener entropy / spectral flatness check for Plate i.i.d. validity."""
+    """Diagnostic 2: Empirical rFFT Wiener entropy / spectral flatness check for Plate i.i.d. validity."""
     arr = np.asarray(vec, dtype=np.float64).reshape(-1)
     if arr.size < 2 or not np.all(np.isfinite(arr)):
-        return {"spectral_flatness": 0.0, "flat_spectrum_ok": False}
+        return {
+            "spectral_flatness": 0.0,
+            "flat_spectrum_ok": False,
+            "measurement_basis": "EMPIRICAL_RFFT_WIENER_ENTROPY",
+            "measured_from_vector": False,
+        }
     spec = np.abs(np.fft.rfft(arr)) ** 2
     spec = spec[1:] if spec.size > 1 else spec
     arith = float(np.mean(spec))
     if arith <= 1e-18:
-        return {"spectral_flatness": 0.0, "flat_spectrum_ok": False}
+        return {
+            "spectral_flatness": 0.0,
+            "flat_spectrum_ok": False,
+            "measurement_basis": "EMPIRICAL_RFFT_WIENER_ENTROPY",
+            "measured_from_vector": True,
+        }
     geo = float(math.exp(float(np.mean(np.log(np.maximum(spec, 1e-18))))))
     flat = float(max(0.0, min(1.0, geo / arith)))
-    return {"spectral_flatness": flat, "flat_spectrum_ok": bool(flat >= float(flat_floor))}
+    return {
+        "spectral_flatness": flat,
+        "flat_spectrum_ok": bool(flat >= float(flat_floor)),
+        "measurement_basis": "EMPIRICAL_RFFT_WIENER_ENTROPY",
+        "measured_from_vector": True,
+    }
 
 
 def probe_top10_crosstalk_matrix(codebook_vectors: np.ndarray, labels=None) -> dict:
-    """Diagnostic 3: Top-10 Interference Cross-Talk Matrix (off-diagonal cosine bounds)."""
+    """Diagnostic 3: Top-10 Interference Cross-Talk Matrix (empirical off-diagonal cosine bounds)."""
     mat = np.asarray(codebook_vectors, dtype=np.float64)
     if mat.ndim != 2 or mat.shape[0] == 0:
         raise ValueError(f"Expected 2D non-empty codebook matrix, got shape={mat.shape}")
@@ -273,32 +438,79 @@ def probe_top10_crosstalk_matrix(codebook_vectors: np.ndarray, labels=None) -> d
         "matrix": np.round(gram, 5).tolist(),
         "max_abs_off_diag": float(np.max(off_vals)),
         "mean_abs_off_diag": float(np.mean(off_vals)),
+        "measurement_basis": "EMPIRICAL_GRAM_COSINE_MAX10",
     }
 
 
-def probe_codebook_provenance_map(engrams: list) -> list:
-    """Diagnostic 4: Codebook Provenance Map redacting Z3_PRIVATE payloads while exposing telemetry."""
+def load_engram_sidecars(directory: Path | str | None = None, max_files: int = 256) -> list[dict]:
+    """D-01: Securely discover and parse real talos_engram_*.json sidecars without reading raw .npy payloads."""
+    target_dir = Path(directory) if directory is not None else Path(os.environ.get("TALOS_ENGRAM_DIR", "/dev/shm"))
+    if not target_dir.is_dir():
+        return []
+    candidates = []
+    for path in glob.glob(str(target_dir / "talos_engram_*.json")):
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            candidates.append((st.st_mtime_ns, path))
+        except OSError as exc:
+            sys.stderr.write(f"[WARN] Skipped engram sidecar candidate {path}: {exc}\n")
+    candidates.sort(reverse=True, key=lambda x: x[0])
+    records: list[dict] = []
+    allowed_uids = {os.getuid()}
+    for _, sc_path in candidates[: max(1, int(max_files))]:
+        try:
+            meta = _read_json_sidecar_secure(sc_path, allowed_uids=allowed_uids)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            sys.stderr.write(f"[WARN] Rejected engram sidecar {sc_path}: {exc}\n")
+            continue
+        meta.setdefault("id", Path(sc_path).stem)
+        records.append(meta)
+    return records
+
+
+def probe_codebook_provenance_map(engrams: list, *, redact_private_ids: bool = False) -> list:
+    """Diagnostic 4 (D-02): Codebook Provenance Map enforcing Z3_PRIVATE redaction policy."""
     pmap = []
     for idx, rec in enumerate(engrams):
-        is_priv = bool(rec.get("is_private_z3", False))
+        if not isinstance(rec, dict):
+            continue
+        is_priv = _is_private_z3_record(rec)
+        raw_id = str(rec.get("id", f"engram_{idx}"))
+        out_id = (
+            f"z3_redacted_{hashlib.sha256(raw_id.encode('utf-8')).hexdigest()[:12]}"
+            if (is_priv and redact_private_ids)
+            else raw_id
+        )
         pmap.append({
-            "id": str(rec.get("id", f"engram_{idx}")),
+            "id": out_id,
             "snr": round(float(rec.get("snr", 0.0)), 3),
-            "age_s": round(float(rec.get("age_s", 0.0)), 2),
-            "t_die_origin": round(float(rec.get("t_die_origin", 45.0)), 2),
-            "provenance_class": str(rec.get("provenance_class", "EPISODIC")),
+            "age_s": None if (is_priv and redact_private_ids) else round(float(rec.get("age_s", 0.0)), 2),
+            "t_die_origin": None if (is_priv and redact_private_ids) else round(float(rec.get("t_die_origin", 45.0)), 2),
+            "provenance_class": "Z3_PRIVATE" if is_priv else str(rec.get("provenance_class", "EPISODIC")),
             "is_private_z3": is_priv,
             "summary": "[REDACTED_Z3_PRIVATE]" if is_priv else str(rec.get("summary", ""))[:160],
         })
     return pmap
 
 
-def export_human_review_report(engrams: list, output_path: Path = None) -> dict:
-    """Human-Machine Memory Bridge (--export-review) with Architect supervision directives."""
-    provenance = probe_codebook_provenance_map(engrams)
+def export_human_review_report(
+    engrams: list,
+    output_path: Path | None = None,
+    *,
+    source_mode: str = "CALLER_SUPPLIED",
+    redact_private_ids: bool = False,
+    source_directory: str | None = None,
+) -> dict:
+    """Human-Machine Memory Bridge (--export-review) with Architect supervision directives & 0600 atomic write."""
+    provenance = probe_codebook_provenance_map(engrams, redact_private_ids=redact_private_ids)
     report = {
         "schema": "talos_memory_review_v1",
         "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "source_mode": source_mode,
+        "source_directory": source_directory,
+        "metadata_policy": "Z3_PRIVATE_SUMMARY_AND_ID_REDACTED" if redact_private_ids else "Z3_PRIVATE_SUMMARY_REDACTED",
         "directives": list(ARCHITECT_REVIEW_DIRECTIVES),
         "engram_count": len(provenance),
         "items": [
@@ -309,11 +521,22 @@ def export_human_review_report(engrams: list, output_path: Path = None) -> dict:
             for item in provenance
         ],
     }
+    if len(provenance) == 0 and source_mode == "LIVE_SIDECAR_DIR":
+        report["warning"] = "no_engram_sidecars_found"
     if output_path is not None:
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        tmp_p = out_p.with_suffix(out_p.suffix + f".tmp.{os.getpid()}")
-        tmp_p.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+        tmp_p = out_p.with_name(f"{out_p.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        fd = os.open(str(tmp_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
         os.replace(str(tmp_p), str(out_p))
     return report
 
@@ -322,13 +545,37 @@ def main():
     if "--export-review" in sys.argv:
         idx = sys.argv.index("--export-review")
         out_arg = Path(sys.argv[idx + 1]) if (idx + 1) < len(sys.argv) and not sys.argv[idx + 1].startswith("--") else None
-        rep = export_human_review_report([], output_path=out_arg)
-        print(json.dumps({"export_review_ok": True, "engram_count": rep["engram_count"], "directives": rep["directives"]}))
+        engram_dir = Path(os.environ.get("TALOS_ENGRAM_DIR", "/dev/shm"))
+        if "--engram-dir" in sys.argv:
+            e_idx = sys.argv.index("--engram-dir")
+            if (e_idx + 1) >= len(sys.argv):
+                print(json.dumps({"export_review_ok": False, "error": "--engram-dir requires a path"}))
+                sys.exit(1)
+            engram_dir = Path(sys.argv[e_idx + 1])
+        redact_ids = "--redact-private-ids" in sys.argv
+        loaded_sidecars = load_engram_sidecars(engram_dir)
+        rep = export_human_review_report(
+            loaded_sidecars,
+            output_path=out_arg,
+            source_mode="LIVE_SIDECAR_DIR",
+            redact_private_ids=redact_ids,
+            source_directory=str(engram_dir),
+        )
+        out_summary = {
+            "export_review_ok": True,
+            "source_mode": rep["source_mode"],
+            "metadata_policy": rep["metadata_policy"],
+            "engram_count": rep["engram_count"],
+            "directives": rep["directives"],
+        }
+        if "warning" in rep:
+            out_summary["warning"] = rep["warning"]
+        print(json.dumps(out_summary))
         return
 
 
 # --- 1. SAFE BOOTSTRAP & DEPENDENCY GUARD ---
-    COGNITIVE_PLANE_PATH = os.environ.get("TALOS_COGNITIVE_PLANE", "/home/croudabush/talos-o/cognitive_plane")
+    COGNITIVE_PLANE_PATH = os.environ.get("TALOS_COGNITIVE_PLANE", str(TALOS_ROOT / "cognitive_plane"))
     base_path = Path(COGNITIVE_PLANE_PATH).resolve()
     
     if not base_path.is_dir():
@@ -429,10 +676,10 @@ def main():
     print("\033[93m[DECODER] Initiating Uncalibrated Heuristic Cosine Similarity Sweep...\033[0m\n")
 
     # --- 4. SCORING ENGINE & HASH-CHAINED REPORTER ---
-    LOG_DIR = "/home/croudabush/talos-o/logs"
-    os.makedirs(LOG_DIR, exist_ok=True)
-    os.chmod(LOG_DIR, 0o700)
-    LOG_FILE = os.path.join(LOG_DIR, "decoder_audit.jsonl")
+    log_dir = str(LOG_DIR)
+    os.makedirs(log_dir, exist_ok=True)
+    os.chmod(log_dir, 0o700)
+    LOG_FILE = os.path.join(log_dir, "decoder_audit.jsonl")
     
     hmac_key = get_hmac_key()
 
@@ -440,7 +687,8 @@ def main():
     try:
         with open(__file__, 'rb') as sf:
             script_hash = hashlib.sha256(sf.read()).hexdigest()
-    except Exception:
+    except OSError as exc:
+        sys.stderr.write(f"[WARN] Failed to hash decoder script: {exc}\n")
         script_hash = "UNKNOWN"
         
     prev_chain_hash = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -463,7 +711,7 @@ def main():
         "numpy_version": np.__version__,
         "python_version": sys.version.split()[0],
         "telemetry": system_telemetry,
-        "engram_metadata": engram_metadata,
+        "engram_metadata": _sanitize_engram_metadata_for_log(engram_metadata),
         "prev_hash": prev_chain_hash
     }
     header_record["record_hash"] = hash_record(header_record, hmac_key)
@@ -561,7 +809,7 @@ def main():
         log_dir = os.path.dirname(LOG_FILE)
         is_new_file = not os.path.exists(LOG_FILE)
         
-        fd = os.open(LOG_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o600)
+        fd = os.open(LOG_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         
         # [FIX: LOG FILE PROVENANCE & PERMISSIONS CHECK]
         st = os.fstat(fd)
