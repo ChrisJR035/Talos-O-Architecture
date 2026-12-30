@@ -408,7 +408,10 @@ class TalosJEPA:
                 "abi_magic": hex(int(ov.abi_magic)),
                 "t_cpu_c": float(snap.t_cpu),
                 "dT_dt": float(snap.dT_dt),
-                "t_pred_margin_c": float(snap.projected_constraint_deviation[0]),
+                # talos_npu_daemon.cpp:1467 writes deviation = t_pred_5s - T_warn (negative = safe);
+                # thermal margin is T_warn - t_pred_5s (positive = safe headroom remaining).
+                "t_pred_deviation_c": float(snap.projected_constraint_deviation[0]),
+                "t_pred_margin_c": -float(snap.projected_constraint_deviation[0]),
                 "kuramoto_r": float(snap.kuramoto_r),
                 "pkg_power_mw": int(snap.ebpf_pkg_power_mw),
                 "npu_active_cols": int(snap.ebpf_npu_active_cols),

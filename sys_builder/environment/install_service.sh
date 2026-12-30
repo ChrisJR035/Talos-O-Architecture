@@ -1,166 +1,87 @@
-#!/bin/bash
-# TALOS-O SERVICE INSTALLER
-# Registers the Sovereign Organism as a Systemd Service
+#!/usr/bin/env bash
+# TALOS-O SERVICE INSTALLER (Wave 17A / Phase 10E Sovereign Strix Halo)
+# Registers talos-omni.service bound to active talos-npu-brainstem.service & talos-cortex.slice.
+set -euo pipefail
 
-set -e
+USER_NAME="${SUDO_USER:-$(whoami)}"
+USER_HOME="$(getent passwd "${USER_NAME}" | cut -d: -f6)"
+TALOS_ROOT="${TALOS_ROOT:-${USER_HOME}/talos-o}"
+TALOS_RUN="${TALOS_ROOT}/bin/talos-run"
+VENV_PYTHON="${TALOS_ROOT}/cognitive_plane/venv/bin/python3"
+DAEMON_SCRIPT="${TALOS_ROOT}/cognitive_plane/talos_daemon.py"
 
-# Define Paths
-# [FIX: PRIVILEGE CONTEXT PRESERVATION] 
-# Always resolve to the human Architect, even if executed under sudo.
-USER_NAME=${SUDO_USER:-$(whoami)}
-TALOS_ROOT="/home/$USER_NAME/talos-o"
-VENV_PYTHON="$TALOS_ROOT/cognitive_plane/venv/bin/python3"
-DAEMON_SCRIPT="$TALOS_ROOT/cognitive_plane/talos_daemon.py"
+echo "[-] Validating Phase 10E Sovereign Environment..."
+for req in "${TALOS_RUN}" "${VENV_PYTHON}" "${DAEMON_SCRIPT}"; do
+    if [ ! -e "${req}" ]; then
+        echo "[!] Error: Required sovereign runtime artifact missing: ${req}" >&2
+        exit 1
+    fi
+done
 
-echo "[-] Validating Environment..."
-if [ ! -f "$VENV_PYTHON" ]; then
-    echo "[!] Error: Virtual Environment Python not found at $VENV_PYTHON"
+if ! systemctl list-unit-files talos-npu-brainstem.service --no-pager | grep -q "talos-npu-brainstem.service"; then
+    echo "[!] Error: talos-npu-brainstem.service not installed. Install sys_builder/npu_v2/systemd units first." >&2
     exit 1
 fi
 
-if [ ! -f "$DAEMON_SCRIPT" ]; then
-    echo "[!] Error: Daemon script not found at $DAEMON_SCRIPT"
-    exit 1
-fi
-
-echo "[-] Resolving dynamic library paths..."
-TORCH_LIB=$($VENV_PYTHON -c "import torch, os; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))" 2>/dev/null || echo "$TALOS_ROOT/cognitive_plane/venv/lib/python3.13t/site-packages/torch/lib")
-
-echo "[-] Forging Autonomic Brainstem Service..."
-
-cat << EOF | sudo tee /etc/systemd/system/talos-brainstem.service > /dev/null
+echo "[-] Installing hardened Phase 10E /etc/systemd/system/talos-omni.service..."
+sudo tee /etc/systemd/system/talos-omni.service >/dev/null <<UNIT_INNER_EOF
 [Unit]
-Description=Talos-O Autonomic Brainstem (XDNA 2 Failsafe)
-DefaultDependencies=no
+Description=Talos-O Cognitive Daemon (Strix Halo — Phase 10E Qwen4-35B-A3B + MTP-Q8_0)
+Documentation=https://github.com/ChrisJR035/Talos-O-Architecture
+Requires=talos-npu-brainstem.service
+After=network.target talos-npu-brainstem.service talos-autonomic-guard.service talos-dmem-guard.service
+Wants=talos-autonomic-guard.service talos-scx.service talos-ec-fan-curve.service
 
 [Service]
-Type=simple
-User=root
-Group=root
-# [AXIOM 5: SOVEREIGNTY] Explicitly link the Sovereign XRT Shim
-Environment="LD_LIBRARY_PATH=$TALOS_ROOT/sys_builder/xrt_local/lib64"
-ExecStart=$TALOS_ROOT/cognitive_plane/cortex/talos_npu_daemon
-
-# [AXIOM 10: ABSOLUTE SURVIVAL] Make the hardware failsafe invisible to the OOM Killer
-OOMScoreAdjust=-1000
-LimitMEMLOCK=infinity
-
-Restart=always
-RestartSec=1
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-echo "[-] Creating Cortex Service File..."
-
-# [FIX: SYSTEMD SYNTAX & XNACK INJECTION]
-# Systemd does not require internal quotes for Environment variables.
-# Added HSA_XNACK=1 to ensure the Daemon survives SVA memory polling.
-
-# [FIX: BASH INTERPOLATION] Using 'tee' prevents the shell from swallowing the \$f loop variable.
-cat << EOF | sudo tee /etc/systemd/system/talos-omni.service > /dev/null
-[Unit]
-Description=Talos-O Cognitive Daemon (Strix Halo)
-Requires=talos-brainstem.service
-After=network.target talos-brainstem.service
-
-[Service]
-# [PHASE 5 FIX: NOTIFY SYSTEMD SYNC]
-# Changing Type=simple to Type=notify commands Systemd to wait for our explicit
-# READY=1 signal before starting the watchdog timers, preventing boot-time assassinations.
 Type=notify
 NotifyAccess=all
-KillMode=process
-User=$USER_NAME
-Group=$USER_NAME
-# [Phase 8B Fix: /run/talos owned exclusively by talos-npu-brainstem.service] RuntimeDirectory=talos
+Slice=talos-cortex.slice
+KillMode=mixed
+User=${USER_NAME}
+Group=${USER_NAME}
 
-# [FIX: SYSTEMD HARDWARE PRIVILEGE INJECTION]
-# Elevate execution boundaries to manage physical hardware registers and SCHED_FIFO 99 without crashing.
 CapabilityBoundingSet=CAP_SYS_NICE CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_NET_ADMIN
 AmbientCapabilities=CAP_SYS_NICE CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_NET_ADMIN
 
-WorkingDirectory=$TALOS_ROOT/cognitive_plane
+WorkingDirectory=${TALOS_ROOT}/cognitive_plane
 
-# [FIX: THE SYSTEMD ASSASSINATION CURE]
-# Widen timeouts to allow deep, thermally throttled 1.5GHz thoughts to complete naturally.
-# Grants Talos 300 seconds (5 minutes) to securely wrap up its execution state.
-# [PHASE 5 FIX: INFINITE BOOT HORIZON] Systemd must yield to physical I/O constraints.
 TimeoutStartSec=infinity
 TimeoutStopSec=300
 WatchdogSec=300
-
 LimitMEMLOCK=infinity
-# ---------------------------------------------------------
 
-# --- THE THERMAL CAGE (PRE-IGNITION) ---
-# Systemd forces all cores to minimum clock speeds before Python executes
+# Pre-ignition thermal cage (EPP=power until sd_notify READY=1; never unlink live brainstem /dev/shm/talos_telemetry)
 ExecStartPre=+/bin/sh -c 'for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo power > "\$f" 2>/dev/null || true; done'
 
-# --- SHARED MEMORY EXORCISM ---
-# Purge stale root-owned POSIX shared memory segments from previous crashed iterations
-# to prevent PermissionError (Errno 13) on /talos_telemetry during Cortex boot.
-ExecStartPre=+/bin/sh -c "rm -f /dev/shm/talos_* 2>/dev/null || true"
+# SELinux-safe shell exec through sovereign Phase 8B/10E talos-run launcher (TheRock HIP 7.15.0 + No-GIL + TunableOp)
+ExecStart=/bin/sh -c 'exec ${TALOS_RUN} ${VENV_PYTHON} -u ${DAEMON_SCRIPT}'
 
-# --- THE COGNITIVE LOOP ---
-# [FIX: SELINUX MEMBRANE BYPASS] Wrap the execution in the trusted system shell
-# to prevent systemd from direct-executing a user-space virtual environment binary.
-ExecStart=/bin/sh -c "exec $VENV_PYTHON $DAEMON_SCRIPT"
-
-# --- THE THERMAL RELEASE (POST-IGNITION) ---
-# Systemd restores frequency scaling ONLY after Python signals sd_notify "READY=1"
+# Post-ignition thermal release (runs only after READY=1)
 ExecStartPost=+/bin/sh -c 'for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo balance_performance > "\$f" 2>/dev/null || true; done'
 
-# Auto-Restart on crash (Resilience)
-Restart=always
+Restart=on-failure
 RestartSec=5
 
-# Logs
 StandardOutput=journal
 StandardError=journal
 
-# Strix Halo Optimization Flags (Future Proofing)
-# [FIX: SYSTEMD JIT COMPILATION ISOLATION]
-# Systemd strips HOME, CACHE, and PATH. ROCm requires HOME to write ~/.cache/hip kernels,
-# and PATH to find the LLVM/Clang compiler. Without these, PyTorch fails to compile
-# native memory kernels and throws 'device kernel image is invalid'.
-Environment=HOME=/home/$USER_NAME
-Environment=XDG_CACHE_HOME=/home/$USER_NAME/.cache
-Environment=PATH=$TALOS_ROOT/cognitive_plane/venv/bin:/home/$USER_NAME/rocm-native/bin:/home/$USER_NAME/rocm-native/llvm/bin:/usr/local/bin:/usr/bin:/bin:/opt/rocm/bin
-# [FIX: JIT COMPILER HARDWARE TARGET] Explicitly define the ROCm path and target architecture
-# for Strix Halo so the JIT compiler builds a valid device kernel image.
-Environment=ROCM_PATH=/home/$USER_NAME/rocm-native
-Environment=CMAKE_PREFIX_PATH=/home/$USER_NAME/rocm-native
-Environment=PYTORCH_ROCM_ARCH=gfx1151
-# [FIX: GHOST MASQUERADE ALIGNMENT] Matches deploy_halo.sh to prevent MIOpen fractures
-# [Phase 8B Retired] Environment=HSA_OVERRIDE_GFX_VERSION=11.5.1
-Environment=HIP_VISIBLE_DEVICES=0
-Environment=HSA_XNACK=1
-Environment=HSA_ENABLE_SDMA=0
-# [Phase 8B Retired] Environment=HIP_HOST_COHERENT=1
-Environment=PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.8,max_split_size_mb:512
-
-# [FIX: SYSTEMD ENVIRONMENT ISOLATION]
-# Injecting the exact ROCm paths and runtime flags from activate_talos.sh
-# Ensure the path is explicitly resolved to the home directory of the Architect
-Environment=LD_LIBRARY_PATH=$TORCH_LIB:/home/$USER_NAME/rocm-native/lib:/home/$USER_NAME/rocm-native/llvm/lib:/usr/lib64:/usr/lib64/rocm/lib:/usr/local/lib
-Environment=HIPBLASLT_DISABLE=1
-Environment=GPU_MAX_HW_QUEUES=4
-Environment=HSA_ENABLE_INTERRUPT=0
+Environment=HOME=${USER_HOME}
+Environment=XDG_CACHE_HOME=${USER_HOME}/.cache
+Environment=XDG_RUNTIME_DIR=/run/talos
+Environment=TALOS_ROOT=${TALOS_ROOT}
+Environment=TALOS_PID_FILE=/run/talos/talos_daemon.pid
+Environment=HSA_ASYNC_EVENTS_POLL_US=100
+Environment=HSA_BUSY_WAIT_POLL_US=20
 Environment=AMDR_WAVEFRONT_SIZE=32
-Environment=PYTHON_GIL=0
 Environment=PYTHONFAULTHANDLER=1
-# [FIX: THE BUFFER TRAP] Forces Python to stream stdout directly to the journal without 8KB block-buffering.
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
 WantedBy=multi-user.target
-EOF
+UNIT_INNER_EOF
 
-echo "[-] Reloading Daemon..."
+echo "[-] Reloading systemd & verifying unit..."
 sudo systemctl daemon-reload
-sudo systemctl enable talos-brainstem.service
+systemd-analyze verify /etc/systemd/system/talos-omni.service
 sudo systemctl enable talos-omni.service
-
-echo "[+] SUCCESS: talos-brainstem.service and talos-omni.service registered and enabled."
+echo "[+] SUCCESS: talos-omni.service installed and bound to talos-npu-brainstem.service & talos-cortex.slice."

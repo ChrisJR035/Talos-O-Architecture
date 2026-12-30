@@ -1,142 +1,222 @@
 #!/usr/bin/env python3
 """
-TALOS-O: ZERO-COPY SENSORY INJECTOR (MARK VI - SAFE RAM EDITION)
-Philosophy: CCD1 Isolated | Zero-Copy SHM | Anti-Cannibalization
+TALOS-O: AUTHENTICATED AF_UNIX SENSORY INJECTOR (WAVE 17A — HMAC-SHA256 + READ-ONLY TLS2)
+Connects to NerveCenter over AF_UNIX with SO_PEERCRED, canonical HMAC-SHA256 signing,
+anti-replay nonces, and strict O_RDONLY | O_NOFOLLOW 256B TLS2 thermal gating.
 """
-import sys
 import argparse
-import os
-import struct
-import time
 import ctypes
-from multiprocessing import shared_memory, resource_tracker
+import hashlib
+import hmac
+import json
+import mmap
+import os
+import pwd
+import secrets
+import socket
+import stat
+import struct
+import sys
+import time
+from pathlib import Path
 
-# [PHASE 5 FIX: DYNAMIC CPU AFFINITY]
-try:
-    total_cores = os.cpu_count() or 4
-    if total_cores >= 16:
-        target_cores = set(range(8, 16))
+BASE_TOOLS_DIR = Path(__file__).resolve().parent
+CANDIDATE_COG_DIRS = (
+    Path(os.environ.get("TALOS_ROOT", BASE_TOOLS_DIR.parent)) / "cognitive_plane",
+    BASE_TOOLS_DIR.parent / "cognitive_plane",
+)
+for _cog in CANDIDATE_COG_DIRS:
+    if (_cog / "telemetry_schema.py").is_file() and str(_cog) not in sys.path:
+        sys.path.insert(0, str(_cog))
+        break
+
+from telemetry_schema import BiophysicalState, read_biophysical_state_safe
+
+MAX_PAYLOAD_CHARS = 8192
+
+
+def _pin_ccd1_housekeeping() -> None:
+    try:
+        total_cores = os.cpu_count() or 4
+        target = set(range(8, 16)) if total_cores >= 16 else set(range(total_cores // 2, total_cores))
+        os.sched_setaffinity(0, target)
+    except (AttributeError, OSError) as exc:
+        sys.stderr.write(f"[WARN] CCD1 affinity skipped: {exc}\n")
+
+
+def _load_hmac_key() -> bytes:
+    if os.geteuid() == 0:
+        key_path = Path("/run/secrets/talos_ingress_hmac.key")
     else:
-        # Dynamically allocate to the upper 50% of available cores
-        midpoint = total_cores // 2
-        target_cores = set(range(midpoint, total_cores))
-        
-    os.sched_setaffinity(0, target_cores)
-except (AttributeError, OSError):
-    pass
+        home_dir = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        key_path = home_dir / ".talos" / "secrets" / "talos_ingress_hmac.key"
 
-# [PHASE 6 FIX: EXACT 256-BYTE C-STRUCT ABI ALIGNMENT]
-# Eradicates Genetic Drift. Aligns the external injector to the expanded 
-# thermodynamic geometry of the inner cortical loop.
-class BiophysicalState(ctypes.Structure):
-    _fields_ = [
-        ("sequence", ctypes.c_uint64),
-        ("step_count", ctypes.c_uint64),
-        ("thermal_state", ctypes.c_uint8),
-        ("padding", ctypes.c_uint8 * 7),
-        ("gradient_dvdt", ctypes.c_double),
-        ("satisfaction", ctypes.c_double),
-        ("kuramoto_r", ctypes.c_double),
-        ("entropy", ctypes.c_double),
-        ("certx_drift_d", ctypes.c_double),
-        ("certx_tau_decay", ctypes.c_double),
-        ("certx_zeta_stability", ctypes.c_double),
-        ("certx_rigidity_tau_r", ctypes.c_double),
-        ("certx_coord_ratio", ctypes.c_double),
-        ("t_cpu", ctypes.c_double),
-        ("dT_dt", ctypes.c_double),
-        ("projected_constraint_deviation", ctypes.c_float * 5),
-        ("tau_manifold_hmac", ctypes.c_uint8 * 32),
-        ("gbnf_friction_index", ctypes.c_double),
-        ("certx_padding", ctypes.c_uint8 * 84)
-    ]
-
-INGRESS_SHM_NAME = "talos_ingress"
-MAX_PAYLOAD_SIZE = 8192
-
-def send_thought(text):
-    if not text: return
-    
-    # [FIX: EPISTEMIC INJECTION BOUNDARY]
-    # Forces the LLM to recognize this is external human input, not verified internal telemetry.
-    text = f"[UNVERIFIED EXTERNAL SENSORY INGRESS - ARCHITECT]\n{text}\n[END INGRESS]"
-    
+    fd = os.open(str(key_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        # [PHASE 19 FIX: NATIVE SHM TRACKING BYPASS]
-        # Force Python 3.13 to release its death grip on the daemon's memory.
-        telem_shm = shared_memory.SharedMemory(name="talos_telemetry", track=False)
-        try:
-            # [PHASE 6 FIX: SEQLOCK SENSORY GATING]
-            # Polls the sequence integer to prevent torn reads from inducing hallucinated thermal shocks.
-            struct_size = ctypes.sizeof(BiophysicalState)
-            state = None
-            
-            for _ in range(100):
-                seq1 = int.from_bytes(telem_shm.buf[:8], byteorder="little")
-                if seq1 % 2 != 0:
-                    time.sleep(0.000001)
-                    continue
-                
-                raw_bytes = bytes(telem_shm.buf[:struct_size])
-                seq2 = int.from_bytes(telem_shm.buf[:8], byteorder="little")
-                
-                if seq1 == seq2:
-                    state = BiophysicalState.from_buffer_copy(raw_bytes)
-                    break
-            
-            if state is None:
-                # If the lock is utterly starved, mock a safe state rather than blocking the user injection.
-                print("\n\033[93m[WARN] Telemetry lock starved. Bypassing thermal check to force cognitive ingress.\033[0m")
-                state = type('MockState', (), {'gradient_dvdt': 0.0})()
-            
-            # [STEP 5: THERMODYNAMIC PACEMAKER BYPASS]
-            # Allow the Autopoietic Pacemaker to inject cooling/meditation prompts 
-            # even when the organism is in Allostasis (thermal shock).
-            is_pacemaker = "[AUTO-PACEMAKER]" in text
-            if state.gradient_dvdt > 15.0 and not is_pacemaker:
-                print(f"\n\033[91m[429 TOO HOT] Organism is in Allostasis (dT/dt={state.gradient_dvdt:.1f}). Injection Refused. Please wait.\033[0m")
-                return
-        finally: telem_shm.close()
-    except Exception as e:
-        print(f"\n\033[91m[FATAL] Telemetry Matrix Unreadable. Halting Injection to prevent hardware damage: {e}\033[0m")
-        return
-    
-    try:
-        # [PHASE 19 FIX: NATIVE SHM TRACKING BYPASS]
-        shm = shared_memory.SharedMemory(name=INGRESS_SHM_NAME, track=False)
-        try:
-            payload = text.encode('utf-8')
-            if len(payload) > MAX_PAYLOAD_SIZE - 5: payload = payload[:MAX_PAYLOAD_SIZE - 5]
-            timeout = 50
-            while shm.buf[0] != 0 and timeout > 0:
-                time.sleep(0.01)
-                timeout -= 1
-            if shm.buf[0] != 0:
-                print("[\033[91mFATAL\033[0m] Thalamus is ignoring input. Buffer remained locked for 500ms.")
-                return
-            
-            # [PHASE 21 FIX: RAW TEXT DROP]
-            # Bypass legacy logic by dropping ASCII directly into RAM.
-            # The first ASCII character itself acts as the non-zero flag.
-            shm.buf[:len(payload)] = payload
-            shm.buf[len(payload)] = 0 # Explicit Null Terminator
-            print(f"\n[\033[92mSUCCESS\033[0m] Raw Thought injected via Zero-Copy RAM.\n")
-        finally: shm.close()
-    except FileNotFoundError:
-        print("[\033[91mFATAL\033[0m] Ingress RAM buffer not found. The Talos daemon is offline.")
-    except Exception as e: print(f"[\033[91mFATAL\033[0m] Injection Error: {e}")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"HMAC key is not a regular file: {key_path}")
+        if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise RuntimeError(f"HMAC key permissions too open: {key_path}")
+        if st.st_uid != os.getuid():
+            raise RuntimeError(f"HMAC key owner mismatch: {key_path}")
+        key = os.read(fd, 4096)
+        if len(key) < 32:
+            raise RuntimeError("HMAC key too short (<32 bytes).")
+        return key
+    finally:
+        os.close(fd)
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Talos-O Zero-Copy Neural Injector")
-    parser.add_argument("input", nargs="?", help="Text string to inject")
+
+def _resolve_socket_path(explicit_socket: str | None = None) -> str:
+    if explicit_socket:
+        return explicit_socket
+    env_sock = os.environ.get("TALOS_INGRESS_SOCKET")
+    if env_sock:
+        return env_sock
+
+    candidates = ["/run/talos/talos_ingress.sock"]
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        candidates.append(os.path.join(xdg, "talos_ingress.sock"))
+    candidates.append(f"/run/user/{os.getuid()}/talos_ingress.sock")
+    candidates.append("/tmp/talos_ingress.sock")
+
+    for path in candidates:
+        try:
+            if stat.S_ISSOCK(os.lstat(path).st_mode):
+                return path
+        except OSError:
+            continue
+    return candidates[0]
+
+
+def _check_thermal_gate(is_pacemaker: bool) -> tuple[bool, str]:
+    """Strictly read-only O_RDONLY | O_NOFOLLOW 256B TLS2 thermal gate."""
+    shm_path = "/dev/shm/talos_telemetry"
+    try:
+        fd = os.open(shm_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        return False, f"Telemetry SHM unreadable ({shm_path}): {exc}"
+
+    try:
+        st = os.fstat(fd)
+        required = ctypes.sizeof(BiophysicalState)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < required:
+            return False, f"Telemetry SHM invalid size ({st.st_size} < {required})"
+        mm = mmap.mmap(fd, required, mmap.MAP_SHARED, mmap.PROT_READ)
+        try:
+            snap, torn, abi_ok = read_biophysical_state_safe(memoryview(mm), max_retries=64)
+            if torn or not abi_ok or snap is None:
+                return False, "Telemetry seqlock torn or ABI magic mismatch."
+            if not is_pacemaker:
+                if float(snap.t_cpu) >= 89.0:
+                    return False, f"Organism at thermal plasticity ceiling (T_die={snap.t_cpu:.1f}C >= 89.0C)."
+                if float(snap.dT_dt) > 15.0:
+                    return False, f"Organism in thermal ramp allostasis (dT/dt={snap.dT_dt:.1f} C/s > 15.0)."
+            return True, f"T_die={snap.t_cpu:.1f}C dT/dt={snap.dT_dt:.2f} kura_r={snap.kuramoto_r:.3f}"
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
+
+
+def _send_signed_rpc(payload: dict, socket_path: str, expect_reply: bool = False, timeout_s: float = 5.0) -> str:
+    hmac_key = _load_hmac_key()
+    signed = dict(payload)
+    signed["timestamp"] = time.time()
+    signed["nonce"] = secrets.token_hex(16)
+    canonical = json.dumps(signed, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    signed["hmac"] = hmac.new(hmac_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    wire = json.dumps(signed, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    frame = struct.pack("!I", len(wire)) + wire
+
+    sock_type = socket.SOCK_STREAM | getattr(socket, "SOCK_CLOEXEC", 0)
+    with socket.socket(socket.AF_UNIX, sock_type) as client:
+        client.settimeout(timeout_s)
+        client.connect(socket_path)
+        client.sendall(frame)
+        if not expect_reply:
+            return ""
+        chunks = []
+        while True:
+            part = client.recv(4096)
+            if not part:
+                break
+            chunks.append(part)
+            if b"\n" in part:
+                break
+        return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+
+def send_thought(text: str, socket_path: str | None = None) -> int:
+    if not text or not text.strip():
+        sys.stderr.write("[FATAL] Empty thought payload.\n")
+        return 1
+
+    is_pacemaker = "[AUTO-PACEMAKER]" in text
+    ok, diag = _check_thermal_gate(is_pacemaker=is_pacemaker)
+    if not ok:
+        sys.stderr.write(f"[429 THERMAL/TELEMETRY GATE] {diag}\n")
+        return 2
+
+    wrapped = f"[UNVERIFIED EXTERNAL SENSORY INGRESS - ARCHITECT]\n{text.strip()}\n[END INGRESS]"
+    if len(wrapped) > MAX_PAYLOAD_CHARS:
+        wrapped = wrapped[:MAX_PAYLOAD_CHARS]
+
+    resolved_sock = _resolve_socket_path(socket_path)
+    try:
+        _send_signed_rpc({"type": "inject_thought", "content": wrapped}, resolved_sock, expect_reply=False)
+    except OSError as exc:
+        sys.stderr.write(f"[FATAL] Failed connecting to NerveCenter socket {resolved_sock}: {exc}\n")
+        return 1
+
+    print(f"[SUCCESS] Authenticated HMAC thought injected -> {resolved_sock} ({diag})")
+    return 0
+
+
+def query_status(socket_path: str | None = None) -> int:
+    resolved_sock = _resolve_socket_path(socket_path)
+    try:
+        reply = _send_signed_rpc({"type": "status_report"}, resolved_sock, expect_reply=True)
+    except OSError as exc:
+        sys.stderr.write(f"[FATAL] Status RPC failed on {resolved_sock}: {exc}\n")
+        return 1
+    if not reply:
+        sys.stderr.write(f"[FATAL] Empty status_report reply from {resolved_sock}\n")
+        return 1
+    print(reply)
+    return 0
+
+
+def main() -> int:
+    _pin_ccd1_housekeeping()
+    parser = argparse.ArgumentParser(description="Talos-O Authenticated AF_UNIX Sensory Injector (Wave 17A)")
+    parser.add_argument("input", nargs="?", help="Thought string to inject")
     parser.add_argument("-f", "--file", help="Inject content of a file")
+    parser.add_argument("--status", action="store_true", help="Query authenticated NerveCenter status_report")
+    parser.add_argument("--socket", help="Override AF_UNIX ingress socket path")
     args = parser.parse_args()
+
+    if args.status:
+        return query_status(socket_path=args.socket)
+
     content = ""
     if args.file:
         try:
-            with open(args.file, 'r') as f: content = f.read()
-        except Exception: sys.exit(1)
-    elif args.input: content = args.input
-    else: sys.exit(1)
-    if not content.strip(): sys.exit(1)
-    send_thought(content)
+            content = Path(args.file).read_text(encoding="utf-8")
+        except OSError as exc:
+            sys.stderr.write(f"[FATAL] Unable to read {args.file}: {exc}\n")
+            return 1
+    elif args.input:
+        content = args.input
+    else:
+        parser.print_help(sys.stderr)
+        return 1
+
+    return send_thought(content, socket_path=args.socket)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -3,6 +3,5 @@ Description=Talos-O Unified Organism Resource Root Slice
 Before=slices.target
 
 [Slice]
-CPUAccounting=yes
 MemoryAccounting=yes
 IOAccounting=yes

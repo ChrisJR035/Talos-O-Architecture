@@ -323,6 +323,7 @@ try:
             self.repeat_penalty = float(repeat_penalty)
             self._active_resp_lock = threading.Lock()
             self._active_resp = None
+            self._abort_event = threading.Event()
             self._proc = None
             self._log_fh = None
 
@@ -426,6 +427,7 @@ try:
             return None
 
         def abort_active_request(self) -> None:
+            self._abort_event.set()
             with self._active_resp_lock:
                 resp = self._active_resp
             if resp is not None:
@@ -466,26 +468,36 @@ try:
                 data=json.dumps(payload).encode("utf-8"),
                 headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
             )
+            self._abort_event.clear()
             resp = urllib.request.urlopen(req, timeout=240)
             with self._active_resp_lock:
                 self._active_resp = resp
             try:
-                for raw_line in resp:
-                    if preemption_manager is not None and preemption_manager.is_preempted():
-                        emit_log("WARNING", "THERMAL", "rdna-boosts stream preempted by Cerberus.")
-                        break
-                    line = raw_line.decode("utf-8", errors="ignore").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    body = line[5:].strip()
-                    if not body or body == "[DONE]":
-                        break
-                    chunk = json.loads(body)
-                    content = chunk.get("content", "")
-                    if content:
-                        yield content
-                    if chunk.get("stop"):
-                        break
+                try:
+                    for raw_line in resp:
+                        if self._abort_event.is_set():
+                            emit_log("INFO", "BODY", "rdna-boosts stream halted cleanly on shutdown/abort.")
+                            break
+                        if preemption_manager is not None and preemption_manager.is_preempted():
+                            emit_log("WARNING", "THERMAL", "rdna-boosts stream preempted by Cerberus.")
+                            break
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        body = line[5:].strip()
+                        if not body or body == "[DONE]":
+                            break
+                        chunk = json.loads(body)
+                        content = chunk.get("content", "")
+                        if content:
+                            yield content
+                        if chunk.get("stop"):
+                            break
+                except (AttributeError, ValueError, OSError) as stream_exc:
+                    if self._abort_event.is_set() or (preemption_manager is not None and preemption_manager.is_preempted()):
+                        emit_log("INFO", "BODY", "rdna-boosts SSE stream closed cleanly during abort/preemption.")
+                    else:
+                        raise stream_exc
             finally:
                 with self._active_resp_lock:
                     self._active_resp = None
