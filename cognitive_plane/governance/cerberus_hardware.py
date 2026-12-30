@@ -369,6 +369,13 @@ class BioIOS:
         self.last_brake_time = 0.0
         self.aletheic_clamp_active = False
         self.post_mortem_latch = False
+        self.phoenix_checkpoint_enabled = os.environ.get("TALOS_PHOENIX_HOOK", "0") == "1"
+        self.phoenix_bin = Path(os.environ.get("TALOS_PHOENIX_BIN", "/usr/local/libexec/talos-phoenix-v2.py"))
+        self.phoenix_state_dir = os.environ.get("TALOS_PHOENIX_STATE_DIR") or None
+        self.phoenix_debounce_s = 10.0
+        self.last_phoenix_checkpoint_ts = 0.0
+        self.phoenix_checkpoint_count = 0
+        self.phoenix_last_reason = ""
 
         self.emergency_poweroff_requested = False
         self.last_poweroff_attempt = 0.0
@@ -940,7 +947,7 @@ class BioIOS:
             self.request_emergency_poweroff(reason="thermal_runaway")
             return
 
-        # Lazarus recovery only clears EMERGENCY if post_mortem_latch is not held (A08xV10)
+        # Phoenix Protocol v2 Tier 1-2 recovery clears EMERGENCY only if post_mortem_latch is not held (A08xV10)
         if self.system_state in {SystemState.EMERGENCY, SystemState.EMERGENCY_POWEROFF_REQUESTED}:
             if not self.post_mortem_latch and raw_t_cpu < 70.0 and simulated_t_mem < 70.0:
                 emit_log("INFO", "CERBERUS", "Thermal crisis averted; clearing emergency state", cpu_c=raw_t_cpu)
@@ -958,6 +965,8 @@ class BioIOS:
                 self.apply_epp_state(192 if step_level >= 2 else 128)
                 self.rapl_brake_engaged = True
                 self.last_brake_time = time.monotonic()
+            if target_state == SystemState.HARD_BRAKE_ACTIVE or step_level >= 3:
+                self.flush_phoenix_checkpoint(reason=f"hard_brake_tcpu_{raw_t_cpu:.1f}c")
         else:
             dT_dt = float(thermal_state.get("dT_dt", 0.0))
             if self.rapl_brake_engaged and raw_t_cpu < TEMP_CPU_TARGET and dT_dt <= 0.0:
@@ -1063,6 +1072,40 @@ class BioIOS:
             emit_log("ERROR", "CERBERUS", "Control loop failure", error=str(exc))
             raise
 
+    def flush_phoenix_checkpoint(self, reason: str, force: bool = False) -> bool:
+        """Proactive alternating .A/.B fsync NVMe checkpoint via Phoenix v2 (bounded, non-fatal, never triggers reset/kexec)."""
+        if not self.phoenix_checkpoint_enabled:
+            return False
+        now = time.monotonic()
+        if not force and self.last_phoenix_checkpoint_ts > 0.0 and (now - self.last_phoenix_checkpoint_ts) < self.phoenix_debounce_s:
+            return False
+        if not self.phoenix_bin.is_file():
+            emit_log("WARNING", "CERBERUS_PHOENIX", "Phoenix v2 controller absent; skipping checkpoint", path=str(self.phoenix_bin))
+            return False
+        cmd = [sys.executable, str(self.phoenix_bin), "--checkpoint", str(reason)]
+        if self.phoenix_state_dir:
+            cmd.extend(["--state-dir", str(self.phoenix_state_dir)])
+        try:
+            proc = subprocess.run(cmd, timeout=1.5, capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                self.last_phoenix_checkpoint_ts = now
+                self.phoenix_checkpoint_count += 1
+                self.phoenix_last_reason = str(reason)
+                emit_log("INFO", "CERBERUS_PHOENIX", "Proactive .A/.B Phoenix checkpoint flushed", reason=reason, count=self.phoenix_checkpoint_count)
+                return True
+            emit_log(
+                "WARNING",
+                "CERBERUS_PHOENIX",
+                "Phoenix checkpoint returned non-zero exit",
+                reason=reason,
+                rc=int(proc.returncode),
+                stderr=(proc.stderr or "")[:240],
+            )
+            return False
+        except (OSError, subprocess.SubprocessError) as exc:
+            emit_log("WARNING", "CERBERUS_PHOENIX", "Phoenix checkpoint flush failed", reason=reason, error=str(exc))
+            return False
+
     def request_emergency_poweroff(self, reason: Optional[str] = None) -> None:
         now = time.monotonic()
         if self.emergency_poweroff_requested and (now - self.last_poweroff_attempt) < 5.0:
@@ -1072,6 +1115,7 @@ class BioIOS:
         self.last_poweroff_attempt = now
         self.system_state = SystemState.EMERGENCY_POWEROFF_REQUESTED
         emit_log("CRITICAL", "CERBERUS_HAL", "Emergency halt requested", reason=reason or "unspecified")
+        self.flush_phoenix_checkpoint(reason=f"emergency:{reason or 'unspecified'}", force=True)
         sys.stdout.flush()
         sys.stderr.flush()
 

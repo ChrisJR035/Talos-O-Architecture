@@ -178,7 +178,8 @@ def test_t5_static_ast_portability_and_f821_gates() -> None:
     import test_security_cpu as tsc
 
     host_user = pwd.getpwuid(os.getuid()).pw_name
-    for target in (PHOENIX_PATH, Path(__file__).resolve()):
+    cerb_path = REPO_ROOT / "cognitive_plane/governance/cerberus_hardware.py"
+    for target in (PHOENIX_PATH, cerb_path, Path(__file__).resolve()):
         src = target.read_text(encoding="utf-8")
         assert target.stat().st_size <= 524288
         assert not re.findall(r"/home/(?!talos(?:/|$))[A-Za-z0-9._-]+", src)
@@ -209,3 +210,50 @@ def test_t6_mode2_debugfs_permission_error_handled_cleanly() -> None:
     assert info["status"] == "REQUIRES_ROOT_DEBUGFS"
     assert info["path"] == "/sys/kernel/debug/dri/1/amdgpu_gpu_recover"
     assert phx.resolve_mode2_recover_path((_LockedDebugfsPath(),)) is None
+
+
+def test_t7_cerberus_phoenix_checkpoint_hook_and_debounce(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    phx = _load_phoenix()
+    cog_root = str(REPO_ROOT / "cognitive_plane")
+    if cog_root not in sys.path:
+        sys.path.insert(0, cog_root)
+    from governance import cerberus_hardware as ch
+
+    assert Path(ch.__file__).resolve().is_relative_to(REPO_ROOT)
+
+    # 1. Default opt-in isolation: TALOS_PHOENIX_HOOK unset -> disabled, writes nothing
+    monkeypatch.delenv("TALOS_PHOENIX_HOOK", raising=False)
+    bio_off = ch.BioIOS(engine=None, telemetry_provider=None)
+    assert bio_off.phoenix_checkpoint_enabled is False
+    assert bio_off.flush_phoenix_checkpoint("should_skip", force=True) is False
+    assert bio_off.phoenix_checkpoint_count == 0
+
+    # 2. Opt-in active with isolated tmp_path state_dir -> Slot A flushed, debounced, then force=True flushes Slot B
+    state_dir = tmp_path / "cerb_phoenix"
+    monkeypatch.setenv("TALOS_PHOENIX_HOOK", "1")
+    monkeypatch.setenv("TALOS_PHOENIX_BIN", str(PHOENIX_PATH))
+    monkeypatch.setenv("TALOS_PHOENIX_STATE_DIR", str(state_dir))
+    bio_on = ch.BioIOS(engine=None, telemetry_provider=None)
+    assert bio_on.phoenix_checkpoint_enabled is True
+
+    assert bio_on.flush_phoenix_checkpoint("hard_brake_tcpu_86.0c") is True
+    assert bio_on.phoenix_checkpoint_count == 1
+    assert bio_on.phoenix_last_reason == "hard_brake_tcpu_86.0c"
+
+    # Immediate non-forced call must be debounced (10s window)
+    assert bio_on.flush_phoenix_checkpoint("hard_brake_tcpu_86.5c") is False
+    assert bio_on.phoenix_checkpoint_count == 1
+
+    # Emergency forced call must bypass debounce and write Slot B
+    assert bio_on.flush_phoenix_checkpoint("emergency:thermal_runaway", force=True) is True
+    assert bio_on.phoenix_checkpoint_count == 2
+    assert bio_on.phoenix_last_reason == "emergency:thermal_runaway"
+
+    store = phx.PhoenixCheckpointStore(state_dir)
+    latest = store.load_latest_valid()
+    assert latest is not None and latest["slot"] == "B" and latest["generation"] == 2
+    assert store.slot_path("A").is_file() and store.slot_path("B").is_file()
+
+    # 3. Missing controller fails safely without raising
+    bio_on.phoenix_bin = tmp_path / "missing_phoenix.py"
+    assert bio_on.flush_phoenix_checkpoint("missing_test", force=True) is False
