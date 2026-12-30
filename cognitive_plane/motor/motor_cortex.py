@@ -8,6 +8,7 @@ import json
 import math
 import mmap
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -143,11 +144,40 @@ class MotorPolicy:
         "uname", "lscpu", "free", "df", "sensors", "rocm-smi",
         "ps", "pgrep", "git",
     })
-    READONLY_GIT_SUBCOMMANDS = frozenset({
-        "status", "diff", "log", "rev-parse", "branch", "show",
+    # W3 / M-01: Fixed read-only git command tuples (blocks --output, --no-index, branch mutations)
+    ALLOWED_GIT_ARGS = frozenset({
+        ("status",),
+        ("status", "--short"),
+        ("diff",),
+        ("diff", "--stat"),
+        ("log", "--oneline", "-20"),
+        ("log", "--oneline", "-n", "20"),
+        ("rev-parse", "HEAD"),
+        ("rev-parse", "--short", "HEAD"),
     })
+    # W3: Strict per-tool flag allowlist (no unvalidated flags; pacemaker free -m preserved)
+    ALLOWED_FLAGS = {
+        "ls": frozenset({"-l", "-a", "-la", "-lh", "-al", "-alh"}),
+        "cat": frozenset({"-n"}),
+        "head": frozenset(),
+        "tail": frozenset(),
+        "stat": frozenset(),
+        "wc": frozenset({"-l", "-w", "-c"}),
+        "grep": frozenset({"-n", "-r", "-i", "-F", "-E", "-l"}),
+        "pwd": frozenset(),
+        "uname": frozenset({"-a", "-r"}),
+        "lscpu": frozenset(),
+        "free": frozenset({"-h", "-m"}),
+        "df": frozenset({"-h"}),
+        "sensors": frozenset(),
+        "rocm-smi": frozenset({"--showtemp", "--showpower", "--showuse"}),
+        "ps": frozenset({"aux", "-ef"}),
+        "pgrep": frozenset({"-a", "-f"}),
+    }
     # Commands whose non-flag arguments are filesystem paths that MUST stay inside PROJECT_ROOT
     PATH_ARG_TOOLS = frozenset({"ls", "cat", "head", "tail", "stat", "wc", "grep"})
+    # W1: Default-deny write guard — model-originated writes allowed strictly under one scratch directory
+    ALLOWED_MODEL_WRITE_PREFIX = ".scratch/model_sandbox"
 
     # S1: Forbidden shell metacharacters / command-chaining operators
     SHELL_META_RE = re.compile(r"(?:&&|\|\||[|;`$<>]|\$\(|\n|\r)")
@@ -253,7 +283,11 @@ class MotorPolicy:
         for pref in cls.PROTECTED_PREFIXES:
             if rel == pref or rel.startswith(pref + "/"):
                 return True, f"protected_directory:{pref}"
-        return False, ""
+        # W1: Default-deny inversion — only files strictly inside the dedicated model scratch directory are unprotected
+        scratch_pref = cls.ALLOWED_MODEL_WRITE_PREFIX.strip("/")
+        if rel.startswith(scratch_pref + "/"):
+            return False, ""
+        return True, f"default_deny_outside_scratch:{rel}"
 
     @classmethod
     def assert_writable_target(cls, path: str, allow_protected_with_gate: bool = False) -> Tuple[str, bool, str]:
@@ -266,7 +300,7 @@ class MotorPolicy:
         if is_prot and not allow_protected_with_gate:
             raise PermissionError(
                 f"[DENIED] S3 Write Guard: '{safe_path}' is protected ({reason}). "
-                "Direct model writes to governance/, motor/, telemetry, or journals are forbidden."
+                f"Default-deny S3 policy: direct model writes are permitted only under {cls.ALLOWED_MODEL_WRITE_PREFIX}/."
             )
         return safe_path, is_prot, reason
 
@@ -293,9 +327,10 @@ class MotorPolicy:
         if not argv:
             return False, "[DENIED] Empty argv."
 
-        cleaned = [tok for tok in argv if not tok.startswith("--host-override")]
-        if not cleaned:
-            return False, "[DENIED] No executable specified."
+        for tok in argv:
+            if tok.startswith("--host-override"):
+                return False, "[DENIED] S2 Containment: --host-override is forbidden."
+        cleaned = list(argv)
 
         # Reject path-qualified binaries outside standard system bin directories
         raw_exe = cleaned[0]
@@ -309,63 +344,50 @@ class MotorPolicy:
 
         args = cleaned[1:]
 
-        # Strict git subcommand allowlist (read-only only; block -c config injection & -C escape)
+        # W3 / M-01: Exact per-tool flag & operand allowlists (zero unvalidated flags or git writes)
         if base_tool == "git":
-            if not args:
-                return False, "[DENIED] git requires an explicit read-only subcommand."
-            for tok in args:
-                if tok in {"-c", "--config-env", "--exec-path", "--git-dir", "--work-tree"} or tok.startswith(("-c=", "--git-dir=", "--work-tree=")):
-                    return False, f"[DENIED] S2 Containment: git flag '{tok}' forbidden."
-            subcmd = None
+            if tuple(args) not in cls.ALLOWED_GIT_ARGS:
+                return False, "[DENIED] S2 Containment: git invocation not in fixed read-only allowlist."
+        else:
+            allowed_flags = cls.ALLOWED_FLAGS.get(base_tool, frozenset())
+            pgrep_pattern_count = 0
             idx = 0
             while idx < len(args):
-                if args[idx] == "-C" and idx + 1 < len(args):
-                    try:
-                        cls.resolve_safe_path(args[idx + 1], reject_symlinks=True)
-                    except PermissionError as exc:
-                        return False, str(exc)
+                tok = args[idx]
+                # Bounded integer line count strictly for head/tail (-n <1..500>)
+                if base_tool in {"head", "tail"} and tok == "-n":
+                    if idx + 1 >= len(args) or not args[idx + 1].isdigit():
+                        return False, f"[DENIED] S2 Containment: '{base_tool} -n' requires a positive integer."
+                    n_val = int(args[idx + 1])
+                    if n_val < 1 or n_val > 500:
+                        return False, f"[DENIED] S2 Containment: '{base_tool} -n' value out of bounds (1..500)."
                     idx += 2
                     continue
-                if not args[idx].startswith("-"):
-                    subcmd = args[idx]
-                    break
+                if tok.startswith("-") or base_tool in {"ps", "rocm-smi"}:
+                    if tok not in allowed_flags:
+                        return False, f"[DENIED] S2 Containment: argument '{tok}' not allowed for '{base_tool}'."
+                elif base_tool in cls.PATH_ARG_TOOLS:
+                    try:
+                        safe_arg = cls.resolve_safe_path(tok, reject_symlinks=True)
+                    except PermissionError as exc:
+                        return False, str(exc)
+                    safe_p = Path(safe_arg)
+                    lower_parts = {part.lower() for part in safe_p.parts}
+                    if (
+                        safe_p.suffix.lower() in {".key", ".pem"}
+                        or safe_p.name.lower().startswith(".env")
+                        or "secrets" in lower_parts
+                        or ".ssh" in lower_parts
+                        or "secrets" in safe_arg.lower()
+                    ):
+                        return False, f"[DENIED] S2 Privacy: reading secret/key path '{tok}' forbidden."
+                elif base_tool == "pgrep":
+                    if pgrep_pattern_count >= 1 or ".." in tok or "/" in tok or len(tok) > 64:
+                        return False, f"[DENIED] S2 Containment: invalid pgrep pattern '{tok}'."
+                    pgrep_pattern_count += 1
+                else:
+                    return False, f"[DENIED] S2 Containment: argument '{tok}' not allowed for '{base_tool}'."
                 idx += 1
-            if subcmd not in cls.READONLY_GIT_SUBCOMMANDS:
-                return False, f"[DENIED] S2 Containment: git subcommand '{subcmd}' is not read-only."
-
-        # Validate every non-flag path argument for file-reading tools (blocks cat /etc/passwd, ls /root, symlinks)
-        if base_tool in cls.PATH_ARG_TOOLS:
-            skip_next = False
-            grep_pattern_seen = (base_tool != "grep")
-            for tok in args:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if tok in {"-n", "-c", "-m", "-A", "-B", "-C", "-e", "-f"}:
-                    if tok == "-f":
-                        return False, "[DENIED] S2 Containment: grep -f pattern file forbidden."
-                    if tok == "-e":
-                        grep_pattern_seen = True
-                    skip_next = True
-                    continue
-                if tok.startswith("-"):
-                    continue
-                if not grep_pattern_seen:
-                    grep_pattern_seen = True
-                    continue
-                try:
-                    safe_arg = cls.resolve_safe_path(tok, reject_symlinks=True)
-                except PermissionError as exc:
-                    return False, str(exc)
-                is_prot, reason = cls.is_protected_path(safe_arg)
-                if Path(safe_arg).suffix.lower() in {".key", ".pem"} or "secrets" in safe_arg:
-                    return False, f"[DENIED] S2 Privacy: reading secret/key path '{tok}' forbidden."
-                _ = (is_prot, reason)
-        else:
-            # Even for other whitelisted tools, reject explicit traversal or /etc /root ~/.ssh paths
-            for tok in args:
-                if ".." in tok or tok.startswith(("/etc", "/root", "/boot", "/proc/1", "~/.ssh", "/home/croudabush/.ssh")):
-                    return False, f"[DENIED] S2 Containment: restricted path argument '{tok}'."
 
         return True, [resolved_bin] + args
 
@@ -860,7 +882,7 @@ class ProcessTool:
         return {
             "PATH": "/usr/bin:/bin",
             "HOME": str(Path.home()),
-            "USER": os.environ.get("USER", "croudabush"),
+            "USER": os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name,
             "LANG": "C.UTF-8",
             "TALOS_EPISTEMIC_ID": epistemic_id,
         }
@@ -1035,7 +1057,7 @@ class ScratchpadTool:
     def __init__(self, file_tool: FileTool, process_tool: ProcessTool):
         self.file_tool = file_tool
         self.process_tool = process_tool
-        self.scratch_dir = os.path.join(MotorPolicy.PROJECT_ROOT, ".scratch")
+        self.scratch_dir = os.path.join(MotorPolicy.PROJECT_ROOT, MotorPolicy.ALLOWED_MODEL_WRITE_PREFIX)
         os.makedirs(self.scratch_dir, mode=0o700, exist_ok=True)
 
     @staticmethod
