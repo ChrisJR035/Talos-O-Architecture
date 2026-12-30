@@ -19,8 +19,9 @@ Covers:
 - Conscience math & anchor invariants: d(u,u)=0, STCH ideal minimum 0, read-only projector_frozen.
 - Static compile/AST/portability/size gates + pure-Python F821-style undefined-name scan
   (plus ruff --select F821 if installed).
-- Known open defects (G-01, W5 sensory_cortex.py, W7 forge_nogil.py DNF) tracked with
-  xfail(strict=True) so they stay visible and turn XPASS the instant they are fixed.
+- W5 (sensory_cortex.py os/state_flag + read-only TLS2 seqlock) and W7 (forge_nogil.py DNF)
+  promoted to hard PASS; genesis_pulse.py W2 SovereignToolPolicy & Axiom 10 fail-closed verified.
+- Sole remaining open defect tracked via xfail(strict=True): G-01 (virtue_nexus.py Rule 4 hold).
 """
 
 from __future__ import annotations
@@ -553,10 +554,15 @@ def test_w2_sovereign_tool_policy_and_wiring(tmp_path: Path) -> None:
     assert len(first) == 1 and first[0]["_policy_origin"] == "ARCHITECT_SIGNED"
     assert second == []
 
-    # Verify LifelongTalos wires sovereign_policy (never pass-through BasicToolPolicy)
+    # Verify both talos_daemon.py and genesis_pulse.py wire SovereignToolPolicy (never BasicToolPolicy)
     daemon_src = (COG_ROOT / "talos_daemon.py").read_text(encoding="utf-8")
     assert "tool_policy=sovereign_policy" in daemon_src
     assert "class BasicToolPolicy" not in daemon_src
+
+    genesis_src = (COG_ROOT / "genesis_pulse.py").read_text(encoding="utf-8")
+    assert "SovereignToolPolicy(" in genesis_src
+    assert "BasicToolPolicy" not in genesis_src
+    assert "Running without safety rails" not in genesis_src
 
 
 # ---------------------------------------------------------------------------
@@ -920,12 +926,17 @@ def test_frozen_anchor_g01_flag_flip_blocked() -> None:
 # 8. Static compile, AST hygiene, portability & F821 undefined-name gates
 # ---------------------------------------------------------------------------
 def test_static_gates_hardened_files() -> None:
-    hardened = (
+    hardened = [
         REPO_ROOT / "cognitive_plane/motor/motor_cortex.py",
         REPO_ROOT / "cognitive_plane/talos_daemon.py",
+        REPO_ROOT / "cognitive_plane/genesis_pulse.py",
         REPO_ROOT / "cognitive_plane/cortex/ouroboros_forge.py",
+        REPO_ROOT / "cognitive_plane/cortex/sensory_cortex.py",
         REPO_ROOT / "tools/test_security_cpu.py",
-    )
+    ]
+    forge_nogil_p = REPO_ROOT / "sys_builder/drivers/forge_nogil.py"
+    if forge_nogil_p.is_file():
+        hardened.append(forge_nogil_p)
     for py_p in hardened:
         assert py_p.stat().st_size <= 524288, f"Blob cap exceeded: {py_p}"
         src = py_p.read_text(encoding="utf-8")
@@ -952,7 +963,6 @@ def test_static_gates_hardened_files() -> None:
         assert proc.returncode == 0, f"ruff F821 failed:\n{proc.stdout}\n{proc.stderr}"
 
 
-@pytest.mark.xfail(strict=True, reason="W7 open: forge_nogil.py references undefined DNF (queued for CS5)")
 def test_static_f821_forge_nogil() -> None:
     target = REPO_ROOT / "sys_builder/drivers/forge_nogil.py"
     if not target.is_file():
@@ -961,10 +971,38 @@ def test_static_f821_forge_nogil() -> None:
     assert not undef, f"Undefined names in forge_nogil.py: {sorted(undef)}"
 
 
-@pytest.mark.xfail(strict=True, reason="W5 open: sensory_cortex.py missing os/state_flag (queued for CS5)")
 def test_static_f821_sensory_cortex() -> None:
     target = REPO_ROOT / "cognitive_plane/cortex/sensory_cortex.py"
     if not target.is_file():
         pytest.skip("sensory_cortex.py not present in minimal tree")
     undef = _find_undefined_names(target)
     assert not undef, f"Undefined names in sensory_cortex.py: {sorted(undef)}"
+
+
+def test_w5_sensory_cortex_state_flag_and_readonly_tls2(tmp_path: Path) -> None:
+    from cortex import sensory_cortex as sc
+
+    proj = sc.SensoryProjector(seed=7)
+    frame = np.random.default_rng(7).random((1, 64, 64, 3), dtype=np.float32)
+
+    shm_p = tmp_path / "tls2_ok.bin"
+    buf = bytearray(256)
+    struct.pack_into("<Q", buf, 0, 4)
+    struct.pack_into("<d", buf, 40, 0.80)
+    struct.pack_into("<I", buf, 252, sc.ABI_MAGIC_TLS2)
+    shm_p.write_bytes(bytes(buf))
+
+    assert abs(sc._read_kuramoto_r_readonly(shm_p) - 0.80) < 1e-6
+    sym_p = tmp_path / "tls2_sym.bin"
+    sym_p.symlink_to(shm_p)
+    assert sc._read_kuramoto_r_readonly(sym_p) == 0.0
+    assert sc._read_kuramoto_r_readonly(tmp_path / "missing.bin") == 1.0
+
+    with mock.patch.object(sc, "TELEMETRY_SHM_PATH", shm_p):
+        out_ok, meta_ok = proj.forward(frame, modality="vision")
+        assert out_ok.shape == (1, sc.DIM_LATENT) and meta_ok["valid"] is True and meta_ok["state"] == "NOMINAL"
+        prior_snap = proj.prior_p["vision"].copy()
+        for bad_flag in ("BLIND_NO_CV2", "THERMAL_THROTTLED", "FRAME_DROP"):
+            _, meta_bad = proj.forward(frame, modality="vision", state_flag=bad_flag)
+            assert meta_bad["valid"] is False and meta_bad["state"] == bad_flag
+            assert np.array_equal(proj.prior_p["vision"], prior_snap)
