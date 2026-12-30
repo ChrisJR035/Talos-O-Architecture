@@ -309,6 +309,13 @@ CONTRACT_CMDLINE_ARGS=(
     "panic=10"
 )
 [[ -n "$CRASH_ARG" ]] && CONTRACT_CMDLINE_ARGS+=("$CRASH_ARG")
+if [[ "$NPU_DRIVER" == "intree" ]]; then
+    CONTRACT_CMDLINE_ARGS+=(
+        "amdxdna.force_iova=1"
+        "amdxdna.tdr_timeout_ms=5000"
+        "amdxdna.force_cmdlist=1"
+    )
+fi
 
 # Keys stripped by parameter name + exact deprecated tokens
 BANNED_REMOVE_KEYS=(
