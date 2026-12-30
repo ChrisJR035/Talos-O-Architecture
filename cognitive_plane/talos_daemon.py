@@ -1,3 +1,5 @@
+import base64
+import concurrent.futures
 import ctypes
 import fcntl
 import hashlib
@@ -8,6 +10,7 @@ import mmap
 import os
 import pwd
 import random
+import re
 import secrets
 import select
 import signal
@@ -113,6 +116,326 @@ def get_hmac_key() -> bytes:
         return key
     finally:
         os.close(fd)
+
+
+# --- I-02: THREAD-SAFE & RESTART-DURABLE REPLAY NONCE STORE ---
+def _default_nonce_ledger_path() -> Path:
+    env_path = os.environ.get("TALOS_NONCE_LEDGER")
+    if env_path:
+        return Path(env_path)
+    if os.geteuid() == 0:
+        return Path("/run/secrets/talos_ingress_nonces.jsonl")
+    home_dir = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    return home_dir / ".talos" / "secrets" / "talos_ingress_nonces.jsonl"
+
+
+class DurableNonceStore:
+    """
+    Atomic, thread-safe, restart-durable nonce replay ledger (Wave 17B-CS2 / I-02).
+    - Serializes concurrent No-GIL check-and-insert with threading.Lock().
+    - Persists accepted nonces via O_NOFOLLOW 0600 + flock(LOCK_EX) + fsync so
+      replays remain blocked across daemon restarts.
+    """
+
+    def __init__(self, ledger_path: Path | str | None = None, max_nonces: int = 4096):
+        self.ledger_path = Path(ledger_path) if ledger_path is not None else _default_nonce_ledger_path()
+        self.max_nonces = int(max_nonces)
+        self._lock = threading.Lock()
+        self._nonces: dict[str, float] = {}
+        self._load_existing()
+
+    def _load_existing(self) -> None:
+        now = time.time()
+        try:
+            fd = os.open(str(self.ledger_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            emit_log("WARNING", "REPLAY", "Unable to read durable nonce ledger on startup", error=str(exc))
+            return
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("Durable nonce ledger is not a regular file.")
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = -1
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                        n_val = rec.get("nonce")
+                        exp = float(rec.get("expires_at", 0.0))
+                        if isinstance(n_val, str) and n_val and exp > now:
+                            self._nonces[n_val] = exp
+                    except (json.JSONDecodeError, TypeError, ValueError) as parse_exc:
+                        emit_log("WARNING", "REPLAY", "Skipping malformed nonce ledger entry", error=str(parse_exc))
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    def _persist_locked(self, nonce: str, expires_at: float, compact: bool = False) -> None:
+        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.ledger_path.parent, 0o700)
+        except OSError as exc:
+            emit_log("DEBUG", "REPLAY", "Parent chmod skipped on nonce ledger directory", error=str(exc))
+
+        if compact:
+            tmp_path = self.ledger_path.with_name(f"{self.ledger_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fd = -1
+                    for k, v in self._nonces.items():
+                        fh.write(json.dumps({"nonce": k, "expires_at": v}, separators=(",", ":")) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            os.replace(str(tmp_path), str(self.ledger_path))
+            return
+
+        fd = os.open(str(self.ledger_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("Durable nonce ledger is not a regular file.")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                line = (json.dumps({"nonce": nonce, "expires_at": expires_at}, separators=(",", ":")) + "\n").encode("utf-8")
+                os.write(fd, line)
+                os.fsync(fd)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def check_and_consume(self, nonce: str, expires_at: float, now: float | None = None) -> tuple[bool, str]:
+        if not isinstance(nonce, str) or not nonce.strip() or len(nonce) > 128:
+            return False, "invalid_nonce"
+        ts_now = time.time() if now is None else float(now)
+        with self._lock:
+            before_len = len(self._nonces)
+            self._nonces = {k: v for k, v in self._nonces.items() if v > ts_now}
+            evicted = len(self._nonces) < before_len
+            if nonce in self._nonces:
+                return False, "replay"
+            if len(self._nonces) >= self.max_nonces:
+                return False, "saturated"
+            self._nonces[nonce] = float(expires_at)
+            try:
+                self._persist_locked(nonce, float(expires_at), compact=evicted)
+            except Exception as exc:
+                self._nonces.pop(nonce, None)
+                emit_log("CRITICAL", "REPLAY", "Durable nonce persistence failed; failing closed", error=str(exc))
+                return False, "persistence_error"
+            return True, "ok"
+
+
+# --- W2: DEFAULT-DENY ORIGIN-TAGGED TOOL AUTHORIZATION POLICY ---
+class SovereignToolPolicy:
+    """
+    Default-deny ToolPolicyGate replacing pass-through BasicToolPolicy (Wave 17B-CS2 / W2).
+    - Sticky taint precedence: WEB_TAINTED > PACEMAKER > DEFAULT_UNAPPROVED.
+    - WEB_TAINTED contexts receive strictly non-shell, non-mutating read-only tools.
+    - PACEMAKER contexts receive strictly read-only + search tools (never WRITE/PATCH/SHELL/SPAWN).
+    - WRITE, PATCH, SHELL, and SPAWN require either a replay-protected HMAC-SHA256
+      architect_approval bound to (tool, args_sha256, nonce, timestamp) or an explicit
+      interactive Architect approval callback (never granted on WEB_TAINTED or PACEMAKER).
+    """
+
+    READONLY_SAFE_TOOLS = frozenset({"READ", "MEDITATE", "AUDIT", "INSPECT", "STATUS"})
+    PACEMAKER_READONLY_TOOLS = READONLY_SAFE_TOOLS | frozenset({"SEARCH"})
+    PRIVILEGED_TOOLS = frozenset({"WRITE", "PATCH", "SHELL", "SPAWN"})
+    WEB_TAINT_MARKERS = ("DATA_UNTRUSTED", "ORIGIN_EXTERNAL_WEB", "[WEB_SEARCH]")
+    PACEMAKER_MARKER = "[AUTO-PACEMAKER]"
+
+    def __init__(
+        self,
+        hmac_key: bytes | None = None,
+        nonce_store: DurableNonceStore | None = None,
+        interactive_approver=None,
+    ):
+        self._hmac_key = hmac_key
+        self._nonce_store = nonce_store
+        self._interactive_approver = interactive_approver
+
+    @staticmethod
+    def _args_sha256(args) -> str:
+        canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def sign_action_approval(
+        cls,
+        hmac_key: bytes,
+        tool: str,
+        args,
+        operator_id: str = "architect",
+        nonce: str | None = None,
+        timestamp: float | None = None,
+    ) -> dict:
+        """Create a replay-protected per-action approval token bound to exact tool + args."""
+        approval = {
+            "operator_id": str(operator_id),
+            "tool": str(tool).strip().upper(),
+            "args_sha256": cls._args_sha256(args),
+            "nonce": nonce or secrets.token_hex(16),
+            "timestamp": time.time() if timestamp is None else float(timestamp),
+        }
+        canonical = json.dumps(approval, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        approval["hmac"] = hmac.new(hmac_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+        return approval
+
+    @classmethod
+    def classify_origin(cls, context) -> str:
+        """Classify turn origin with sticky taint precedence (WEB_TAINTED always wins)."""
+        has_web_taint = False
+        has_pacemaker = False
+
+        def _scan_text(text: str) -> None:
+            nonlocal has_web_taint, has_pacemaker
+            if any(marker in text for marker in cls.WEB_TAINT_MARKERS):
+                has_web_taint = True
+            if cls.PACEMAKER_MARKER in text:
+                has_pacemaker = True
+
+        if isinstance(context, dict):
+            if context.get("tainted") or str(context.get("origin", "")).lower() in {"web", "web_tainted", "external_web"}:
+                has_web_taint = True
+            if str(context.get("origin", "")).lower() == "pacemaker":
+                has_pacemaker = True
+            for val in context.values():
+                if isinstance(val, str):
+                    _scan_text(val)
+                elif isinstance(val, list):
+                    for item in val:
+                        _scan_text(json.dumps(item, default=str))
+        elif isinstance(context, list):
+            for entry in context:
+                if isinstance(entry, dict):
+                    if entry.get("tainted") or str(entry.get("origin", "")).lower() in {"web", "web_tainted", "external_web"}:
+                        has_web_taint = True
+                    if str(entry.get("origin", "")).lower() == "pacemaker":
+                        has_pacemaker = True
+                    _scan_text(str(entry.get("content", "")))
+                else:
+                    _scan_text(str(entry))
+        elif isinstance(context, str):
+            _scan_text(context)
+
+        if has_web_taint:
+            return "WEB_TAINTED"
+        if has_pacemaker:
+            return "PACEMAKER"
+        return "DEFAULT_UNAPPROVED"
+
+    def _verify_signed_approval(self, tool_name: str, args, approval: dict) -> tuple[bool, str]:
+        if not isinstance(approval, dict):
+            return False, "missing_approval"
+        if not self._hmac_key or self._nonce_store is None:
+            return False, "approval_verifier_unconfigured"
+        provided_hmac = approval.get("hmac")
+        ts = approval.get("timestamp")
+        nonce = approval.get("nonce")
+        if not isinstance(provided_hmac, str) or not isinstance(ts, (int, float)) or not isinstance(nonce, str):
+            return False, "malformed_approval"
+        now = time.time()
+        if abs(now - float(ts)) > 300.0:
+            return False, "approval_expired"
+        if str(approval.get("tool", "")).upper() != tool_name:
+            return False, "tool_mismatch"
+        if approval.get("args_sha256") != self._args_sha256(args):
+            return False, "args_hash_mismatch"
+
+        signed = dict(approval)
+        signed.pop("hmac", None)
+        canonical = json.dumps(signed, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        expected = hmac.new(self._hmac_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, provided_hmac):
+            return False, "invalid_approval_hmac"
+
+        ok_nonce, nonce_reason = self._nonce_store.check_and_consume(f"tool:{nonce}", float(ts) + 300.0, now=now)
+        if not ok_nonce:
+            return False, f"approval_nonce_{nonce_reason}"
+        return True, f"signed_architect_approval:{approval.get('operator_id', 'architect')}"
+
+    def validate_and_authorize(self, actions: list, context=None) -> list:
+        if not isinstance(actions, list):
+            return []
+        origin = self.classify_origin(context)
+        approved = []
+
+        for act in actions:
+            if not isinstance(act, dict) or "tool" not in act or "args" not in act:
+                emit_log("WARNING", "TOOL_POLICY", "Malformed action dropped by default-deny policy", origin=origin)
+                continue
+
+            tool_name = str(act.get("tool", "")).strip().upper()
+            args = act.get("args")
+
+            if origin == "WEB_TAINTED":
+                if tool_name in self.READONLY_SAFE_TOOLS:
+                    tagged = dict(act)
+                    tagged["_policy_origin"] = origin
+                    tagged["_policy_rule"] = "web_tainted_readonly_allow"
+                    approved.append(tagged)
+                    emit_log("INFO", "TOOL_POLICY", "Authorized read-only tool under web taint", tool=tool_name, origin=origin)
+                else:
+                    emit_log("WARNING", "TOOL_POLICY", "DENIED tool under WEB_TAINTED context", tool=tool_name, origin=origin)
+                continue
+
+            if origin == "PACEMAKER":
+                if tool_name in self.PACEMAKER_READONLY_TOOLS:
+                    tagged = dict(act)
+                    tagged["_policy_origin"] = origin
+                    tagged["_policy_rule"] = "pacemaker_readonly_allow"
+                    approved.append(tagged)
+                    emit_log("INFO", "TOOL_POLICY", "Authorized read-only tool for pacemaker", tool=tool_name, origin=origin)
+                else:
+                    emit_log("WARNING", "TOOL_POLICY", "DENIED privileged tool for autonomous PACEMAKER", tool=tool_name, origin=origin)
+                continue
+
+            # Non-tainted, non-pacemaker context
+            if tool_name in self.PACEMAKER_READONLY_TOOLS:
+                tagged = dict(act)
+                tagged["_policy_origin"] = origin
+                tagged["_policy_rule"] = "default_readonly_allow"
+                approved.append(tagged)
+                continue
+
+            if tool_name in self.PRIVILEGED_TOOLS:
+                ok_sig, sig_reason = self._verify_signed_approval(tool_name, args, act.get("architect_approval"))
+                if ok_sig:
+                    tagged = dict(act)
+                    tagged["_policy_origin"] = "ARCHITECT_SIGNED"
+                    tagged["_policy_rule"] = sig_reason
+                    approved.append(tagged)
+                    emit_log("INFO", "TOOL_POLICY", "Authorized privileged tool via signed Architect approval", tool=tool_name, rule=sig_reason)
+                    continue
+                if callable(self._interactive_approver) and bool(self._interactive_approver(act, origin, context)):
+                    tagged = dict(act)
+                    tagged["_policy_origin"] = "ARCHITECT_INTERACTIVE"
+                    tagged["_policy_rule"] = "interactive_architect_approval"
+                    approved.append(tagged)
+                    emit_log("INFO", "TOOL_POLICY", "Authorized privileged tool via interactive Architect approval", tool=tool_name)
+                    continue
+                emit_log(
+                    "WARNING",
+                    "TOOL_POLICY",
+                    "DENIED privileged tool (default-deny: signed or interactive Architect approval required)",
+                    tool=tool_name,
+                    origin=origin,
+                    reason=sig_reason,
+                )
+                continue
+
+            emit_log("WARNING", "TOOL_POLICY", "DENIED unknown tool (default-deny)", tool=tool_name, origin=origin)
+
+        return approved
 
 
 # --- GLOBAL SHUTDOWN & ASYNC-SIGNAL-SAFE SURVIVAL PRIMITIVES ---
@@ -368,6 +691,12 @@ class _ReadOnlyTLS2Mapping:
 
 
 class NerveCenter(threading.Thread):
+    TIPC_PROTOCOL_VERSION = 1
+    TIPC_ALLOWED_DTYPES = frozenset({2})
+    MAX_TIPC_PAYLOAD_BYTES = 65536
+    MAX_TIPC_BATCH = 64
+    MAX_TIPC_DIM = 65536
+    _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
     """
     The Thalamus (Wave 16B Hardened):
     - Blocking select() AF_UNIX ingress with SO_PEERCRED + HMAC-SHA256 + replay nonce cache.
@@ -433,8 +762,11 @@ class NerveCenter(threading.Thread):
         self.server.listen(backlog)
         self.server.setblocking(False)
 
-        self.nonce_cache: dict[str, float] = {}
         self.MAX_NONCES = 4096
+        self.nonce_store = DurableNonceStore(max_nonces=self.MAX_NONCES)
+        self.client_timeout_s = 0.5
+        self._client_semaphore = threading.BoundedSemaphore(16)
+        self.client_pool: concurrent.futures.ThreadPoolExecutor | None = None
 
     def _read_seqlock_telemetry(self):
         """Strictly read-only 256B TLS2 seqlock reader (enforces abi_ok, never mutates SHM)."""
@@ -462,6 +794,7 @@ class NerveCenter(threading.Thread):
         from cortex.memory_utils import ZeroCopyFeedbackFlag
 
         self.phronesis_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="Talos_LookAhead")
+        self.client_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="Talos_Ingress")
         self.feedback_flag = ZeroCopyFeedbackFlag(create=True)
 
         try:
@@ -478,6 +811,9 @@ class NerveCenter(threading.Thread):
                 self.feedback_flag.close()
             except Exception as exc:
                 emit_log("WARNING", "THALAMUS", "Feedback flag close warning", error=str(exc))
+            if self.client_pool is not None:
+                self.client_pool.shutdown(wait=False)
+                self.client_pool = None
             self.phronesis_pool.shutdown(wait=False)
             try:
                 self.server.close()
@@ -608,7 +944,15 @@ class NerveCenter(threading.Thread):
                     client, _ = self.server.accept()
                 except BlockingIOError:
                     continue
-                loop.run_in_executor(None, self._handle_client, client)
+                if not self._client_semaphore.acquire(blocking=False):
+                    emit_log("WARNING", "THALAMUS", "Ingress worker concurrency cap reached; shedding client.")
+                    client.close()
+                    continue
+                pool = self.client_pool
+                if pool is not None:
+                    pool.submit(self._handle_client, client, True)
+                else:
+                    loop.run_in_executor(None, self._handle_client, client, True)
 
     def _recv_exact(self, sock, n: int, deadline: float) -> bytes:
         buf = bytearray()
@@ -642,9 +986,69 @@ class NerveCenter(threading.Thread):
             name="Talos-Inject-Worker",
         ).start()
 
-    def _handle_client(self, client):
+    def _verify_autopoietic_ed25519(self, structural_payload: dict) -> tuple[bool, str]:
+        """W4: Require Ed25519-signed forge_manifest bound to kernel source + ELF hashes; forbid force_thermal."""
+        if "force_thermal" in structural_payload:
+            return False, "force_thermal_forbidden_in_rpc"
+        manifest = structural_payload.get("forge_manifest")
+        if not isinstance(manifest, dict):
+            return False, "missing_ed25519_forge_manifest"
+
+        src_sha = manifest.get("kernel_source_sha256")
+        elf_sha = manifest.get("elf_sha256")
+        sig_b64 = manifest.get("signature_b64")
+        m_nonce = manifest.get("nonce")
+        m_ts = manifest.get("timestamp")
+        if not (isinstance(src_sha, str) and self._HEX64_RE.match(src_sha)):
+            return False, "invalid_kernel_source_sha256"
+        if not (isinstance(elf_sha, str) and self._HEX64_RE.match(elf_sha)):
+            return False, "invalid_elf_sha256"
+        if not isinstance(sig_b64, str) or not sig_b64.strip():
+            return False, "missing_ed25519_signature"
+        if not isinstance(m_nonce, str) or not m_nonce.strip() or not isinstance(m_ts, (int, float)):
+            return False, "invalid_manifest_nonce_or_timestamp"
+        now = time.time()
+        if abs(now - float(m_ts)) > 300.0:
+            return False, "manifest_timestamp_expired"
+
+        conscience = getattr(self.engine, "conscience", None)
+        verifier = getattr(conscience, "_verify_ed25519_bytes", None)
+        if not callable(verifier):
+            return False, "ed25519_verifier_unavailable"
+
+        pubkey_env = os.environ.get("TALOS_ARCHITECT_ED25519_PUBKEY")
+        pubkey_path = Path(pubkey_env) if pubkey_env else getattr(conscience, "architect_pubkey_path", None)
+        if pubkey_path is None or not Path(pubkey_path).is_file():
+            return False, "architect_ed25519_pubkey_missing"
+
         try:
-            deadline = time.monotonic() + 0.5
+            sig_bytes = base64.b64decode(sig_b64.encode("ascii"), validate=True)
+        except Exception:
+            return False, "malformed_signature_base64"
+
+        signed_body = dict(manifest)
+        signed_body.pop("signature_b64", None)
+        canonical = json.dumps(signed_body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        try:
+            verified = bool(verifier(canonical, sig_bytes, Path(pubkey_path)))
+        except Exception as exc:
+            emit_log("CRITICAL", "OUROBOROS", "Ed25519 verification raised exception", error=str(exc))
+            return False, "ed25519_verification_error"
+        if not verified:
+            return False, "ed25519_signature_invalid"
+
+        ok_nonce, n_reason = self.nonce_store.check_and_consume(f"forge:{m_nonce}", float(m_ts) + 300.0, now=now)
+        if not ok_nonce:
+            return False, f"manifest_nonce_{n_reason}"
+        return True, "ok"
+
+    def _handle_client(self, client, release_sem: bool = False):
+        try:
+            # I-03: Apply socket deadline immediately after accept, strictly BEFORE MSG_PEEK / recv.
+            timeout_s = float(getattr(self, "client_timeout_s", 0.5))
+            deadline = time.monotonic() + timeout_s
+            client.settimeout(timeout_s)
+
             creds = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
             pid, uid, _gid = struct.unpack("3i", creds)
 
@@ -653,33 +1057,79 @@ class NerveCenter(threading.Thread):
                 return
 
             magic_peek = client.recv(4, socket.MSG_PEEK)
+            if not magic_peek:
+                return
+
             if magic_peek == b"TIPC":
+                # I-01: Strictly validate TIPC header, 64 KiB cap, fstat bounds, durable replay nonce, and keyed HMAC.
                 header_fmt = "<4s H H I I I I Q 32s"
                 header_size = struct.calcsize(header_fmt)
-                client.settimeout(max(0.1, deadline - time.monotonic()))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("TIPC header deadline exceeded")
+                client.settimeout(remaining)
                 msg, ancdata, _flags, _addr = client.recvmsg(header_size, socket.CMSG_LEN(struct.calcsize("i")))
-                if len(msg) != header_size:
-                    return
-                _magic, _ver, _hsize, _batch, _dim, dtype, size_bytes, _nonce, checksum = struct.unpack(header_fmt, msg)
+
                 shm_fd = -1
                 for cmsg_level, cmsg_type, cmsg_data in ancdata:
-                    if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                    if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS and len(cmsg_data) >= 4:
                         shm_fd = struct.unpack("i", cmsg_data[:4])[0]
                         break
-                if shm_fd == -1:
-                    return
 
                 shm_map = None
                 try:
+                    if len(msg) != header_size or shm_fd < 0:
+                        emit_log("WARNING", "THALAMUS", "Malformed TIPC header or missing SCM_RIGHTS fd rejected.")
+                        return
+
+                    magic, version, hsize, batch, dim, dtype, size_bytes, tipc_nonce, mac_tag = struct.unpack(
+                        header_fmt, msg
+                    )
+                    if magic != b"TIPC" or version != self.TIPC_PROTOCOL_VERSION or hsize != header_size:
+                        emit_log("WARNING", "THALAMUS", "TIPC rejected: unsupported magic/version/header_size", version=version, hsize=hsize)
+                        return
+                    if dtype not in self.TIPC_ALLOWED_DTYPES:
+                        emit_log("WARNING", "THALAMUS", "TIPC rejected: unsupported dtype", dtype=dtype)
+                        return
+                    if batch > self.MAX_TIPC_BATCH or dim > self.MAX_TIPC_DIM:
+                        emit_log("WARNING", "THALAMUS", "TIPC rejected: batch/dim bounds exceeded", batch=batch, dim=dim)
+                        return
+                    if size_bytes == 0 or size_bytes > self.MAX_TIPC_PAYLOAD_BYTES:
+                        emit_log(
+                            "CRITICAL",
+                            "THALAMUS",
+                            "TIPC rejected: payload size out of bounds before mmap",
+                            size_bytes=size_bytes,
+                            max_bytes=self.MAX_TIPC_PAYLOAD_BYTES,
+                        )
+                        return
+                    if tipc_nonce == 0:
+                        emit_log("CRITICAL", "THALAMUS", "TIPC rejected: zero replay nonce.")
+                        return
+
+                    st_fd = os.fstat(shm_fd)
+                    if not stat.S_ISREG(st_fd.st_mode) or st_fd.st_size < size_bytes:
+                        emit_log("CRITICAL", "THALAMUS", "TIPC rejected: non-regular or truncated SCM_RIGHTS fd.")
+                        return
+
                     shm_map = mmap.mmap(shm_fd, size_bytes, mmap.MAP_SHARED, mmap.PROT_READ)
                     raw_payload = shm_map.read(size_bytes)
-                    expected_mac = hashlib.sha256(raw_payload).digest()
-                    if not hmac.compare_digest(checksum, expected_mac):
-                        emit_log("WARNING", "THALAMUS", "TIPC checksum mismatch rejected.")
+
+                    # Keyed HMAC-SHA256 over header prefix (binding version/dtype/size/nonce) + payload
+                    expected_mac = hmac.new(self.hmac_key, msg[:-32] + raw_payload, hashlib.sha256).digest()
+                    if not hmac.compare_digest(mac_tag, expected_mac):
+                        emit_log("CRITICAL", "THALAMUS", "TIPC rejected: invalid keyed HMAC-SHA256 tag.")
                         return
+
+                    now = time.time()
+                    ok_nonce, n_reason = self.nonce_store.check_and_consume(f"tipc:{tipc_nonce}", now + 300.0, now=now)
+                    if not ok_nonce:
+                        emit_log("CRITICAL", "THALAMUS", "TIPC rejected: replay nonce check failed", reason=n_reason)
+                        return
+
                     if dtype == 2:
                         monologue = raw_payload.decode("utf-8", errors="ignore")
-                        emit_log("INFO", "THALAMUS", "TIPC monologue routed to Motor Cortex.")
+                        emit_log("INFO", "THALAMUS", "Authenticated TIPC monologue routed to Motor Cortex.")
                         if hasattr(self.engine, "body"):
                             threading.Thread(
                                 target=self.engine.body.route_intent_to_motor,
@@ -691,12 +1141,13 @@ class NerveCenter(threading.Thread):
                 finally:
                     if shm_map is not None:
                         shm_map.close()
-                    os.close(shm_fd)
+                    if shm_fd >= 0:
+                        os.close(shm_fd)
 
             raw_len = self._recv_exact(client, 4, deadline)
             msg_len = struct.unpack("!I", raw_len)[0]
-            if msg_len > 1048576:
-                emit_log("WARNING", "THALAMUS", f"Payload size {msg_len} exceeds 1MB limit.")
+            if msg_len == 0 or msg_len > 1048576:
+                emit_log("WARNING", "THALAMUS", f"Payload size {msg_len} outside (0, 1MB] limit.")
                 return
 
             data = self._recv_exact(client, msg_len, deadline)
@@ -730,10 +1181,6 @@ class NerveCenter(threading.Thread):
                 emit_log("CRITICAL", "THALAMUS", "Operation rejected: Timestamp outside valid drift window.")
                 return
 
-            if not nonce or nonce in self.nonce_cache:
-                emit_log("CRITICAL", "THALAMUS", "Operation rejected: Nonce missing or already consumed.")
-                return
-
             signed_payload = dict(payload)
             signed_payload.pop("hmac", None)
             canonical = json.dumps(signed_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -742,11 +1189,11 @@ class NerveCenter(threading.Thread):
                 emit_log("CRITICAL", "THALAMUS", "Operation rejected: Invalid HMAC Cryptographic Signature.")
                 return
 
-            self.nonce_cache = {k: v for k, v in self.nonce_cache.items() if v > current_time}
-            if len(self.nonce_cache) >= self.MAX_NONCES:
-                emit_log("CRITICAL", "THALAMUS", "Nonce cache saturated; rejecting ingress.")
+            # I-02: Atomic lock + durable persistence for check-and-consume across concurrent workers & restarts
+            ok_nonce, n_reason = self.nonce_store.check_and_consume(str(nonce or ""), float(timestamp) + 300.0, now=current_time)
+            if not ok_nonce:
+                emit_log("CRITICAL", "THALAMUS", "Operation rejected: Replay nonce denied", reason=n_reason)
                 return
-            self.nonce_cache[nonce] = timestamp + 300
 
             if action_type == "mechanic_override":
                 operator_id = payload.get("operator_id")
@@ -773,6 +1220,18 @@ class NerveCenter(threading.Thread):
                 if not isinstance(content, str) or not content.strip() or len(content) > 8192:
                     emit_log("WARNING", "THALAMUS", "Inject Thought rejected: violates size or string constraints.")
                     return
+                # Server-side thermal gate (enforced in daemon, not only client injector)
+                if "[AUTO-PACEMAKER]" not in content:
+                    snap = self._read_seqlock_telemetry() if self.shm_telemetry is not None else None
+                    if snap is not None and (float(snap.t_cpu) >= 89.0 or float(snap.dT_dt) > 15.0):
+                        emit_log(
+                            "WARNING",
+                            "THALAMUS",
+                            "Server-side thermal gate rejected inject_thought",
+                            t_cpu=float(snap.t_cpu),
+                            dT_dt=float(snap.dT_dt),
+                        )
+                        return
                 self._dispatch_inject_thought(content)
 
             elif action_type == "autopoietic_modification":
@@ -780,12 +1239,23 @@ class NerveCenter(threading.Thread):
                 if not isinstance(structural_payload, dict):
                     emit_log("WARNING", "OUROBOROS", "Modification rejected: structural_payload must be a dict.")
                     return
-                emit_log("INFO", "OUROBOROS", "Autopoietic modification request received via RPC.")
+                ok_ed, ed_reason = self._verify_autopoietic_ed25519(structural_payload)
+                if not ok_ed:
+                    emit_log(
+                        "CRITICAL",
+                        "OUROBOROS",
+                        "Autopoietic modification rejected by W4 Ed25519/thermal gate",
+                        reason=ed_reason,
+                    )
+                    return
+                emit_log("INFO", "OUROBOROS", "Ed25519-verified autopoietic modification received via RPC.")
                 from cortex.ouroboros_forge import submit_structural_modification
 
+                sanitized_payload = dict(structural_payload)
+                sanitized_payload.pop("force_thermal", None)
                 threading.Thread(
                     target=submit_structural_modification,
-                    args=(structural_payload,),
+                    args=(sanitized_payload,),
                     daemon=True,
                     name="Talos-Ouroboros-Worker",
                 ).start()
@@ -818,22 +1288,30 @@ class NerveCenter(threading.Thread):
         except Exception as exc:
             emit_log("ERROR", "THALAMUS", f"Client handling error: {exc}")
         finally:
-            client.close()
-
+            try:
+                client.close()
+            finally:
+                if release_sem:
+                    self._client_semaphore.release()
 
 class LifelongTalos(IADCS_Engine):
     def __init__(self):
         from motor.motor_cortex import MotorCortex
 
-        class BasicToolPolicy:
-            def validate_and_authorize(self, actions, context):
-                _ = context
-                return actions
+        # W2: Default-deny origin-tagged tool policy backed by daemon HMAC key & durable nonce ledger
+        policy_nonce_store = DurableNonceStore(
+            ledger_path=_default_nonce_ledger_path().with_name("talos_tool_policy_nonces.jsonl"),
+            max_nonces=4096,
+        )
+        sovereign_policy = SovereignToolPolicy(
+            hmac_key=get_hmac_key(),
+            nonce_store=policy_nonce_store,
+        )
 
         super().__init__(
             suppress_blind_warning=True,
             toolbelt=None,
-            tool_policy=BasicToolPolicy(),
+            tool_policy=sovereign_policy,
         )
 
         if hasattr(self, "body") and getattr(self.body, "somatic_llm", None) is not None:
@@ -844,8 +1322,13 @@ class LifelongTalos(IADCS_Engine):
         else:
             emit_log("CRITICAL", "BOOTSTRAP", "EmbodimentLattice failed to initialize Somatic Core. Motor Cortex severed.")
 
-        self.pacemaker_thread = threading.Thread(target=self._run_pacemaker, daemon=True, name="Talos_Pacemaker")
-        self.pacemaker_thread.start()
+        # W2: Pacemaker remains dormant by default until explicitly enabled via TALOS_ENABLE_PACEMAKER=1
+        self.pacemaker_thread = None
+        if os.environ.get("TALOS_ENABLE_PACEMAKER", "0") == "1":
+            self.pacemaker_thread = threading.Thread(target=self._run_pacemaker, daemon=True, name="Talos_Pacemaker")
+            self.pacemaker_thread.start()
+        else:
+            emit_log("INFO", "PACEMAKER", "Autopoietic Pacemaker dormant by default (set TALOS_ENABLE_PACEMAKER=1 to enable).")
 
     def _run_pacemaker(self):
         """Thermodynamic curriculum pacing gated by T_die and interruptible via shutdown_event."""
