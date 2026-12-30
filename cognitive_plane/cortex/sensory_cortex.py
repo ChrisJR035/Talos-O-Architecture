@@ -1,8 +1,19 @@
-import numpy as np
-import time
-import threading
 import ctypes
+import math
+import mmap
+import os
+import stat
+import struct
+import sys
+import threading
+import time
 from multiprocessing import shared_memory
+from pathlib import Path
+
+import numpy as np
+
+TELEMETRY_SHM_PATH = Path(os.environ.get("TALOS_TELEMETRY_SHM_PATH", "/dev/shm/talos_telemetry"))
+ABI_MAGIC_TLS2 = 0x544C5332
 
 try:
     import cv2
@@ -47,6 +58,60 @@ except ImportError:
 # Deterministic hypervector representing total sensory occlusion.
 _blind_rng = np.random.default_rng(42)
 VEC_BLIND = np.zeros((1, 64, 64, 3), dtype=np.float32)
+
+def _read_kuramoto_r_readonly(shm_path: Path | str | None = None, max_retries: int = 8) -> float:
+    """
+    Strictly read-only O_RDONLY | O_NOFOLLOW | O_CLOEXEC seqlock reader for kuramoto_r (offset 40).
+    Returns 1.0 when telemetry SHM is absent (clean CPU-only host); returns 0.0 (freezing EMA prior)
+    and logs explicitly on symlink, truncated/corrupt ABI, or seqlock fault.
+    """
+    target = Path(shm_path) if shm_path is not None else TELEMETRY_SHM_PATH
+    try:
+        fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return 1.0
+    except OSError as exc:
+        print(f"[SENSORY][WARN] Telemetry SHM read blocked ({target}): {exc}", file=sys.stderr)
+        return 0.0
+
+    try:
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode) or st_f.st_size < 48:
+            print(f"[SENSORY][WARN] Invalid or truncated telemetry SHM ({target}, size={st_f.st_size})", file=sys.stderr)
+            return 0.0
+        map_len = 256 if st_f.st_size >= 256 else 48
+        mm = mmap.mmap(fd, map_len, mmap.MAP_SHARED, mmap.PROT_READ)
+        try:
+            for _ in range(max_retries):
+                s1 = int.from_bytes(mm[:8], byteorder=sys.byteorder)
+                if s1 & 1:
+                    time.sleep(0.0005)
+                    continue
+                raw = bytes(mm[:map_len])
+                s2 = int.from_bytes(mm[:8], byteorder=sys.byteorder)
+                if s1 == s2 and (s1 & 1) == 0:
+                    if map_len >= 256:
+                        magic = struct.unpack_from("<I", raw, 252)[0]
+                        if magic != ABI_MAGIC_TLS2:
+                            print(
+                                f"[SENSORY][WARN] Telemetry ABI magic mismatch: 0x{magic:08x} != 0x{ABI_MAGIC_TLS2:08x}",
+                                file=sys.stderr,
+                            )
+                            return 0.0
+                    val = float(struct.unpack_from("<d", raw, 40)[0])
+                    if not math.isfinite(val):
+                        return 0.0
+                    return max(0.0, min(1.0, val))
+            print("[SENSORY][WARN] Telemetry seqlock contention; freezing sensory EMA prior.", file=sys.stderr)
+            return 0.0
+        finally:
+            mm.close()
+    except (OSError, ValueError, struct.error) as exc:
+        print(f"[SENSORY][WARN] Telemetry read error: {exc}", file=sys.stderr)
+        return 0.0
+    finally:
+        os.close(fd)
+
 
 def gelu(x):
     """Gaussian Error Linear Unit approximation for Numpy."""
@@ -284,8 +349,8 @@ class VisualRetina(DynamicRetina):
                         active_index = int(video_node.replace('/sys/class/video4linux/video', ''))
                         print(f"\033[92m[VISION] Physical Logitech Optic Nerve located at /dev/video{active_index} ({cam_name})\033[0m")
                         break
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            print(f"[VISION][WARN] V4L2 sysfs probe failed; using device index {active_index}: {exc}", file=sys.stderr)
 
         print(f"[VISION] Probing video device {active_index} via V4L2...")
         
@@ -664,7 +729,7 @@ class SensoryProjector:
                 "seed": self.seed
             }
 
-    def forward(self, x, modality="vision"):
+    def forward(self, x, modality="vision", state_flag: str = "NOMINAL"):
         with self._lock:
             if not np.all(np.isfinite(x)):
                 raise ValueError(f"{modality} input tensor contains non-finite anomalies (NaN/Inf).")
@@ -790,35 +855,21 @@ class SensoryProjector:
             predictive_surprise *= precision
             
             # [FIX: EXPLICIT FAILURE STATE DELEGATION]
-            is_valid = ("BLIND" not in state_flag) and ("THROTTLED" not in state_flag) and ("DROP" not in state_flag)
-            
+            flag_str = str(state_flag or "NOMINAL")
+            flag_upper = flag_str.upper()
+            is_valid = ("BLIND" not in flag_upper) and ("THROTTLED" not in flag_upper) and ("DROP" not in flag_upper)
+
             if not is_valid:
                 # Do not corrupt the EMA prior distribution with invalid or completely occluded frames
-                return out, {"valid": False, "state": state_flag, "surprise": predictive_surprise}
+                return out, {"valid": False, "state": flag_str, "surprise": predictive_surprise}
 
-            # [PHASE 4 FIX: KURAMOTO PHASE BINDING]
-            # Fetch the global phase coherence (r_kura) from the shared memory telemetry.
-            # We scale the EMA learning rate (alpha) directly by the phase coherence.
-            # If the mind is fracturing (r_kura < 0.5), we freeze the sensory prior to prevent 
-            # the visual/ethernet noise from ripping the two processing streams apart.
-            r_kura = 1.0
-            try:
-                shm = shared_memory.SharedMemory(name="talos_telemetry")
-                # BiophysicalState Offset: kuramoto_r sits at byte 40 (5th double)
-                import struct
-                r_kura = struct.unpack('d', shm.buf[40:48])[0]
-                shm.close()
-            except Exception:
-                pass
+            # [PHASE 4 FIX: KURAMOTO PHASE BINDING — READ-ONLY O_RDONLY|O_NOFOLLOW TLS2 SEQLOCK]
+            r_kura = _read_kuramoto_r_readonly()
+            alpha = 0.0 if r_kura < 0.5 else (0.05 * r_kura)
 
-            # [FIX: PREDICTIVE SURPRISE INSTABILITY] 
-            # Exponential Moving Average (EMA) prevents catastrophic prior collapse.
-            # Base alpha is 0.05, scaled strictly by structural coherence.
-            alpha = 0.05 * r_kura
-            
             self.prior_p[modality] = (1.0 - alpha) * prior + alpha * np.mean(q, axis=0, keepdims=True)
-            
-            return out, {"valid": True, "state": "NOMINAL", "surprise": predictive_surprise}
+
+            return out, {"valid": True, "state": flag_str, "surprise": predictive_surprise}
 
     def _layernorm(self, x, eps=1e-5):
         mean = np.mean(x, axis=-1, keepdims=True)
@@ -833,7 +884,10 @@ class V4L2HardwareRetina(DynamicRetina):
     """
     def __init__(self):
         super().__init__()
-        self.binary_path = "/home/croudabush/talos-o/sys_builder/drivers/v4l2_epistemic_sad"
+        self.binary_path = str(
+            Path(os.environ.get("TALOS_ROOT", str(Path.home() / "talos-o")))
+            / "sys_builder/drivers/v4l2_epistemic_sad"
+        )
         self.vision_state = "HARDWARE_BOUND"
         
     def sample_optic_nerve(self):
@@ -844,5 +898,5 @@ class V4L2HardwareRetina(DynamicRetina):
             if "SAD_TRIGGER_ACTIVE" in result.stdout:
                 return {"motion_detected": True, "source": "v4l2_raw", "latency_ms": "< 1.0", "wattage_saved": 14.5}
         except Exception as e:
-            pass
+            print(f"[VISION][WARN] V4L2HardwareRetina.sample_optic_nerve failed: {e}", file=sys.stderr)
         return {"motion_detected": False, "source": "v4l2_raw"}
