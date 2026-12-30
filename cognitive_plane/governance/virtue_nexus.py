@@ -237,7 +237,7 @@ class LogicTensorNetwork:
         anchor_path=None,
         mechanic_pubkey_path=None,
         project_root=None,
-        auto_journal_enabled=False,
+        auto_journal_enabled=None,
         skip_vocab_load=False,
     ):
         if virtue_dim != 12:
@@ -271,7 +271,11 @@ class LogicTensorNetwork:
             if mechanic_pubkey_path is not None
             else Path("/run/secrets/talos_mechanic_ed25519.pub")
         )
-        self.auto_journal_enabled = bool(auto_journal_enabled)
+        self.auto_journal_enabled = (
+            (os.environ.get("TALOS_AUTO_JOURNAL", "0") == "1")
+            if auto_journal_enabled is None
+            else bool(auto_journal_enabled)
+        )
         self._journal_interval_s = 10.0
         self._last_journal_write_ts = 0.0
         self._seen_shift_nonces = set()
@@ -303,6 +307,9 @@ class LogicTensorNetwork:
         self.nociceptive_enforcer = NociceptiveEnforcer(self.vocab_size)
 
         self._projector_frozen = None
+        self._projector_frozen_bytes = None
+        self._projector_frozen_shape = None
+        self.interoceptive_calibration_source = "UNINITIALIZED"
         self._initialize_projector_anchors(self.latent_dim, self.dim)
         if skip_vocab_load:
             self.lorentz_vocab_matrix = np.zeros((self.dim, self.vocab_size), dtype=np.float16)
@@ -340,8 +347,12 @@ class LogicTensorNetwork:
 
     @property
     def projector_frozen(self) -> np.ndarray:
-        """Read-only view of the Genesis conscience anchor (S4 immutability guard)."""
-        return self._projector_frozen
+        """Immutable bytes-backed read-only view of Genesis conscience anchor (S4 / G-01 guard)."""
+        if self._projector_frozen_bytes is None or self._projector_frozen_shape is None:
+            return self._projector_frozen
+        return np.frombuffer(
+            self._projector_frozen_bytes, dtype=np.float32
+        ).reshape(self._projector_frozen_shape)
 
     @projector_frozen.setter
     def projector_frozen(self, _value):
@@ -350,9 +361,12 @@ class LogicTensorNetwork:
         )
 
     def _seal_frozen_anchor(self, matrix: np.ndarray):
-        arr = np.ascontiguousarray(matrix, dtype=np.float32).copy()
-        arr.flags.writeable = False
-        self._projector_frozen = arr
+        arr = np.ascontiguousarray(matrix, dtype=np.float32)
+        raw_bytes = arr.tobytes()
+        view = np.frombuffer(raw_bytes, dtype=np.float32).reshape(arr.shape)
+        self._projector_frozen_bytes = raw_bytes
+        self._projector_frozen_shape = tuple(arr.shape)
+        self._projector_frozen = view
 
     # =========================================================================
     # CANONICAL 12D ZERO-ANCHORED LME STCH, GRASSMANNIAN METRIC & DYNAMIC MODES
@@ -898,10 +912,11 @@ class LogicTensorNetwork:
                 )
             return final_fitness
 
-    def update_interoceptive_calibration(self, error: float):
+    def update_interoceptive_calibration(self, error: float, calibration_source: str = "UNLABELED_CALLER"):
         with self.lock:
             if not math.isfinite(error):
                 return
+            self.interoceptive_calibration_source = str(calibration_source or "UNLABELED_CALLER")
             self.interoceptive_error_accumulator = (
                 self.interoceptive_error_accumulator * 0.9
             ) + (float(error) * 0.1)
@@ -909,6 +924,7 @@ class LogicTensorNetwork:
                 "INFO",
                 "PHRONESIS",
                 f"Interoceptive Calibration updated. Current Error Bias: {self.interoceptive_error_accumulator:.4f}",
+                calibration_source=self.interoceptive_calibration_source,
             )
 
     def _initialize_projector_anchors(self, latent_dim: int, virtue_dim: int):
@@ -923,8 +939,12 @@ class LogicTensorNetwork:
                 raise RuntimeError("Anchor is not a regular file (symlink/pipe detected).")
 
             current_uid = os.getuid()
-            sudo_uid = int(os.environ.get("SUDO_UID", current_uid))
-            if st.st_uid != current_uid and st.st_uid != sudo_uid:
+            allowed_uids = {current_uid}
+            if os.geteuid() == 0:
+                raw_sudo_uid = os.environ.get("SUDO_UID", "")
+                if raw_sudo_uid.isdigit():
+                    allowed_uids.add(int(raw_sudo_uid))
+            if st.st_uid not in allowed_uids:
                 raise RuntimeError("Anchor owner mismatch. Potential privilege escalation.")
 
             if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
