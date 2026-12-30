@@ -267,6 +267,259 @@ try:
         def reset_preemption(self):
             self._aborted.value = False
 
+
+    class ServerPreemptionManager:
+        """Hard thermal preemption adapter for local rdna-boosts llama-server (Cerberus T0 contract)."""
+
+        def __init__(self, client):
+            self.client = client
+            self._aborted = threading.Event()
+
+        def trigger_hard_preemption(self):
+            self._aborted.set()
+            if hasattr(self.client, "abort_active_request"):
+                self.client.abort_active_request()
+
+        def reset_preemption(self):
+            self._aborted.clear()
+
+        def is_preempted(self) -> bool:
+            return self._aborted.is_set()
+
+
+    class RdnaBoostsSomaticClient:
+        """
+        Phase 10E Sovereign Strix Halo backend adapter for promoted rdna-boosts (a466447) llama-server.
+        Preserves Qwen4-35B-A3B + MTP-Q8_0 speculative decode, Top-512 Lorentz logit_bias steering,
+        symmetric q8_0 KV cache, clean RPATH isolation (no LD_LIBRARY_PATH override), and Cerberus preemption.
+        """
+
+        def __init__(
+            self,
+            server_binary: Path,
+            model_path: Path,
+            draft_model_path: Optional[Path] = None,
+            draft_n_max: int = 2,
+            n_ctx: int = 16384,
+            n_ubatch: int = 512,
+            kv_cache_type: str = "q8_0",
+            load_mode: str = "none",
+            lazy_mode: str = "on",
+            ctx_checkpoints: int = 4,
+            reasoning_budget: int = 256,
+            repeat_penalty: float = 1.05,
+            vocab_size: int = 248320,
+            port: int = 18090,
+            log_dir: Optional[Path] = None,
+        ):
+            import atexit
+            import socket
+            import subprocess
+
+            self.server_binary = Path(server_binary).resolve()
+            self.model_path = Path(model_path).resolve()
+            self.draft_model_path = Path(draft_model_path).resolve() if draft_model_path else None
+            self._vocab_size = int(vocab_size)
+            self.repeat_penalty = float(repeat_penalty)
+            self._active_resp_lock = threading.Lock()
+            self._active_resp = None
+            self._proc = None
+            self._log_fh = None
+
+            # Pick requested port if free, otherwise bind an ephemeral localhost port
+            chosen_port = int(port)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                if sock.connect_ex(("127.0.0.1", chosen_port)) == 0:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_sock:
+                        free_sock.bind(("127.0.0.1", 0))
+                        chosen_port = int(free_sock.getsockname()[1])
+            self.port = chosen_port
+
+            env = os.environ.copy()
+            env.pop("LD_LIBRARY_PATH", None)
+            env["HSA_USE_SVM"] = "0"
+            env["ROCBLAS_USE_HIPBLASLT"] = "0"
+            env["HIP_LAUNCH_BLOCKING"] = "0"
+
+            help_txt = subprocess.run(
+                [str(self.server_binary), "--help"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            ).stdout
+            guards = []
+            if "--moe-cache-mib" in help_txt:
+                guards += ["--moe-cache-mib", "0"]
+            if "--fit " in help_txt or "--fit\n" in help_txt:
+                guards += ["--fit", "off"]
+
+            cmd = [
+                str(self.server_binary),
+                "-m", str(self.model_path),
+                "-ngl", "99",
+                "-np", "1",
+                "-c", str(int(n_ctx)),
+                "-fa", "on",
+                "-ctk", str(kv_cache_type),
+                "-ctv", str(kv_cache_type),
+                "-ub", str(int(n_ubatch)),
+                "--load-mode", str(load_mode),
+                "--lazy-mode", str(lazy_mode),
+                "--ctx-checkpoints", str(int(ctx_checkpoints)),
+                "--reasoning-budget", str(int(reasoning_budget)),
+                "--jinja",
+                "--host", "127.0.0.1",
+                "--port", str(self.port),
+            ]
+            if self.draft_model_path is not None:
+                cmd += [
+                    "--spec-type", "draft-mtp",
+                    "-md", str(self.draft_model_path),
+                    "-ngld", "99",
+                    "--spec-draft-n-max", str(int(draft_n_max)),
+                ]
+            cmd += guards
+
+            log_base = Path(log_dir) if log_dir else (Path(os.environ.get("TALOS_ROOT", Path.home() / "talos-o")) / "logs")
+            log_base.mkdir(parents=True, exist_ok=True)
+            self._log_path = log_base / f"rdna_boosts_somatic_{self.port}.log"
+            self._log_fh = self._log_path.open("w", encoding="utf-8")
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=self._log_fh, text=True, env=env)
+            atexit.register(self.close)
+            self._wait_ready(timeout_s=120.0)
+            emit_log(
+                "INFO",
+                "BODY",
+                "rdna-boosts Somatic Server ONLINE",
+                port=self.port,
+                model=self.model_path.name,
+                draft=self.draft_model_path.name if self.draft_model_path else "none",
+                n_ctx=int(n_ctx),
+            )
+
+        def _wait_ready(self, timeout_s: float = 120.0) -> None:
+            import urllib.request
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if self._proc is None or self._proc.poll() is not None:
+                    rc = self._proc.returncode if self._proc is not None else -1
+                    tail = self._log_path.read_text(encoding="utf-8", errors="replace")[-800:] if self._log_path.is_file() else ""
+                    self.close()
+                    raise RuntimeError(f"rdna-boosts llama-server exited rc={rc}: {tail}")
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1.0) as resp:
+                        if resp.status == 200:
+                            return
+                except Exception as exc:
+                    if time.monotonic() >= deadline:
+                        self.close()
+                        raise TimeoutError(f"rdna-boosts health timeout: {exc}") from exc
+                    time.sleep(0.35)
+            self.close()
+            raise TimeoutError("rdna-boosts llama-server health timeout.")
+
+        def n_vocab(self) -> int:
+            return self._vocab_size
+
+        def reset(self) -> None:
+            return None
+
+        def abort_active_request(self) -> None:
+            with self._active_resp_lock:
+                resp = self._active_resp
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception as exc:
+                    emit_log("WARNING", "BODY", "Failed closing preempted HTTP stream", error=str(exc))
+
+        def stream_completion(
+            self,
+            prompt: str,
+            n_predict: int,
+            temperature: float,
+            top_k: int,
+            top_p: float,
+            repeat_penalty: float,
+            stop: List[str],
+            logit_bias: Optional[List[List[Any]]] = None,
+            preemption_manager=None,
+        ):
+            import urllib.request
+            payload: Dict[str, Any] = {
+                "prompt": prompt,
+                "n_predict": int(n_predict),
+                "temperature": float(temperature),
+                "top_k": int(top_k),
+                "top_p": float(top_p),
+                "repeat_penalty": float(repeat_penalty),
+                "stop": list(stop),
+                "stream": True,
+                "cache_prompt": False,
+            }
+            if logit_bias:
+                payload["logit_bias"] = logit_bias
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/completion",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            )
+            resp = urllib.request.urlopen(req, timeout=240)
+            with self._active_resp_lock:
+                self._active_resp = resp
+            try:
+                for raw_line in resp:
+                    if preemption_manager is not None and preemption_manager.is_preempted():
+                        emit_log("WARNING", "THERMAL", "rdna-boosts stream preempted by Cerberus.")
+                        break
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if not body or body == "[DONE]":
+                        break
+                    chunk = json.loads(body)
+                    content = chunk.get("content", "")
+                    if content:
+                        yield content
+                    if chunk.get("stop"):
+                        break
+            finally:
+                with self._active_resp_lock:
+                    self._active_resp = None
+                try:
+                    resp.close()
+                except Exception as close_exc:
+                    emit_log("WARNING", "BODY", "Stream close warning", error=str(close_exc))
+
+        def close(self) -> None:
+            self.abort_active_request()
+            proc = self._proc
+            self._proc = None
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except Exception as wait_exc:
+                    emit_log("WARNING", "BODY", "Escalating rdna-boosts teardown to SIGKILL", error=str(wait_exc))
+                    proc.kill()
+                    proc.wait()
+            fh = self._log_fh
+            self._log_fh = None
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception as fh_exc:
+                    emit_log("WARNING", "BODY", "Log handle close warning", error=str(fh_exc))
+
+        def __del__(self):
+            try:
+                self.close()
+            except Exception as del_exc:
+                emit_log("WARNING", "BODY", "Destructor teardown warning", error=str(del_exc))
+
 except ImportError as _lcpp_err:
     emit_log("CRITICAL", "BODY", "llama-cpp-python not found. The body is brainless.")
     raise RuntimeError("llama-cpp-python dependency missing. Halting lattice instantiation.") from _lcpp_err
@@ -787,6 +1040,9 @@ class EmbodimentLattice:
             return
 
         manifest_path = self.cognitive_root / "models" / "model_manifest.json"
+        draft_model_path = None
+        runtime_engine_cfg = {}
+        somatic_vocab_size = None
         try:
             manifest = json.loads(_read_regular_owned_text(manifest_path, "model_manifest.json"))
             somatic_entry = manifest["somatic_model"]
@@ -794,8 +1050,32 @@ class EmbodimentLattice:
             if not somatic_path.is_relative_to(self.cognitive_root):
                 raise RuntimeError("Model path escapes cognitive_plane root sandbox.")
 
+            # Verify primary shard + any additional v3 multi-shard entries fail-closed
+            verified_paths = set()
             self._verify_model_hash_async(somatic_path, somatic_entry["sha256"])
+            verified_paths.add(somatic_path)
+            for shard_entry in somatic_entry.get("shards") or []:
+                sp = (self.cognitive_root / shard_entry["path"]).resolve()
+                if not sp.is_relative_to(self.cognitive_root):
+                    raise RuntimeError("Model shard path escapes cognitive_plane root sandbox.")
+                if sp not in verified_paths:
+                    self._verify_model_hash_async(sp, shard_entry["sha256"])
+                    verified_paths.add(sp)
             somatic_model_str = str(somatic_path)
+
+            # Optional v3 MTP speculative draft model
+            draft_entry = somatic_entry.get("draft_model")
+            if isinstance(draft_entry, dict) and draft_entry.get("path"):
+                dp = (self.cognitive_root / draft_entry["path"]).resolve()
+                if not dp.is_relative_to(self.cognitive_root):
+                    raise RuntimeError("Draft model path escapes cognitive_plane root sandbox.")
+                if draft_entry.get("sha256"):
+                    self._verify_model_hash_async(dp, draft_entry["sha256"])
+                draft_model_path = dp
+
+            runtime_engine_cfg = somatic_entry.get("runtime_engine") or {}
+            if somatic_entry.get("vocab_size"):
+                somatic_vocab_size = int(somatic_entry["vocab_size"])
 
             # Optional dedicated lightweight embedder if configured; otherwise share somatic_llm (saves 28.9 GiB UMA)
             embedder_entry = manifest.get("embedder_model")
@@ -822,26 +1102,58 @@ class EmbodimentLattice:
         except Exception as exc:
             self.faults.record("BODY", "in_utero_flock_create", exc, level="WARNING")
 
-        max_ctx = 8192
+        max_ctx = int(runtime_engine_cfg.get("n_ctx", 8192))
         try:
-            emit_log("INFO", "BODY", "Loading Single-Instance Unified Somatic Core (shared UMA residency)...")
-            self.somatic_llm = Llama(
-                model_path=somatic_model_str,
-                n_gpu_layers=-1,
-                n_ctx=max_ctx,
-                n_batch=512,
-                n_ubatch=512,
-                n_threads=max(1, min(16, len(self._ccd0_cpus) or 8)),
-                n_threads_batch=max(1, min(16, len(self._ccd0_cpus) or 8)),
-                f16_kv=True,
-                flash_attn=True,
-                embedding=(embedder_model_str is None),
-                use_mmap=True,
-                verbose=False,
-            )
-            self.preemption_manager = ThermalPreemptionManager(self.somatic_llm)
-            from cortex.memory_utils import MambaStateMembrane
-            self.state_membrane = MambaStateMembrane(self.somatic_llm)
+            engine_type = str(runtime_engine_cfg.get("type", "llama_cpp_python"))
+            if engine_type == "llama_server_rdna_boosts":
+                talos_root = self.cognitive_root.parent.resolve()
+                srv_bin = (talos_root / runtime_engine_cfg["server_binary"]).resolve()
+                if not srv_bin.is_relative_to(talos_root) or not srv_bin.is_file():
+                    raise RuntimeError(f"Invalid rdna-boosts server_binary outside TALOS_ROOT: {srv_bin}")
+                if runtime_engine_cfg.get("server_sha256"):
+                    self._verify_model_hash_async(srv_bin, runtime_engine_cfg["server_sha256"])
+
+                emit_log("INFO", "BODY", "Booting Phase 10E rdna-boosts Somatic Core (Qwen4 + MTP-Q8_0)...")
+                self.somatic_llm = RdnaBoostsSomaticClient(
+                    server_binary=srv_bin,
+                    model_path=somatic_path,
+                    draft_model_path=draft_model_path,
+                    draft_n_max=int((somatic_entry.get("draft_model") or {}).get("spec_draft_n_max", 2)),
+                    n_ctx=max_ctx,
+                    n_ubatch=int(runtime_engine_cfg.get("n_ubatch", 512)),
+                    kv_cache_type=str(runtime_engine_cfg.get("kv_cache_type", "q8_0")),
+                    load_mode=str(runtime_engine_cfg.get("load_mode", "none")),
+                    lazy_mode=str(runtime_engine_cfg.get("lazy_mode", "on")),
+                    ctx_checkpoints=int(runtime_engine_cfg.get("ctx_checkpoints", 4)),
+                    reasoning_budget=int(runtime_engine_cfg.get("reasoning_budget", 256)),
+                    repeat_penalty=float(runtime_engine_cfg.get("repeat_penalty", 1.05)),
+                    vocab_size=int(somatic_vocab_size or 248320),
+                    port=int(runtime_engine_cfg.get("port", 18090)),
+                    log_dir=talos_root / "logs",
+                )
+                self.preemption_manager = ServerPreemptionManager(self.somatic_llm)
+                self.state_membrane = None
+                if self.virtue_nexus is not None and somatic_vocab_size is not None and hasattr(self.virtue_nexus, "rebind_vocab_size"):
+                    self.virtue_nexus.rebind_vocab_size(somatic_vocab_size)
+            else:
+                emit_log("INFO", "BODY", "Loading Single-Instance Unified Somatic Core (shared UMA residency)...")
+                self.somatic_llm = Llama(
+                    model_path=somatic_model_str,
+                    n_gpu_layers=-1,
+                    n_ctx=max_ctx,
+                    n_batch=512,
+                    n_ubatch=512,
+                    n_threads=max(1, min(16, len(self._ccd0_cpus) or 8)),
+                    n_threads_batch=max(1, min(16, len(self._ccd0_cpus) or 8)),
+                    f16_kv=True,
+                    flash_attn=True,
+                    embedding=(embedder_model_str is None),
+                    use_mmap=True,
+                    verbose=False,
+                )
+                self.preemption_manager = ThermalPreemptionManager(self.somatic_llm)
+                from cortex.memory_utils import MambaStateMembrane
+                self.state_membrane = MambaStateMembrane(self.somatic_llm)
 
             if embedder_model_str is not None:
                 emit_log("INFO", "BODY", "Loading dedicated lightweight embedder model...")
@@ -956,7 +1268,7 @@ class EmbodimentLattice:
         return 90.0
 
     def _toggle_embeddings_mode(self, enabled: bool):
-        if self.somatic_llm is None:
+        if self.somatic_llm is None or isinstance(self.somatic_llm, RdnaBoostsSomaticClient):
             return
         if hasattr(llama_cpp, "llama_set_embeddings"):
             try:
@@ -1336,6 +1648,95 @@ class EmbodimentLattice:
                 llm.reset()
                 if self.preemption_manager is not None and tier == "executive":
                     self.preemption_manager.reset_preemption()
+
+                if isinstance(llm, RdnaBoostsSomaticClient):
+                    if self.phase_flag is not None and tier == "executive":
+                        self.phase_flag.set_tg()
+                    stop_words = [
+                        "<|user|>", "<|observation|>", "<|system|>", "<|assistant|>", "<|endoftext|>",
+                        "[SYSTEM]", "[System Feedback]", "<|eot_id|>", "</sop>", "<|im_end|>",
+                    ]
+                    top_logit_bias = None
+                    if processors and getattr(processors[0], "steering_status", "") == "active":
+                        vp = processors[0].vocab_penalty
+                        if hasattr(vp, "size") and vp.size > 0:
+                            k_bias = min(512, int(vp.size))
+                            top_ids = np.argpartition(np.abs(vp), -k_bias)[-k_bias:]
+                            top_logit_bias = [
+                                [int(tid), float(max(-2.5, min(2.5, float(vp[tid]))))]
+                                for tid in top_ids
+                                if math.isfinite(float(vp[tid])) and abs(float(vp[tid])) > 1e-4
+                            ]
+
+                    max_tokens = 1024
+                    token_count = 0
+                    last_token_time = time.monotonic()
+                    consecutive_whitespace = 0
+                    cusum_g = 0.0
+                    self._cusum_boundary_idx = -1
+                    h_reflect = np.zeros(self.dim, dtype=np.float32)
+                    projector = SubspaceProjector(self.dim)
+
+                    for text in llm.stream_completion(
+                        prompt=prompt,
+                        n_predict=max_tokens,
+                        temperature=dynamic_temp,
+                        top_k=dynamic_top_k,
+                        top_p=dynamic_top_p,
+                        repeat_penalty=float(getattr(llm, "repeat_penalty", 1.05)),
+                        stop=stop_words,
+                        logit_bias=top_logit_bias,
+                        preemption_manager=self.preemption_manager,
+                    ):
+                        if self._is_shutdown_requested():
+                            emit_log("WARNING", "CORTEX", "LLM Generation aborted due to shutdown event.")
+                            break
+                        token_count += 1
+                        if not text.strip():
+                            consecutive_whitespace += max(1, len(text))
+                            if consecutive_whitespace > 20:
+                                emit_log("CRITICAL", "CORTEX", "Whitespace Death Spiral detected. Aborting generation.")
+                                response_text = "[SYSTEM: SYNTAX FRACTURE] Generation aborted due to whitespace loop."
+                                break
+                        else:
+                            consecutive_whitespace = 0
+
+                        response_text += text
+                        print(text, end="", flush=True)
+
+                        if tier == "executive" and self._cusum_boundary_idx == -1 and len(response_text) > 50:
+                            h_t = self._rng.standard_normal(self.dim).astype(np.float32)
+                            s_t = projector.project_and_score(h_t, h_reflect)
+                            cusum_g = max(0.0, cusum_g + s_t - 0.15)
+                            h_reflect = 0.9 * h_reflect + 0.1 * h_t
+                            if cusum_g > 0.7:
+                                self._cusum_boundary_idx = len(response_text)
+
+                        now_tok = time.monotonic()
+                        last_token_time = now_tok
+                        snap_tok = self.tls2_reader.read_verified(max_retries=4)
+                        if snap_tok is not None:
+                            t_die = float(snap_tok.t_cpu)
+                            dT_dt = float(snap_tok.dT_dt)
+                            if dT_dt > 2.5 or t_die > 70.0:
+                                raw_yield = (0.002 * (t_die - 65.0)) + (0.005 * dT_dt)
+                                if int(snap_tok.thermal_state) >= 2:
+                                    raw_yield *= 3.4
+                                max_breath = 0.50 if t_die > 80.0 else 0.170
+                                time.sleep(max(0.005, min(max_breath, raw_yield)))
+
+                        if self.resource_manager and hasattr(self.resource_manager, "should_interrupt_generation"):
+                            if self.resource_manager.should_interrupt_generation(len(response_text), now_tok - gen_start, t_cpu):
+                                emit_log("WARNING", "HJB_BOUNDARY", "Generation interrupted by thermodynamic resource manager.")
+                                break
+                        if self.resource_manager and hasattr(self.resource_manager, "get_dilation_delay"):
+                            try:
+                                delay_ms = float(self.resource_manager.get_dilation_delay())
+                                if delay_ms > 0:
+                                    time.sleep(min(0.25, delay_ms / 1000.0))
+                            except Exception as exc:
+                                self.faults.record("TEMPORAL_DILATION", "dilation_delay_error", exc)
+                    return response_text
 
                 prompt_tokens = llm.tokenize(prompt.encode("utf-8"))
 
@@ -1791,3 +2192,26 @@ class EmbodimentLattice:
 
     def extract_sscd_negative_feature(self):
         raise NotImplementedError("SSCD Negative Feature Extraction not yet implemented. Cannot return arbitrary zero vectors.")
+
+    def close(self) -> None:
+        """Deterministic teardown for rdna-boosts server, dedicated embedder, and TLS2 handle."""
+        somatic = getattr(self, 'somatic_llm', None)
+        embedder = getattr(self, 'embedder_llm', None)
+        self.somatic_llm = None
+        self.embedder_llm = None
+        if embedder is not None and embedder is not somatic and hasattr(embedder, 'close'):
+            try:
+                embedder.close()
+            except Exception as exc:
+                emit_log("WARNING", "BODY", "Embedder teardown warning", error=str(exc))
+        if somatic is not None and hasattr(somatic, 'close'):
+            try:
+                somatic.close()
+            except Exception as exc:
+                emit_log("WARNING", "BODY", "Somatic backend teardown warning", error=str(exc))
+        reader = getattr(self, 'tls2_reader', None)
+        if reader is not None and hasattr(reader, 'close'):
+            try:
+                reader.close()
+            except Exception as exc:
+                emit_log("WARNING", "BODY", "TLS2 reader teardown warning", error=str(exc))

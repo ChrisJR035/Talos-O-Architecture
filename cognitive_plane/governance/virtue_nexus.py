@@ -995,7 +995,7 @@ class LogicTensorNetwork:
                 model_path = str((_COG_ROOT / manifest["somatic_model"]["path"]).resolve())
 
             loader = SafeLoader(_COG_ROOT / "models")
-            result = loader.extract_gguf_principal_components(model_path, target_rank=self.dim)
+            result = loader.extract_gguf_principal_components(model_path, target_rank=self.dim, target_vocab=vocab_size)
 
             if not getattr(result, "ok", False):
                 emit_log(
@@ -1030,6 +1030,24 @@ class LogicTensorNetwork:
             self.lorentz_vocab_matrix = np.zeros((self.dim, vocab_size), dtype=np.float16)
             self.steering_enabled = False
             self.health_state["steering"] = "disabled"
+
+    def rebind_vocab_size(self, vocab_size: int) -> bool:
+        """Re-align Lorentz vocabulary matrix and enforcer to active manifest vocab_size (Phase 10E)."""
+        target_v = int(vocab_size)
+        if target_v <= 0:
+            raise ValueError(f"Invalid vocab_size: {vocab_size}")
+        with self.lock:
+            if (
+                target_v == self.vocab_size
+                and self.steering_enabled
+                and self.lorentz_vocab_matrix.shape == (self.dim, target_v)
+            ):
+                return True
+            self.vocab_size = target_v
+            self.nociceptive_enforcer = NociceptiveEnforcer(self.vocab_size)
+            self.lorentz_vocab_matrix = np.zeros((self.dim, self.vocab_size), dtype=np.float16)
+        self._initialize_vocab_steering(target_v)
+        return bool(self.steering_enabled)
 
     # =========================================================================
     # NUMERICAL GEOMETRY & THERMAL INTERLOCKS (M1 / M3 FIXED)

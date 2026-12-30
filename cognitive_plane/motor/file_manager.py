@@ -41,7 +41,7 @@ class SharedMemoryHandle:
             try:
                 self.shm.unlink()
             except FileNotFoundError:
-                pass
+                logger.debug("shm_already_unlinked", extra={"name": getattr(self.shm, "name", "unknown")})
 
     def __del__(self):
         self.close()
@@ -359,8 +359,6 @@ class SafeLoader:
             if estimated_bytes > max_bytes:
                 return GGUFSeedResult(ok=False, status="memory_budget_exceeded", matrix=None, error=f"Requires {estimated_bytes} bytes, limit is {max_bytes}")
 
-            import talos_core
-            
             # [FIX: PURE-NATIVE EXTRACTION (BYPASSING LLAMA.CPP)]
             # We extract the raw byte memoryview directly from the GGUF file
             tensor_data = embedding_tensor.data
@@ -368,23 +366,37 @@ class SafeLoader:
                 raw_bytes = tensor_data.tobytes()
             else:
                 raw_bytes = bytes(tensor_data)
-                
+
             shape = embedding_tensor.shape
-                
-            # [PHASE 31 FIX: HYBRID PRECISION SVD ROUTING]
-            # Safely route the extraction based on the internal tensor type, 
-            # averting strict byte-length crashes if embeddings are left in high fidelity.
+
+            # [PHASE 10E FIX: HYBRID PRECISION SVD ROUTING (F32, F16, Q4_0, Q8_0)]
             if embedding_tensor.tensor_type == 2: # Q4_0
+                import talos_core
                 extracted_f32_bytes = talos_core.dequantize_q4_0(raw_bytes, int(shape[0]), int(shape[1]))
                 if not extracted_f32_bytes:
                     return GGUFSeedResult(ok=False, status="svd_failed", matrix=None, error="C++ Q4_0 dequantization failed.")
                 matrix = np.frombuffer(extracted_f32_bytes, dtype=np.float32).reshape(shape)
+            elif embedding_tensor.tensor_type == 8: # Q8_0 (34B/block: fp16 scale + 32 int8)
+                if expected_elements % 32 != 0:
+                    return GGUFSeedResult(ok=False, status="svd_failed", matrix=None, error=f"Q8_0 element count not divisible by 32: {expected_elements}")
+                n_blocks = expected_elements // 32
+                raw_u8 = np.frombuffer(raw_bytes, dtype=np.uint8)
+                if raw_u8.size != n_blocks * 34:
+                    return GGUFSeedResult(ok=False, status="svd_failed", matrix=None, error=f"Q8_0 byte mismatch: {raw_u8.size} != {n_blocks * 34}")
+                blocks = raw_u8.reshape(n_blocks, 34)
+                scales = blocks[:, :2].copy().view(np.float16).astype(np.float32)
+                quants = blocks[:, 2:].view(np.int8).astype(np.float32)
+                quants *= scales
+                # GGML stores ne[0] (hidden_dim) contiguously and ne[1] (vocab_size) as outer rows
+                matrix = quants.reshape(int(shape[1]), int(shape[0]))
+                if not np.all(np.isfinite(matrix)):
+                    return GGUFSeedResult(ok=False, status="svd_failed", matrix=None, error="Non-finite values detected after Q8_0 dequantization.")
             elif embedding_tensor.tensor_type == 1: # F16
                 matrix = np.frombuffer(raw_bytes, dtype=np.float16).astype(np.float32).reshape(shape)
             elif embedding_tensor.tensor_type == 0: # F32
                 matrix = np.frombuffer(raw_bytes, dtype=np.float32).reshape(shape)
             else:
-                return GGUFSeedResult(ok=False, status="unsupported_quantization", matrix=None, error=f"Embeddings must be F16, F32, or Q4_0. Got type: {embedding_tensor.tensor_type}")
+                return GGUFSeedResult(ok=False, status="unsupported_quantization", matrix=None, error=f"Embeddings must be F16, F32, Q4_0, or Q8_0. Got type: {embedding_tensor.tensor_type}")
             
             if matrix.shape[0] < matrix.shape[1]:
                 matrix = matrix.T
