@@ -1071,8 +1071,21 @@ class IADCS_Engine:
             emit_log("WARNING", "IADCS", "Ingress SHM init failed", path=self._ingress_path, error=str(exc))
 
     def _wire_organs(self, tls2_shm_path: str):
+        # Read active manifest vocab_size so Lorentz Q8_0 SVD executes once (Phase 10E single-pass boot)
+        manifest_vocab_size = 65536
+        try:
+            manifest_p = Path(__file__).resolve().parents[1] / "models" / "model_manifest.json"
+            if manifest_p.is_file():
+                m_data = json.loads(manifest_p.read_text(encoding="utf-8"))
+                mv = (m_data.get("somatic_model") or {}).get("vocab_size")
+                if mv:
+                    manifest_vocab_size = int(mv)
+        except Exception as exc:
+            emit_log("WARNING", "IADCS", "Manifest vocab_size pre-read fallback to 65536", error=str(exc))
         # Never synthesize legacy (16, 6144) GLM-4 dummy shadow adapter (A01xV00)
-        self.conscience = LogicTensorNetwork(latent_dim=DIM_LATENT, telemetry_provider=self.substrate)
+        self.conscience = LogicTensorNetwork(
+            latent_dim=DIM_LATENT, vocab_size=manifest_vocab_size, telemetry_provider=self.substrate
+        )
         # Wire live EndocrineCockpit onto conscience (A05xV01)
         if not hasattr(self.conscience, "endocrine"):
             self.conscience.endocrine = EndocrineCockpit()
@@ -1641,6 +1654,8 @@ class IADCS_Engine:
         self.running = False
         if self.daydream_daemon is not None:
             self.daydream_daemon.stop()
+        if getattr(self, "body", None) is not None and hasattr(self.body, "close"):
+            self.body.close()
         if self.ham is not None and hasattr(self.ham, "close"):
             self.ham.close()
         if self.cortex is not None and hasattr(self.cortex, "close"):
