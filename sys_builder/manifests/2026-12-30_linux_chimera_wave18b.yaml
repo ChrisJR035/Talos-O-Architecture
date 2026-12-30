@@ -1,0 +1,69 @@
+# Immutable Forge Provenance Manifest — Wave 18B (Linux 7.3.10 Chimera-Ouroboros + 2-Col Exclusive amdxdna + Phoenix v2 KEXEC)
+forge_provenance_manifest_v2:
+  timestamp_utc: "2026-12-30T22:26:49Z"
+  host: "talos-ai-workstation"
+  board: "CORSAIR AI WORKSTATION 300"
+  bios: "AXB35-02 3.07"
+  target: "linux-chimera"
+  kernel_release: "7.3.10-talos-chimera-ouroboros-dirty"
+  rpm_release: 8003
+  tx_id: "tx_20261230T214624Z_200482"
+  vmlinux_build_id: "b2b35149230c888a25b9bf8592d7114bbd5588c9"
+  source_date_epoch: 1797684716
+  git_anchors:
+    talos_o_architecture: "e9335a4"
+    linux_chimera: "ea5adf2e9e93"
+    linux_chimera_dirty_patches:
+      - "sys_builder/npu_v2/patches/01-amdxdna-aie2-exclusive-2col.patch"
+    llama_cpp_rdna_boosts: "a466447"
+    pytorch: "d040245"
+    aotriton: "0.11.2b"
+    mlir_aie: "v1.5.0"
+  toolchains:
+    clang: "clang version 23.1.8 (Fedora 23.1.8-2.fc45)"
+    gcc: "gcc (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)"
+    pahole: "1.32"
+    peano_llvm: "22"
+    python: "Python 3.13.13+"
+  flags:
+    cflags: "-march=znver5 -mtune=znver5 -fno-omit-frame-pointer"
+    hip_arch: "gfx1151"
+    lto_profile: "ThinLTO+AutoFDO+Propeller+BTF"
+    uma_profile: "sanctuary (96 GiB TTM, 48 GiB WC pool, 2048 MiB CMA)"
+    phoenix_v2_kconfig:
+      - "CONFIG_KEXEC=y"
+      - "CONFIG_KEXEC_FILE=y"
+      - "CONFIG_KEXEC_SIG=y"
+      - "CONFIG_CRASH_DUMP=y"
+      - "CONFIG_SP5100_TCO=m"
+      - "CONFIG_CGROUP_DMEM=y"
+    amdxdna_module_params:
+      - "amdxdna.force_iova=1"
+      - "amdxdna.tdr_timeout_ms=5000"
+      - "amdxdna.force_cmdlist=1"
+  verification_results:
+    forge_v80_substrate_verify: "PASS=57 FAIL=0"
+    npu_substrate_parity_verify: "PASS=11 WARN=2 FAIL=0"
+    npu_prime_dmabuf_2mib_us: 9.719
+    npu_uapi_firmware: "1.1.2.65"
+    gpu_metrics_btf_bytes: 264
+    dmem_vram_guard_mib: 512
+    lorentz_mall_mib: 5.68
+    iommu_page_faults: 0
+    edac_errors_59c: 0
+    scx_ops: "talos_phronesis (DSQ_AUTONOMIC > DSQ_INTERACTIVE > DSQ_GENERAL > DSQ_CORTEX)"
+    boot_handoff_mode: "mechanic (4.2 GHz Zen 5, 85W balanced EC, 2400 MHz RDNA 3.5 knee)"
+    live_cognitive_organism: "talos-omni.service active (Qwen4-35B-A3B-UD-Q4_K_XL + MTP-Q8_0, 42.9 GiB)"
+  artifact_sha256:
+    base_config: "4dbc08a53a366a0afa53d9b977fa2991118b7c11c9e1bd00599b7ce844ca72b5"
+    final_config: "648b9d28361fdabce6ba7a9eba09e99c381cd4aabafdb8309e91b773a0628859"
+    kconfig_diff: "979b372e0449cf1f2f2e76355b2be9c8cebe93ed9220af4634c91ec35afea5d8"
+    vmlinux: "5c12e92bde1ca3d84f72d89b1590d7e1011fde9e735eb9e43c7b1f302aab5220"
+    vmlinuz: "383ee3c6d654d04ea567cf9ad0902263c5edbeda8634a3c1b91e4f8ea5851b50"
+    initramfs: "092848dd99672e9bae203d5a2eb60fb20d0d7f0eb17498b26444c69e480eb0ff"
+    kernel_rpm: "103480a63cc6040c8f7445308f059cbcdd2f1b55899bb022fe0cc40cc2199f7f"
+    kernel_devel_rpm: "cbc855a2ff3ee019b72f807f79781472dc9385c142412ae3ba76f817c79718c4"
+    amdxdna_ko: "6324f29eea95602768f1c79e744b8f5fb2961b82b3ebd1d427a9519e0caccea7"
+    ec_su_axb35_ko: "50ad54aa91780164c6202b8d4bacd6d4a6cdf8f588d139edf6aeed003e6824cd"
+    talos_scx_bpf_o: "81959bf723fc8ddf0383a6eedb7689fa153502ed6acaef979ba21cf01eb2cf72"
+    talos_core_so: "73ed5e0b60e69213c93be0609a95b58c426ebf5e0d2824e8bcf513542fd51f52"
