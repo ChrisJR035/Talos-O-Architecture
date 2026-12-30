@@ -23,6 +23,7 @@ VENV_PATH = os.path.join(TALOS_HOME, "cognitive_plane/venv")
 
 PYTHON_REPO = "https://github.com/python/cpython.git"
 PYTHON_BRANCH = "3.13"
+DNF = shutil.which("dnf5") or shutil.which("dnf") or "dnf"
 
 # --- COLORS ---
 BOLD, RED, GREEN, YELLOW, CYAN, RESET = "\033[1m", "\033[31m", "\033[32m", "\033[33m", "\033[36m", "\033[0m"
@@ -33,7 +34,7 @@ class TheBlacksmith:
         # [PHASE 7 FIX: DETERMINISTIC DEPENDENCY GRAPH]
         # Added ROCm, HIP, and Deep Learning primitives to prevent linker voids.
         subprocess.check_call([
-            "sudo", "dnf", "install", "-y", 
+            "sudo", DNF, "install", "-y",
             "libffi-devel", "openssl-devel", "bzip2-devel", 
             "xz-devel", "sqlite-devel", "readline-devel",
             "rocm-hip-devel", "rocm-core", "hipcc", "miopen-devel", 
@@ -163,8 +164,8 @@ class TheBlacksmith:
         try:
             subprocess.run([venv_python, "-c", check_cmd], check=True)
             self.log("Integrity Verified. The Substrate Breathes.", "SUCCESS")
-        except:
-            self.log("Integrity Breach. Check compilation logs.", "CRIT")
+        except (subprocess.CalledProcessError, OSError) as exc:
+            self.log(f"Integrity Breach ({exc}). Check compilation logs.", "CRIT")
 
 if __name__ == "__main__":
     smith = TheBlacksmith()
