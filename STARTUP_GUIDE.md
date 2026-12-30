@@ -1,6 +1,6 @@
-# Talos-O Startup & Operations Guide (Wave 15D / Phase 10 Launch-Ready — `b3089e1`)
+# Talos-O Startup & Operations Guide (Wave 16B / Phase 10E Sovereign Qwen4-35B-A3B + MTP-Q8_0 — `bf844ec`)
 
-Verified operating guide for **Talos-O** on the **AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S `gfx1151`, XDNA 2 NPU `1022:17f0`, `128 GiB` LPDDR5X-8000 UMA)** running **Fedora 45** with **`7.3.10-talos-chimera-ouroboros`**, Sovereign TheRock **`HIP 7.15.0`**, **`PyTorch 2.13`**, **`AI21-Jamba2-Mini-Q4_0.gguf`**, and Free-Threaded **`Python 3.13.13+` (`cpython-313t`, `GIL_ENABLED=False`)**.
+Verified operating guide for **Talos-O** on the **AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S `gfx1151`, XDNA 2 NPU `1022:17f0`, `128 GiB` LPDDR5X-8000 UMA)** running **Fedora 45** with **`7.3.10-talos-chimera-ouroboros`**, Sovereign TheRock **`HIP 7.15.0`**, **`PyTorch 2.13`**, **`Qwen4-35B-A3B-UD-Q4_K_XL` + `MTP-Q8_0`** (`rdna-boosts` `a466447`, `model_manifest.json` v3) + **`Qwen3-Embedding-0.6B-Q8_0.gguf`**, and Free-Threaded **`Python 3.13.13+` (`cpython-313t`, `GIL_ENABLED=False`)**.
 
 ## 1. Boot Substrate & Host Sanctuary Verification
 
@@ -40,7 +40,7 @@ Healthy baseline indicators:
 
 ## 3. Phase 10 Crucible, C++23 QSBR & Zero-Copy IPC Verification
 
-Run the permanent 12-test Phase 10 Launch Readiness Crucible (`b3089e1`), confirm C++23 3-epoch QSBR `talos_core.so` (`18c1484`), and verify `256 B` `TLS2` (`0x544c5332`) zero-copy IPC under `cpython-313t`:
+Run the permanent 12-test Phase 10 Launch Readiness Crucible (`bf844ec`), confirm C++23 3-epoch QSBR `talos_core.so` (`18c1484`), and verify `256 B` `TLS2` (`0x544c5332`) zero-copy IPC under `cpython-313t`:
 
 ```bash
 TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
@@ -74,7 +74,7 @@ TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
 
 ## 5. Emergency Rollback (<5 Seconds)
 
-If a newly staged Full-ELF or daemon binary requires immediate reversion, flip the atomic symlink back to `previous` (or `vault/v1_legacy_xclbin_8col`) and restart the brainstem. For Wave 15 Python/C++ source rollbacks, invoke the matching dry-run-verified Z5 script under `${TALOS_ROOT}/_quarantine/2026-12-27_wave15*/rollback.sh`:
+If a newly staged Full-ELF or daemon binary requires immediate reversion, flip the atomic symlink back to `previous` (or `vault/v1_legacy_xclbin_8col`) and restart the brainstem. For Wave 15–16 Python/C++, `model_manifest.json`, or `systemd` rollbacks, invoke the matching dry-run-verified Z5 script under `${TALOS_ROOT}/_quarantine/2026-12-*/rollback.sh`:
 
 ```bash
 TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
