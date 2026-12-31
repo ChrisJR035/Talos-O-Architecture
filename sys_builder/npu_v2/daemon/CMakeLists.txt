@@ -26,7 +26,7 @@ endif()
 
 add_executable(talos_npu_daemon talos_npu_daemon.cpp)
 target_include_directories(talos_npu_daemon PRIVATE
-target_include_directories(talos_npu_daemon PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../cognitive_plane/cortex/kernels")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../cognitive_plane/cortex/kernels"
     "${CMAKE_CURRENT_SOURCE_DIR}/../include"
     "${XRT_LOCAL}/include"
 )

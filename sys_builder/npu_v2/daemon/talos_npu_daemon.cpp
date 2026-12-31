@@ -1425,7 +1425,10 @@ int main(int argc, char** argv) {
                 constexpr double mu_t  = 65.0;
                 constexpr double var_t = 50.0;
                 double dt_over = std::max(0.0, s.t_cpu_c - mu_t);
-                double dpos    = (s.t_cpu_c > 58.0) ? std::max(0.0, s.dT_dt) : 0.0;
+                // Wave 20A-4: Smooth derivative ramp over [65.0, 72.0] C above mu_t;
+                // eliminates the 58.0 C step cliff that false-tripped HARD_BRAKE at 58.125 C.
+                double deriv_ramp = std::clamp((s.t_cpu_c - mu_t) / 7.0, 0.0, 1.0);
+                double dpos       = deriv_ramp * std::max(0.0, s.dT_dt);
                 double F       = (dt_over * dt_over) / (2.0 * var_t) +
                                  0.5 * (dpos * dpos) +
                                  0.15 * s.psi_mem_avg10 +
@@ -1436,7 +1439,8 @@ int main(int argc, char** argv) {
                 const uint64_t now_ns = mono_now_ns();
                 const uint64_t elapsed_ms = (now_ns - last_brake_change_ns) / 1'000'000ULL;
 
-                if (s.fan_stall || F >= profile.hard_f || s.t_cpu_c >= profile.hard_temp_c) {
+                if (s.fan_stall || s.t_cpu_c >= profile.hard_temp_c ||
+                    (s.t_cpu_c >= profile.soft_temp_c && F >= profile.hard_f)) {
                     target_brake = 2;
                     cool_ticks   = 0;
                 } else if (F >= profile.soft_f || s.t_cpu_c >= profile.soft_temp_c) {
