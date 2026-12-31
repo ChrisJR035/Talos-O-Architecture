@@ -257,3 +257,44 @@ def test_t7_cerberus_phoenix_checkpoint_hook_and_debounce(tmp_path: Path, monkey
     # 3. Missing controller fails safely without raising
     bio_on.phoenix_bin = tmp_path / "missing_phoenix.py"
     assert bio_on.flush_phoenix_checkpoint("missing_test", force=True) is False
+
+
+def test_t8_phoenix_wedged_udev_hook_dry_run_and_safety(tmp_path: Path) -> None:
+    import subprocess
+
+    hook = REPO_ROOT / "sys_builder/kernel/forge_v80/system/talos-phoenix-wedged-hook.sh"
+    rules = REPO_ROOT / "sys_builder/kernel/forge_v80/system/99-talos-substrate.rules"
+    assert hook.is_file() and rules.is_file()
+    rtxt = rules.read_text(encoding="utf-8")
+    assert 'ENV{WEDGED}=="*"' in rtxt
+    assert "/usr/local/libexec/talos-phoenix-wedged-hook.sh" in rtxt
+
+    # Ensure hook never invokes --execute, --tier3, or --tier4
+    htxt = hook.read_text(encoding="utf-8")
+    for forbidden in ("--execute", "--confirm-live-reset", "--confirm-live-kexec", "--tier3", "--tier4"):
+        assert forbidden not in htxt, f"Forbidden live-reset flag in udev hook: {forbidden}"
+
+    log_dir = tmp_path / "coredumps"
+    state_dir = tmp_path / "phoenix_state"
+    env = os.environ.copy()
+    env["TALOS_PHOENIX_BIN"] = str(PHOENIX_PATH)
+    env["TALOS_WEDGED_LOG_DIR"] = str(log_dir)
+    env["TALOS_PHOENIX_STATE_DIR"] = str(state_dir)
+
+    proc = subprocess.run(
+        ["bash", str(hook), "card1", "rebind"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Hook failed: {proc.stderr}"
+    ledger = log_dir / "phoenix_wedged.jsonl"
+    assert ledger.is_file()
+    rec = json.loads(ledger.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert rec["device"] == "card1"
+    assert rec["wedged_reason"] == "rebind"
+    assert rec["checkpoint_ok"] is True
+    assert rec["auto_reset"] is False
+    assert (state_dir / "checkpoint_slot_A.json").is_file()
