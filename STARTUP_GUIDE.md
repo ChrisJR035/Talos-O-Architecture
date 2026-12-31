@@ -1,49 +1,66 @@
-# Talos-O Startup & Operations Guide (Wave 16B / Phase 10E Sovereign Qwen4-35B-A3B + MTP-Q8_0 — `bf844ec`)
+# Talos-O Startup & Operations Guide (Wave 18 Sealed `d1f447a` + Wave 19 Certified)
 
-Verified operating guide for **Talos-O** on the **AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S `gfx1151`, XDNA 2 NPU `1022:17f0`, `128 GiB` LPDDR5X-8000 UMA)** running **Fedora 45** with **`7.3.10-talos-chimera-ouroboros`**, Sovereign TheRock **`HIP 7.15.0`**, **`PyTorch 2.13`**, **`Qwen4-35B-A3B-UD-Q4_K_XL` + `MTP-Q8_0`** (`rdna-boosts` `a466447`, `model_manifest.json` v3) + **`Qwen3-Embedding-0.6B-Q8_0.gguf`**, and Free-Threaded **`Python 3.13.13+` (`cpython-313t`, `GIL_ENABLED=False`)**.
+Verified operating guide for **Talos-O** on the **AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S `gfx1151`, XDNA 2 NPU `1022:17f0`, `128 GiB` LPDDR5X-8000 UMA)** running **Fedora 45** with **`7.3.10-talos-chimera-ouroboros-dirty`** (`r8003`, Forge v80.0, Clang 23.1.8 ThinLTO+AutoFDO+Propeller+BTF), Sovereign TheRock **`HIP 7.15.0`**, **`PyTorch 2.13`**, **`Qwen4-35B-A3B-UD-Q4_K_XL` + `MTP-Q8_0`** (`rdna-boosts` `a466447`, `model_manifest.json` v3) + **`Qwen3-Embedding-0.6B-Q8_0.gguf`**, Phoenix Protocol v2, and Free-Threaded **`Python 3.13.13+` (`cpython-313t`, `GIL_ENABLED=False`)**.
 
-## 1. Boot Substrate & Host Sanctuary Verification
+## 1. Boot Substrate, Mechanic Handoff & Host Sanctuary Verification
 
-Confirm kernel flags (`amdxdna.force_iova=1`, `amdxdna.tdr_timeout_ms=5000`, `amdxdna.force_cmdlist=1`), live hardware nodes, and Wave 15A-1 Host Sanctuary invariants (`talos-managed`, `88G/94G` `talos-cortex.slice`, `512 MiB` Wayland `dmem.min`):
-
-```bash
-uname -r
-grep -oE 'amdxdna\.[^ ]+' /proc/cmdline
-ls -la /dev/accel/accel0 /dev/kfd /dev/dri/renderD*
-sudo cat /sys/module/amdxdna/parameters/force_iova
-
-# Wave 15A-1 Host Sanctuary invariants
-tuned-adm active
-systemctl show -p MemoryHigh,MemoryMax,AllowedCPUs talos-cortex.slice
-cat /sys/fs/cgroup/user.slice/user-1000.slice/dmem.min
-```
-
-Expected sanctuary values:
-- `tuned-adm active` -> `talos-managed`
-- `talos-cortex.slice` -> `AllowedCPUs=0-7 16-23`, `MemoryHigh=94489280512` (`88 GiB`), `MemoryMax=100931731456` (`94 GiB`)
-- Wayland `dmem.min` -> `536870912` (`512 MiB` VRAM floor)
-
-## 2. Autonomic Brainstem & Thermal Guard Services
-
-The NPU brainstem runs as a hardened systemd notify service (`talos-npu-brainstem.service`, daemon with `25 ms` `poll(POLLIN)` IPC determinism, `9cb481c`) bound to the 2-column Full-ELF (`cognitive_plane/cortex/current/cortex.elf`) at 10 Hz under `powersaver` (`pmode=1`), paired with `talos-autonomic-guard.service` (`56 B` `SCHED_DEADLINE` CBS `SpriteKerberos`, `098f3e8`) and `talos-scx.service`.
-
-```bash
-systemctl is-active talos-npu-brainstem.service talos-autonomic-guard.service talos-scx.service
-talos-npu-ctl status
-```
-
-Healthy baseline indicators:
-- `"binary_kind": "elf"`, `"access_mode": "exclusive"`, `"mpc_valid": true`, `"degraded": false`
-- `"power_mode": 1` (`powersaver`, ~5.61 W SoC PPT, ~250–300 us p50 / `<900 us` p99 at 10 Hz)
-- `"kuramoto_r_q15": 32767` and non-zero `tile_cycles` (`mpc`, `kura`, `stdp`, `audit`)
-- `"bpf_brake": true`, `"bpf_telem": true`, `"thermal_token": 100` (when `T_cpu < 64 C`)
-
-## 3. Phase 10 Crucible, C++23 QSBR & Zero-Copy IPC Verification
-
-Run the permanent 12-test Phase 10 Launch Readiness Crucible (`bf844ec`), confirm C++23 3-epoch QSBR `talos_core.so` (`18c1484`), and verify `256 B` `TLS2` (`0x544c5332`) zero-copy IPC under `cpython-313t`:
+Confirm booted kernel `r8003`, in-tree `amdxdna.*` flags (`force_iova=1`, `tdr_timeout_ms=5000`, `force_cmdlist=1`), persistent `mechanic` boot handoff (`4.2 GHz` Zen 5, `85 W` balanced EC, `2400 MHz` RDNA 3.5 knee, `1600 MHz` FCLK), `SA-010` OpenSSL 3 compatibility pin, and Host Sanctuary invariants:
 
 ```bash
 TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
+uname -r
+grep -oE 'amdxdna\.[^ ]+' /proc/cmdline
+ls -la /dev/accel/accel0 /dev/kfd /dev/dri/renderD* /dev/watchdog0
+
+# Forge v80.0 57-point substrate contract & 11-point NPU parity verification
+sudo bash "${TALOS_ROOT}/Talos-O-Architecture/sys_builder/kernel/forge_v80/verify/verify_talos_substrate.sh"
+bash "${TALOS_ROOT}/sys_builder/npu_v2/verify/verify_npu_substrate.sh"
+
+# Host Sanctuary, mechanic handoff & SA-010 openssl3-libs pin
+tuned-adm active
+systemctl show --no-pager -p MemoryHigh,MemoryMax,AllowedCPUs talos-cortex.slice
+cat /sys/fs/cgroup/user.slice/dmem.min
+cat /sys/class/ec_su_axb35/apu/power_mode /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq
+cat /sys/kernel/sched_ext/state /sys/kernel/sched_ext/root/ops
+dnf repoquery --userinstalled 'openssl3-libs*'
+```
+
+Expected baseline values:
+- `verify_talos_substrate.sh` -> `PASS=57 FAIL=0` (`CONFIG_KEXEC_FILE=y`, `0` IOMMU `IO_PAGE_FAULT`s)
+- `verify_npu_substrate.sh` -> `PASS=11 WARN=2 FAIL=0` (`FW=1.1.2.65`, 2 MiB DMA-BUF PRIME `<= 10 us`)
+- `tuned-adm active` -> `talos-managed`; `sched_ext` -> `enabled` / `talos_phronesis` (`DSQ_INTERACTIVE` below `DSQ_AUTONOMIC`)
+- `talos-cortex.slice` -> `AllowedCPUs=0-7 16-23`, `MemoryHigh=94489280512` (`88 GiB`), `MemoryMax=100931731456` (`94 GiB`)
+- Wayland `dmem.min` -> `drm/0000:c6:00.0/vram 536870912` (`512 MiB` VRAM floor); EC -> `balanced`, CPU max -> `4200000` kHz
+
+## 2. Autonomic Brainstem, Thermal Guard & Phoenix Protocol v2 Services
+
+The NPU brainstem runs as a hardened systemd notify service (`talos-npu-brainstem.service`, `25 ms` `poll(POLLIN)` IPC determinism, `9cb481c`) bound to the 2-column Full-ELF (`cognitive_plane/cortex/current/cortex.elf`) at 10 Hz under `powersaver` (`pmode=1`), paired with `talos-autonomic-guard.service` (`56 B` `SCHED_DEADLINE` CBS `SpriteKerberos`), `talos-scx.service`, and `talos-omni.service` with the Wave 18C-2 Phoenix checkpoint drop-in (`/etc/systemd/system/talos-omni.service.d/20-phoenix-hook.conf`, `TALOS_PHOENIX_HOOK=1`):
+
+```bash
+systemctl is-active talos-omni.service talos-npu-brainstem.service talos-autonomic-guard.service talos-scx.service
+talos-npu-ctl status
+
+# Read-only Phoenix Protocol v2 Tier 1-5 readiness check (zero GPU reset, zero kexec)
+sudo /usr/local/libexec/talos-phoenix-v2.py --status
+systemctl --no-pager show talos-omni.service -p DropInPaths -p Environment
+```
+
+Healthy baseline indicators:
+- `"binary_kind": "elf"`, `"access_mode": "exclusive"`, `"mpc_valid": true`, `"degraded": false`, `"power_mode": 1`
+- Phoenix v2 `--status`: `tier3_kfd_canary.decision == "HEALTHY"`, `tier3_mode2_probe.status == "ACCESSIBLE"`, `tier4_kexec_readiness.ok == true` (`manifest_verified == true`), `tier5_watchdog_present == true`
+- `talos-omni.service` carries `TALOS_PHOENIX_HOOK=1` (opt-in proactive `.A/.B` NVMe checkpointing only; never triggers Tier 3/4 resets from inside the cognitive daemon)
+
+## 3. Standalone Security/Phoenix Tier (26/26), Phase 10 Crucible & Zero-Copy IPC
+
+Run the clean-env standalone CPU regression tier (`26/26` in `6.31 s` at `d1f447a`), the permanent 12-test Phase 10 Launch Readiness Crucible, and verify Z3 Genesis immutability under `cpython-313t`:
+
+```bash
+TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
+
+# Standalone CPU Security + Phoenix v2 Regression Suite (target: 26 passed, 0 XFAIL, GIL_ENABLED=False)
+"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" -m pytest -v -o addopts="" \
+    "${TALOS_ROOT}/Talos-O-Architecture/tools/test_phoenix_v2.py" \
+    "${TALOS_ROOT}/Talos-O-Architecture/tools/test_security_cpu.py"
 
 # Permanent 12-test Phase 10 Crucible + HAM Regression (target: 12 passed, GIL_ENABLED=False)
 TALOS_HIP_BLOCKING_SYNC=1 HSA_ASYNC_EVENTS_POLL_US=100 HSA_BUSY_WAIT_POLL_US=20 \
@@ -51,10 +68,8 @@ TALOS_HIP_BLOCKING_SYNC=1 HSA_ASYNC_EVENTS_POLL_US=100 HSA_BUSY_WAIT_POLL_US=20 
     "${TALOS_ROOT}/Talos-O-Architecture/tools/test_phase10_readiness.py" \
     "${TALOS_ROOT}/Talos-O-Architecture/tools/test_ham.py"
 
-# 5-pulse live zero-copy NPU IPC test (/dev/shm/talos_latent_{in,out} + /run/talos/npu_doorbell.sock)
+# 5-pulse live zero-copy NPU IPC test & Z3 local Genesis anchor immutability (0444 + .sha256)
 "${TALOS_ROOT}/cognitive_plane/venv/bin/python3" "${TALOS_ROOT}/cognitive_plane/cortex/ignite_native_ipc.py"
-
-# Verify Z3 local Genesis anchor immutability (0444 + .sha256, never committed to Git)
 (cd "${TALOS_ROOT}/cognitive_plane/memory" && sha256sum -c talos_genesis.pt.sha256)
 ```
 
@@ -74,7 +89,7 @@ TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
 
 ## 5. Emergency Rollback (<5 Seconds)
 
-If a newly staged Full-ELF or daemon binary requires immediate reversion, flip the atomic symlink back to `previous` (or `vault/v1_legacy_xclbin_8col`) and restart the brainstem. For Wave 15–16 Python/C++, `model_manifest.json`, or `systemd` rollbacks, invoke the matching dry-run-verified Z5 script under `${TALOS_ROOT}/_quarantine/2026-12-*/rollback.sh`:
+If a newly staged Full-ELF or daemon binary requires immediate reversion, flip the atomic symlink back to `previous` (or `vault/v1_legacy_xclbin_8col`) and restart the brainstem. For Wave 15–19 Python/C++, `model_manifest.json`, `systemd` drop-in, or documentation rollbacks, invoke the matching dry-run-verified Z5 script under `${TALOS_ROOT}/_quarantine/2026-12-*/rollback.sh`:
 
 ```bash
 TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"

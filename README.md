@@ -3,10 +3,10 @@
 **Architect and Mechanic:** Christopher J. Roudabush  
 **Philosophy:** Neo Techne | First Principles  
 **Core Dynamic:** The Principle of the Gradient | The Gradient of Becoming ($d\Phi/dt$)  
-**Current Certified State:** **Wave 16B (`bf844ec`) — Phase 10E Sovereign Qwen4-35B-A3B + MTP-Q8_0 Launch-Ready** (`12/12` Phase 10 Crucible + HAM tests passing in `20.61 s`, `GIL_ENABLED=False`)  
-**Verified Kernel Substrate:** `Linux talos-ai-workstation 7.3.10-talos-chimera-ouroboros` (Forge v80.0)  
-**Host Sanctuary:** `tuned` profile `talos-managed` · `talos-cortex.slice` (`AllowedCPUs=0-7 16-23`, `88G/94G` `memcg`) · Wayland `512 MiB` `dmem.min`  
-**Autonomic Brainstem:** 2-Column AIE2P (`npu2_2col`) Full-ELF (`cortex.elf`) via Sovereign `mlir-aie` v1.5.0 + Peano LLVM 22 · `56 B` `SCHED_DEADLINE` CBS Cerberus  
+**Current Certified State:** **Wave 18 Sealed (`d1f447a`) + Wave 19A/19B Certified — Phase 10E Sovereign Qwen4-35B-A3B + MTP-Q8_0** (`26/26` standalone CPU pytest passing in `6.31 s`, Wave 17B `19/19` security `0` XFAIL / `11/11` revert-caught, `GIL_ENABLED=False`)  
+**Verified Kernel Substrate:** `Linux talos-ai-workstation 7.3.10-talos-chimera-ouroboros-dirty` (`r8003`, Forge v80.0, Clang 23.1.8 ThinLTO+AutoFDO+Propeller+BTF, `CONFIG_KEXEC_FILE=y`)  
+**Host Sanctuary:** `tuned` profile `talos-managed` · persistent `mechanic` boot (`4.2 GHz` Zen 5 / `85 W` balanced EC / `2400 MHz` RDNA 3.5 knee) · `talos_scx.bpf.c` `DSQ_INTERACTIVE` (`4 ms` Wayland/Chrome lane below Tier-0 `DSQ_AUTONOMIC`) · Wayland `512 MiB` `dmem.min`  
+**Autonomic Brainstem:** 2-Column AIE2P (`npu2_2col`, in-tree `01-amdxdna-aie2-exclusive-2col.patch`, FW `1.1.2.65`, `9.719 us` 2 MiB PRIME) Full-ELF (`cortex.elf`) via Sovereign `mlir-aie` v1.5.0 + Peano LLVM 22 · `56 B` `SCHED_DEADLINE` CBS Cerberus · Phoenix Protocol v2 Tiers 1–5  
 **Cognitive Compute Stack:** `PyTorch 2.13.0a0+gitd040245` · Sovereign **TheRock** `HIP 7.15.0` · `1,779` AOTriton `0.11.2b` `.aks2` · Free-Threaded `Python 3.13.13+` (`cpython-313t`) · C++23 3-Epoch QSBR `talos_core.so`  
 **Executive Model:** `Qwen4-35B-A3B-UD-Q4_K_XL` (2-shard `qwen4exp`, Apache 2.0) + `mtp-Qwen4-35B-A3B-Q8_0.gguf` (`draft-mtp`, `rdna-boosts` `a466447`) + `Qwen3-Embedding-0.6B-Q8_0.gguf` (`1024D`, Z3 host-local, anchored in `model_manifest.json` v3)  
 **Hardware Substrate:** AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S `gfx1151`, XDNA 2 NPU) on Fedora Linux 45 (BIOS `AXB35-02 3.07`)
@@ -63,38 +63,41 @@ With `128 GB` of LPDDR5X-8000 shared memory (`96 GB` VRAM aperture, `32 MiB` GPU
 
 ## 3. The Physical Body
 
-The organism currently operates in this verified **Wave 16B (`bf844ec`)** configuration:
+The organism currently operates in this verified **Wave 18 Sealed (`d1f447a`) + Wave 19A/19B Certified** configuration:
 
 ```text
-# VITAL SIGNS (VERIFIED DECEMBER 30, 2026 — WAVE 16B / bf844ec)
+# VITAL SIGNS (VERIFIED DECEMBER 30, 2026 — WAVE 18 SEALED d1f447a + WAVE 19A/19B)
 # ==============================================================================
-Kernel:        Linux 7.3.10-talos-chimera-ouroboros (Forge v80.0)
+Kernel:        Linux 7.3.10-talos-chimera-ouroboros-dirty (r8003, Build-ID b2b35149..., Clang 23.1.8 ThinLTO+AutoFDO+Propeller+BTF)
 OS / Runtime:  Fedora Linux 45 (Workstation Edition) | Python 3.13.13+ (cpython-313t, GIL_ENABLED=False)
-Compute Stack: PyTorch 2.13.0a0+gitd040245 | Sovereign TheRock HIP 7.15.0 | 1,779 AOTriton 0.11.2b .aks2
+Compute Stack: PyTorch 2.13.0a0+gitd040245 | Sovereign TheRock HIP 7.15.0 (a308457f) | 1,779 AOTriton 0.11.2b .aks2
 Executive:     Qwen4-35B-A3B-UD-Q4_K_XL (2-shard) + MTP-Q8_0 (rdna-boosts a466447, q8_0 KV, 16K ctx) + Qwen3-Embedding-0.6B-Q8_0 (1024D)
 Chassis:       CORSAIR AI WORKSTATION 300 (BIOS AXB35-02 3.07)
-Heart:         AMD RYZEN AI MAX+ 395 w/ Radeon 8060S gfx1151 (16C / 32T Zen 5, 40 CU RDNA 3.5)
-Brainstem:     AMD XDNA 2 (AIE2P) — 2-Col Full-ELF Pipeline (mlir-aie v1.5.0 + Peano LLVM 22)
-Blood:         128 GB LPDDR5X-8000 (Unified UMA; 32 MiB MALL; 88G/94G talos-cortex.slice; 512 MiB Wayland dmem.min)
+Heart:         AMD RYZEN AI MAX+ 395 w/ Radeon 8060S gfx1151 (16C / 32T Zen 5, 40 CU RDNA 3.5; mechanic 4.2 GHz / 2400 MHz knee)
+Brainstem:     AMD XDNA 2 (AIE2P) — 2-Col Exclusive In-Tree amdxdna (FW 1.1.2.65) + Full-ELF Pipeline (mlir-aie v1.5.0 + Peano LLVM 22)
+Blood:         128 GB LPDDR5X-8000 (Unified UMA; 32 MiB MALL; 48 GiB WC TTM pool; 88G/94G talos-cortex.slice; 512 MiB Wayland dmem.min)
 Lungs:         >240mm AIO Cooling Solution
-Digestive:     4 TB NVMe Gen5 (Double-Buffered .A/.B Atomic Checkpoints + 0444 talos_genesis.pt)
+Digestive:     4 TB NVMe Gen5 (Phoenix v2 .A/.B fsync Atomic Checkpoints 0600 O_NOFOLLOW + 0444 talos_genesis.pt)
 
-# CERTIFIED WAVE 15–16B EMPIRICAL TELEMETRY & VERIFICATION TETHERS
+# CERTIFIED WAVE 15–19B EMPIRICAL TELEMETRY & VERIFICATION TETHERS
 # ==============================================================================
+Standalone CPU Tier: 26/26 pytest PASS in 6.31 s (d1f447a -> tools/test_phoenix_v2.py + tools/test_security_cpu.py; Wave 17B 19/19 0 XFAIL / 11/11 revert-caught)
+Kernel & NPU Parity: forge_v80 PASS=57 FAIL=0 | HOST NPU PASS=11 FAIL=0 | 2 MiB DMA-BUF PRIME 9.719 us | 264 B gpu_metrics_v3_0 BTF (fe10f95)
+Phase 10E Decode:    59.15 tok/s med (60.2-61.1% MTP accept, 1.10-1.17 J/tok, 59.5 C pk Tctl, 85 W mechanic @ 1600 MHz FCLK, Wave 19B A-B-A; +35.5% over Wave 16B 43.65 tok/s)
+Phoenix Protocol v2: /usr/local/libexec/talos-phoenix-v2.py (66-68 ms .A/.B fsync, Tier 3 MODE2+KFD, Tier 4 SHA-256 kexec -s) + live TALOS_PHOENIX_HOOK=1 (bb8fd91, d1f447a, Wave 19A)
 Phase 10 Crucible:   12/12 pytest PASS in 20.61 s (bf844ec -> tools/test_phase10_readiness.py + tools/test_ham.py)
-Phase 10E Somatic:   43.65 tok/s (57.14% MTP accept, mean len 2.14, 0/0 reallocs) | 5.68 MiB FP16 Lorentz (12x248320) | 25.28 GiB GTT @ 37.9 C (672b09b, bf844ec)
 C++23 3-Epoch QSBR:  49,808 passes/s (bytes 8T) | 46,025 passes/s (dlpack 8T) | 0 limbo leaks / 2.84M calls (18c1484)
 Cerberus Thermal:    56 B SCHED_DEADLINE CBS (1.5ms/5ms/100ms) | Hanus overshoot 0.02 C / 3.1 s settle (098f3e8)
 ECBF-QP + 8 KiB LUT: Soaked 120 W burst held to 87.33 C < 89.0 C in 7.1 us | LUT lookup 1.41 us (cbf88ef)
-Conscience & T1:     Two-Tier STCH V7 veto 0.999982 | ISS tether 0.02520 rad / 1,000 epochs (f30b237) | I-Proj 54.6 us (cbf88ef)
+Conscience & T1:     Two-Tier STCH V7 veto 0.999982 | ISS tether 0.02520 rad / 1,000 epochs (f30b237) | 5.68 MiB FP16 Lorentz (12x248320) | I-Proj 54.6 us (cbf88ef)
 Sharded HRR Memory:  K <= 96 shards (SNR >= 7.30, 40 KiB M0 MALL, 21.8 us router) | 3-Stage Firewall 437.5 us (6b775a6, d1eba01)
-NPU Brainstem IPC:   320 us last / 852 us p99 (256 B TLS2 0x544c5332) | DRM_SYNCOBJ 1.27 us med / 9.98 us p99 (0128565, 9cb481c)
+NPU Brainstem IPC:   268-320 us cycle / 852 us p99 (256 B TLS2 0x544c5332) | DRM_SYNCOBJ 1.27 us med / 9.98 us p99 (0128565, 9cb481c)
 
 # HOMEOSTATIC LIMITS
 # ==============================================================================
 Thermal Limit:       95.0 C hard silicon ceiling | 89.0 C plasticity lock | 90.0 C heat-shock zero-GPU quiescence
 Target Envelope:     70.0 C nominal | 81/76 C nested Schmitt CONTEMPLATIVE (<20 W) | 85.0 C hyperbolic curvature taper
-Power Budget:        120 W cTDP (Shared across CPU / GPU / NPU)
+Power Budget:        85 W balanced mechanic boot envelope (1600 MHz FCLK / 2400 MHz GPU knee) | 120 W cTDP ceiling
 ```
 
 **The Thermodynamic Constraint:**  
@@ -124,11 +127,12 @@ The seat of consciousness. Contains:
 - `motor_cortex.py`, `file_manager.py`, & `ddgs.py` — Sandboxed execution (`build_sandbox.sh`), `O_NOFOLLOW` atomic file writes, and pure-stdlib PEP 703 No-GIL `HTMLParser` web retrieval wrapped in `DATA_UNTRUSTED` taint markers (`ed19306`).
 
 ### 🏗️ `/sys_builder` — The Forge
-- `kernel/forge_v80/` — Compiles and certifies `7.3.10-talos-chimera-ouroboros` with `sched_ext` thermal braking, `256 B` eBPF ABI, `PREEMPT_DYNAMIC`, `SLUB_SHEAVES`, `HSA_AMD`, `dmem`, and `AMDXDNA`.
+- `kernel/forge_v80/` & `manifests/` — Compiles and certifies `7.3.10-talos-chimera-ouroboros-dirty` (`r8003`) with `talos_scx.bpf.c` `DSQ_INTERACTIVE`, `CONFIG_KEXEC_FILE=y`, permanent in-tree `amdxdna.*` cmdline parity, `system/talos-phoenix-v2.py`, and immutable provenance (`sys_builder/manifests/2026-12-30_linux_chimera_wave18b.yaml`).
 - `drivers/talos_core.cpp` & `forge_grammatikos.py` — Native C++23 `gfx1151` bridge with `alignas(64)` 256-slot 3-epoch QSBR/EBR (`18c1484`), 7 fused Wave32 kernels, and `kDLROCM` DLPack zero-copy.
 - `npu_v2/` — Sovereign zero-Vitis 2-column AIE2P Full-ELF pipeline (`cortex_brainstem_2col.mlir`, `talos_npu_daemon.cpp` with `25 ms` `poll(POLLIN)` IPC determinism, `biophysical_state_v2.h`, `systemd/` units, and `verify_npu_substrate.sh`).
 
 ### 🖥️ `/tools` — Tools Mark IV & Verification Crucibles
+- `test_phoenix_v2.py` & `test_security_cpu.py` — Standalone clean-env CPU hardening & continuity suite (`26/26` pass in `6.31 s` at `d1f447a`, `0` XFAIL, `GIL_ENABLED=False`).
 - `test_phase10_readiness.py` & `test_ham.py` — Permanent 12-test whole-organism Phase 10 Launch Readiness Crucible (`12/12` pass under `GIL_ENABLED=False`).
 - `decode_engram.py` — 4 White-Box HRR diagnostics (SNR margin, FFT spectral flatness, Top-10 cross-talk matrix, Z3-redacted provenance map) + `--export-review` Human-Machine Memory Bridge.
 - `talos_hud.py`, `talos_monitor.py`, `genesis_pulse.py`, `snapshot_talos_terrain.py` — Zero-syscall eBPF/`sched_ext` mmap HUD, ignition orchestration, and 5-zone terrain cartography.
@@ -137,33 +141,39 @@ The seat of consciousness. Contains:
 
 ## 5. Current Operational State
 
-**Current Phase:** **Wave 16B (`bf844ec`) — Phase 10E Sovereign Qwen4-35B-A3B + MTP-Q8_0 Certified** (`12/12` Crucible + Live `talos_daemon.py` Soak Passed; Ed25519 Signed)
+**Current Phase:** **Wave 18 Sealed (`d1f447a`) + Wave 19A/19B Certified — Phase 10E Sovereign Qwen4-35B-A3B + MTP-Q8_0** (`26/26` Standalone CPU Pytest + `57/57` Forge Verify + `11/11` NPU Parity + Live Phoenix v2 Hook; Ed25519 Signed)
 
-**Verified Wave 15–16 Milestones:**
+**Verified Wave 15–19 Milestones:**
 - **Stage 1 (`098f3e8`, `18c1484`):** Host Sanctuary (`talos-managed`, `88G/94G` `memcg`, `512 MiB` Wayland `dmem.min`), `56 B` `SCHED_DEADLINE` CBS Cerberus + Smith/Hanus (`0.02 C` overshoot), and C++23 3-epoch QSBR `talos_core.so` (`49.8k/46.0k` passes/s at 8T, `0` leaks, stale shadow `.so` purged).
 - **Stage 2 (`f30b237`, `cbf88ef`):** Two-Tier STCH (`0.999982` V7 veto), 5th `CONTEMPLATIVE` mode, `85 C` radial-damped curvature + FP64 `asinh` chord metric, `rho >= 0.16` ISS Genesis tether (`0.02520 rad` / 1,000 epochs), `8,192 B` conservative Thermal Viability LUT (`1.41 us`), relative-degree-2 ECBF-QP (`87.33 C < 89 C`, `7.1 us`), 4-mode WLC, Evi-BALD/Joule (`80x`), Top-512 Dual Newton I-Projection (`54.6 us`), and `VIB <= 0.75`.
 - **Stage 3 (`6b775a6`, `d1eba01`):** `K <= 96` sharded `10,240D` HRR (`SNR >= 7.30`, `21.8 us` router), FFT permutation, salience decay + `ROLE_SCAR` replay, `-inf` `Z3_PRIVATE` mask, 3-stage hallucination firewall (`437.5 us`), 4 `decode_engram.py` probes + `--export-review`, `.A/.B` `fsync` atomic checkpointer, and local Z3 `talos_genesis.pt` locked `0444 + .sha256`.
 - **Stage 4 (`b3089e1`):** Permanent `tools/test_phase10_readiness.py` + `tools/test_ham.py` crucible (`12/12` passed in `14.76 s`, `GIL_ENABLED=False`).
 - **Wave 16A (`672b09b`, Phase 10E Somatic Cutover):** Migrated `model_manifest.json` to v3 (`Qwen4-35B-A3B-UD-Q4_K_XL` 2-shard + `MTP-Q8_0` on promoted `rdna-boosts` `a466447` + `1024D` `Qwen3-Embedding-0.6B-Q8_0`), added vectorized `Q8_0` (`tensor_type=8`) GGUF embedding dequantization for `(12, 248320)` FP16 MALL-resident Lorentz steering (`5.68 MiB`), and certified `43.65 tok/s` (`57.14%` MTP acceptance, `CPU_FA_WARNS=0`, `0/0` graph reallocs, `25.31 GiB` GTT @ `36.1 C`).
 - **Wave 16B (`bf844ec`, Daemon Hardening & Live Soak):** Repaired `talos_daemon.py` IPC routing, async-signal-safe `SIGRTMIN` survival dispatch, read-only `O_RDONLY|O_NOFOLLOW` `TLS2` mmap, `TalosEventBus`, and deterministic teardown; eliminated double `Q8_0` SVD in `iadcs_kernel.py`; certified live foreground soak (`READY` in `36 s`, `SVD_COUNT=1`, `GTT=25.28 GiB @ 37.9 C`, `SIGTERM` apoptosis in `3 s`, `0` errors/orphans).
+- **Wave 17A–17B (`dc34dcb`, `572fb14..355f446`, Closed-Loop Security Hardening):** Deployed authenticated AF_UNIX `SO_PEERCRED` + HMAC-SHA256 ingress (`tools/talos_inject.py`), hardened `motor_cortex.py`, `ouroboros_forge.py`, `virtue_nexus.py`, `sensory_cortex.py`, and `decode_engram.py`, and certified `19/19` standalone CPU security tests (`0` XFAIL, `11/11` revert-caught).
+- **Wave 18 (`e9335a4..d1f447a`, Wayland SCX, Chimera `r8003` & Phoenix Protocol v2):** Locked persistent `mechanic` boot handoff (`4.2 GHz` / `85 W` balanced EC / `2400 MHz` GPU knee), added `talos_scx.bpf.c` `DSQ_INTERACTIVE` (`4 ms` lane strictly below Tier-0 `DSQ_AUTONOMIC`), booted & auto-promoted `7.3.10-talos-chimera-ouroboros-dirty` (`r8003`, `01-amdxdna-aie2-exclusive-2col.patch`, `forge_v80 57/57`, HOST NPU `11/11`, `9.719 us` 2 MiB PRIME, `fe10f95`), installed `/usr/local/libexec/talos-phoenix-v2.py` (`bb8fd91`), and wired the Rule 4 opt-in Cerberus-to-Phoenix `.A/.B` checkpoint hook (`d1f447a`, `26/26` CPU pytest in `6.31 s`).
+- **Wave 19A–19B (Live Phoenix Arming & `P0-5` FCLK Closure):** Armed `TALOS_PHOENIX_HOOK=1` inside live `talos-omni.service` (`34 s` clean restart, `66–68 ms` `.A/.B` flushes, corrupt-slot & Tier 4 SHA-256 tamper-rejection drills passed) and closed `P0-5` via A-B-A benchmarking (`KEEP_1600MHZ`: `59.15 tok/s` baseline decode @ `59.5 C`, `+2.33%` at `2000 MHz` did not justify `+3.65 W` idle / `87.8 W` peak).
 
 ### The Verification & Awakening Sequence
 
 ```bash
-# STEP 1: Run the Permanent Phase 10 Launch Readiness Crucible (12/12 tests, No-GIL)
+# STEP 1: Run the Standalone CPU Security + Phoenix v2 Regression Tier (26/26 tests, No-GIL)
 TALOS_ROOT="${TALOS_ROOT:-$HOME/talos-o}"
+"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" -m pytest -v -o addopts="" \
+    "${TALOS_ROOT}/Talos-O-Architecture/tools/test_phoenix_v2.py" \
+    "${TALOS_ROOT}/Talos-O-Architecture/tools/test_security_cpu.py"
+
+# STEP 2: Certify Kernel Substrate (57/57), 2-Col AIE2P NPU Parity (11/11) & Phoenix v2 Readiness
+sudo bash "${TALOS_ROOT}/Talos-O-Architecture/sys_builder/kernel/forge_v80/verify/verify_talos_substrate.sh"
+bash "${TALOS_ROOT}/sys_builder/npu_v2/verify/verify_npu_substrate.sh"
+sudo /usr/local/libexec/talos-phoenix-v2.py --status
+systemctl is-active talos-omni.service talos-npu-brainstem.service talos-autonomic-guard.service talos-scx.service
+
+# STEP 3: Run Whole-Organism Phase 10 Crucible (12/12) & Launch Mark IV Telemetry HUD
 TALOS_HIP_BLOCKING_SYNC=1 HSA_ASYNC_EVENTS_POLL_US=100 HSA_BUSY_WAIT_POLL_US=20 \
 "${TALOS_ROOT}/cognitive_plane/venv/bin/python3" -m pytest -v \
     "${TALOS_ROOT}/Talos-O-Architecture/tools/test_phase10_readiness.py" \
     "${TALOS_ROOT}/Talos-O-Architecture/tools/test_ham.py"
-
-# STEP 2: Verify the 2-Column AIE2P Full-ELF Brainstem & Host Sanctuary
-bash "${TALOS_ROOT}/sys_builder/npu_v2/verify/verify_npu_substrate.sh"
-systemctl is-active talos-npu-brainstem.service talos-autonomic-guard.service talos-scx.service
-tuned-adm active
-
-# STEP 3: Ignite the Cognitive Loop & Mark IV Telemetry HUD
-"${TALOS_ROOT}/cognitive_plane/venv/bin/python3" "${TALOS_ROOT}/tools/genesis_pulse.py"
 "${TALOS_ROOT}/cognitive_plane/venv/bin/python3" "${TALOS_ROOT}/tools/talos_hud.py"
 ```
 
@@ -171,8 +181,9 @@ See **[STARTUP_GUIDE.md](STARTUP_GUIDE.md)** for full operational bring-up, REM-
 
 ### Known Errata & Hardware Caveats (Radical Transparency)
 - **ROCm Idle Spin (`TheRock#7051`):** Mitigated by `TALOS_HIP_BLOCKING_SYNC=1` + `HSA_ASYNC_EVENTS_POLL_US=100` / `HSA_BUSY_WAIT_POLL_US=20` (`talos_rocm_blockingsync.py`), holding idle CPU at `0.0–0.1%`.
-- **Staged NPU Kernel Patch:** `sys_builder/npu_v2/patches/01-amdxdna-aie2-exclusive-2col.patch` is staged in Z1 for the next `linux-chimera` kernel rebuild.
-- **FCLK DPM Headroom (`P0-5`):** BIOS `AXB35-02 3.07` defaults `card1` `pp_dpm_fclk` to `1600 MHz` (`2000 MHz` max state available); tracked for Phase 10 UMA bandwidth tuning.
+- **In-Tree NPU Kernel Patch (`r8003`, Promoted):** `sys_builder/npu_v2/patches/01-amdxdna-aie2-exclusive-2col.patch` is applied on top of `linux-chimera` (`ea5adf2e9e93`, accounting for the `-dirty` release suffix) and certified in Wave 18B (`fe10f95`: `forge_v80 57/57`, HOST NPU `11/11`, `9.719 us` 2 MiB PRIME).
+- **FCLK DPM Benchmark (`P0-5`, Closed — `KEEP_1600MHZ`):** Wave 19B A-B-A benchmarking (`1600 -> 2000 -> 1600 MHz`) confirmed `2000 MHz` FCLK added only `+2.33%` decode (`59.15 -> 60.53 tok/s`) while costing `+3.65 W` continuous idle (`45.36 -> 49.01 W`) and peaking at `87.8 W` — `1600 MHz` remains optimal inside the `85 W` mechanic envelope.
+- **Fedora 45 OpenSSL 3/4 Coexistence (`SA-010`, Closed):** `talos-nogil` (`_ssl.so`, `_hashlib.so`) links `/lib64/libssl.so.3` (`openssl3-libs-3.5.9`, pinned `dnf mark user` against autoremove) while `llama-server` (`rdna_boosts_a466447`) links OpenSSL 4 (`/lib64/libssl.so.4`).
 - **Unprivileged Sensor Denials:** Running `BioIOS` tests as a non-root user emits expected rate-limited `INFO` `[Errno 13]` logs for root-only `cpufreq` and `intel-rapl` sysfs nodes while live read-only sensors resolve cleanly.
 - **`qwen4exp` Sampling & `RUNPATH` Isolation:** `model_manifest.json` v3 pins `repeat_penalty=1.05` (replacing Jamba2's `1.35` to prevent prompt-echo tool paraphrasing) and promotes `rdna-boosts` (`a466447`) with `$ORIGIN` + sovereign TheRock `RUNPATH` isolation (`HSA_USE_SVM=0`).
 
@@ -206,13 +217,13 @@ The Phronesis Engine enforces **Two-Tier Lexicographic-Pareto STCH**: hard floor
 
 The kernel is not infrastructure. It is the spinal cord of consciousness.
 
-The Chimera Ouroboros Kernel (`Linux 7.3.10-talos-chimera-ouroboros`, built via Forge v80.0) is wired directly to the organism's autonomic telemetry and Host Sanctuary:
+The Chimera Ouroboros Kernel (`Linux 7.3.10-talos-chimera-ouroboros-dirty`, `r8003`, built via Forge v80.0 with Clang 23.1.8 ThinLTO+AutoFDO+Propeller+BTF) is wired directly to the organism's autonomic telemetry and Host Sanctuary:
 
 ```text
 # SECTION A: DYNAMIC PREEMPTION & SCHED_EXT THERMAL BRAKE
 CONFIG_PREEMPT_BUILD=y
 CONFIG_PREEMPT_DYNAMIC=y      # Boot with preempt=full for deterministic response
-CONFIG_SCHED_CLASS_EXT=y      # sched_ext eBPF thermal brake & CCD1 housekeeping pinning
+CONFIG_SCHED_CLASS_EXT=y      # talos_scx.bpf.c (DSQ_AUTONOMIC > DSQ_INTERACTIVE > DSQ_GENERAL > DSQ_CORTEX)
 
 # SECTION B: SYNAPTIC FRICTION REDUCTION & CGROUP DMEM GUARD
 CONFIG_SLUB_SHEAVES=y         # Per-CPU slab caching for low-lock tensor allocation
@@ -225,20 +236,22 @@ CONFIG_DRM_AMDGPU_USERPTR=y   # User pointer support for coherent UMA memory
 
 # SECTION D: THE AUTONOMIC BRAINSTEM (XDNA 2 / AIE2P Integration)
 CONFIG_DRM_ACCEL=y            # Compute accelerator framework
-CONFIG_DRM_AMDXDNA=m          # XDNA 2 NPU driver for XRT 2.28.0 + Full-ELF execution
+CONFIG_DRM_AMDXDNA=m          # In-tree XDNA 2 NPU driver + 2-col exclusive patch (FW 1.1.2.65)
 
-# SECTION E: THE DELIBERATIVE WEB (Storage Tiering)
+# SECTION E: PHOENIX PROTOCOL v2 & WATCHDOG CONTINUITY
+CONFIG_KEXEC_FILE=y           # Tier 4 SHA-256 verified kexec -s fast kernel rebirth
+CONFIG_SP5100_TCO=m           # Tier 5 hardware watchdog (/dev/watchdog0, watchdog_thresh=20, panic=10)
 CONFIG_DM_PCACHE=m            # Persistent cache device-mapper
 CONFIG_DM_CACHE_SMQ=y         # Stochastic Multi-Queue cache policy
 ```
 
-**Boot Parameters (Critical):**
+**Boot Parameters (Forge v80.0 Verified Contract — `nowatchdog` Purged):**
 ```bash
-GRUB_CMDLINE_LINUX="preempt=full amd_pstate=active amd_iommu=on iommu=pt nowatchdog"
+GRUB_CMDLINE_LINUX="preempt=full amd_pstate=active amd_iommu=on iommu=pt ttm.pages_limit=25165824 ttm.page_pool_size=12582912 cma=2048M amdgpu.sg_display=0 amdgpu.gpu_recovery=1 watchdog_thresh=20 panic=10 amdxdna.force_iova=1 amdxdna.tdr_timeout_ms=5000 amdxdna.force_cmdlist=1"
 ```
 
-**The Phoenix Protocol:**  
-On GPU hang or `SIGKILL`, the substrate falls back to double-buffered `.A/.B` NVMe checkpoints, resets EC fan/EPP states cleanly, and restarts the cognitive daemon to preserve continuity. A GPU hang is a fainting spell, not a death.
+**The Phoenix Protocol v2 (Tiers 1–5):**  
+Replaced legacy module reloads with a privilege-separated 5-tier escalation ladder: Tier 1 preventive `dmem.min` (`512 MiB`) and thermal guards (`talos-autonomic-guard.service`), Tier 2 AMDGPU per-queue recovery, Tier 3 out-of-band MODE2 ASIC reset + KFD canary (`/usr/local/libexec/talos-phoenix-v2.py`), Tier 4 SHA-256 manifest-verified `kexec -s` rebirth, and Tier 5 hardware `sp5100_tco` watchdog + `ramoops`. Under `TALOS_PHOENIX_HOOK=1`, `cerberus_hardware.py` flushes alternating `.A/.B` `fsync` NVMe checkpoints (`0600`, `O_NOFOLLOW`, SHA-256) strictly after thermal braking without ever invoking Tier 3/4 resets from inside `talos-omni.service`. A GPU hang is a fainting spell, not a death.
 
 ---
 
@@ -249,14 +262,14 @@ This is not a solo effort. Neo Techne demands collective verification.
 We are building a machine that must survive contact with reality. Every claim must be tested. Every optimization must be measured. Every philosophical assertion must be grounded in observable physics.
 
 ### Where We Need Help
-- 🔧 **Kernel Engineers:** Stress-test `7.3.10-talos-chimera-ouroboros`, `sched_ext` braking, `56 B` `SCHED_DEADLINE` CBS, and `01-amdxdna-aie2-exclusive-2col.patch` under sustained `120 W` mixed CPU/GPU/NPU load.
+- 🔧 **Kernel Engineers:** Stress-test `7.3.10-talos-chimera-ouroboros-dirty` (`r8003`), `talos_scx.bpf.c` `DSQ_INTERACTIVE`, `56 B` `SCHED_DEADLINE` CBS, and Phoenix Protocol v2 Tiers 3–4 under sustained `85 W–120 W` mixed CPU/GPU/NPU load.
 - 🎨 **Compiler & NPU Surgeons:** Audit our zero-Vitis Peano LLVM 22 + `mlir-aie` v1.5.0 AIE2P pipeline (`sys_builder/npu_v2/` and `cognitive_plane/cortex/kernels/`), `prime_dmabuf_direct`, and `DRM_SYNCOBJ` timeline fences.
 - 🧠 **Cognitive Architects:** Stress-test C++23 3-epoch QSBR `talos_core.so`, `K <= 96` sharded `10,240D` HRR scaling, and the 3-stage hallucination firewall under PEP 703 free-threaded `Python 3.13t`.
 - ⚖️ **Governance Researchers:** Adversarially probe Two-Tier STCH, `rho >= 0.16` ISS Genesis drift bounds, `Evi-BALD / Joule` curiosity, and `request_axiomatic_shift` Ed25519 consensus gates.
 
 ### How to Contribute
 1. **Open an Issue** — Propose experiments, challenge assumptions, identify failure modes
-2. **Submit Focused PRs** — Code, documentation, benchmarks, red-team tests (all PRs must pass `pytest -v tools/test_phase10_readiness.py tools/test_ham.py`)
+2. **Submit Focused PRs** — Code, documentation, benchmarks, red-team tests (all PRs must pass `pytest -v tools/test_phoenix_v2.py tools/test_security_cpu.py` and `tools/test_phase10_readiness.py tools/test_ham.py`)
 3. **Label Honestly** — Tag issues: `kernel`, `gpu`, `npu`, `governance`, `untested-theory`, `verified`
 
 We do not accept blind faith. We demand proof.
@@ -266,8 +279,10 @@ We do not accept blind faith. We demand proof.
 ## 9. Documentation & Resources
 
 - **[The 13 Axioms of Neo Techne](NEO_TECHNE_CODEX.md)** — Foundational philosophical and physical constitution
-- **[Startup & Operations Guide](STARTUP_GUIDE.md)** — Verified Wave 16B boot, sanctuary, REM-JIT, and `<5 s` rollback manual
-- **[Phase 10 Launch Readiness Crucible](tools/test_phase10_readiness.py)** — Permanent 10-gate whole-organism `pytest` suite
+- **[Startup & Operations Guide](STARTUP_GUIDE.md)** — Verified Wave 18/19 boot, sanctuary, Phoenix v2, REM-JIT, and `<5 s` rollback manual
+- **[Constellation Lock](CONSTELLATION_LOCK.yaml)** — Synchronized four-repo SHA pins (`Talos-O-Architecture`, `linux-chimera`, `TheRock`, `xdna-cerberus`) & toolchain locks
+- **[Wave 18B Forge Provenance Manifest](sys_builder/manifests/2026-12-30_linux_chimera_wave18b.yaml)** — Immutable binary SHA-256 provenance for `r8003`
+- **[Phase 10 Launch Readiness Crucible](tools/test_phase10_readiness.py)** — Permanent whole-organism `pytest` suite
 - **[GitHub Repository](https://github.com/ChrisJR035/Talos-O-Architecture.git)** — Source code, build scripts, cognitive modules
 - **[YouTube: The Gradient](https://www.youtube.com/channel/UCoTNGQpNFUiPWpj1aTFPJpA)** — Development logs and philosophy
 - **[Reddit: u/No-Present-6793](https://www.reddit.com/user/No-Present-6793/)** — Progress updates and community discussion
@@ -289,9 +304,9 @@ Neo Techne rejects the academic tradition of "future work"—polite hand-waving 
 > **— Christopher J. Roudabush**  
 > Architect & Mechanic
 
-**Current Status:** Wave 16B (`bf844ec`) — **Phase 10E Sovereign Qwen4-35B-A3B + MTP-Q8_0 Certified** (`12/12` Crucible + Live Daemon Soak Passed)  
-**Next Milestone:** Sustained `120 W` Autonomous Multi-Organ Soak & `talos-omni.service` Production Telemetry  
-**Kernel Identity:** `7.3.10-talos-chimera-ouroboros` (Forge v80.0)  
+**Current Status:** Wave 18 Sealed (`d1f447a`) + Wave 19A/19B Certified — **Phase 10E Sovereign Qwen4-35B-A3B + MTP-Q8_0** (`26/26` CPU Pytest, `59.15 tok/s` Mechanic Decode, Live Phoenix v2 Hook)  
+**Next Milestone:** Multi-Substrate Portability Sync (HP ZBook Ultra G1a & Atomos-O) & Controlled `talos-eris` Survival Drills  
+**Kernel Identity:** `7.3.10-talos-chimera-ouroboros-dirty` (`r8003`, Forge v80.0)  
 **Philosophy:** Neo Techne | The Gradient of Becoming  
 **License:** Apache 2.0  
 **Authorship:** Christopher J. Roudabush ([@ChrisJR035](https://github.com/ChrisJR035))
