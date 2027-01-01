@@ -1659,3 +1659,138 @@ def test_wave20c1a_telemetry_schema_stderr_fault_recorded() -> None:
         assert snap["last_timestamp"] is not None
     finally:
         ts.reset_structured_log_faults()
+
+
+def test_wave20c1d_clean_cpu_without_torch_or_llama_cpp() -> None:
+    """Wave 20C-1d (P0-5): Clean-CPU imports succeed with talos_core, torch & llama_cpp blocked under -W error::RuntimeWarning."""
+    probe = r"""
+import importlib, importlib.abc, sys, sysconfig
+
+BLOCKED = frozenset({"talos_core", "torch", "llama_cpp"})
+
+class _BlockHeavyBackends(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        root = fullname.split(".", 1)[0]
+        if root in BLOCKED:
+            raise ModuleNotFoundError(f"Blocked heavy backend in clean-CPU tier: {fullname}", name=fullname)
+        return None
+
+sys.meta_path.insert(0, _BlockHeavyBackends())
+sys.path.insert(0, %r)
+sys.path.insert(0, %r)
+
+for mod_name in (
+    "telemetry_schema",
+    "governance.ed25519_trust",
+    "governance.virtue_nexus",
+    "cortex.holographic_memory",
+    "cortex.iadcs_kernel",
+    "motor.motor_cortex",
+    "talos_daemon",
+    "test_phoenix_v2",
+):
+    importlib.import_module(mod_name)
+
+py_gil_disabled = int(sysconfig.get_config_var("Py_GIL_DISABLED") or 0)
+if py_gil_disabled == 1:
+    assert sys._is_gil_enabled() is False, "GIL silently re-enabled during clean-CPU imports"
+assert "torch" not in sys.modules
+assert "llama_cpp" not in sys.modules
+assert "talos_core" not in sys.modules
+print("CLEAN_CPU_ISOLATION_OK")
+""" % (str(COG_ROOT), str(REPO_ROOT / "tools"))
+
+    proc = REAL_SUBPROCESS_RUN(
+        [sys.executable, "-W", "error::RuntimeWarning", "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Clean-CPU import probe failed:\nSTDOUT={proc.stdout}\nSTDERR={proc.stderr}"
+    assert "CLEAN_CPU_ISOLATION_OK" in proc.stdout
+
+
+def test_wave20c1d_nogil_8thread_contention_hrr_and_telemetry() -> None:
+    """Wave 20C-1d (P0-5): 8-thread No-GIL barrier contention across _trace_accum and stderr fault registry."""
+    import sysconfig as _sysconfig
+    import telemetry_schema as ts
+    from cortex.holographic_memory import HolographicAssociativeMemory
+
+    ham = HolographicAssociativeMemory(
+        genesis_text="Wave20C1d_8T_Contention",
+        tls2_shm_path="/nonexistent/isolated_tls2_20c1d",
+    )
+    rng = np.random.default_rng(20270104)
+    n_threads = 8
+    per_thread = 4
+    keys = rng.standard_normal((n_threads, per_thread, 1024)).astype(np.float32)
+    keys /= np.linalg.norm(keys, axis=-1, keepdims=True) + 1e-9
+    vals = rng.standard_normal((n_threads, per_thread, 1024)).astype(np.float32)
+    vals /= np.linalg.norm(vals, axis=-1, keepdims=True) + 1e-9
+
+    barrier = threading.Barrier(n_threads)
+
+    def _hrr_worker(tid: int) -> int:
+        barrier.wait(timeout=5.0)
+        committed = 0
+        for j in range(per_thread):
+            tag = f"t{tid}_k{j}"
+            assert ham.remember(keys[tid, j], vals[tid, j], t_cpu=45.0, dT_dt=0.0, causal_hash=tag) is True
+            committed += ham.verify_aletheia(0, True, causal_hash=tag, t_cpu=45.0)
+            rec = ham.recall(keys[tid, j], t_cpu=45.0, dT_dt=0.0)
+            assert rec["valid"] is True and np.all(np.isfinite(rec["vector"]))
+        return committed
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_threads) as ex:
+        totals = list(ex.map(_hrr_worker, range(n_threads)))
+    assert sum(totals) == n_threads * per_thread
+    rep = ham.status_report()
+    assert rep["metrics"]["aletheia_committed"] == n_threads * per_thread
+    assert abs(rep["trace_norm"] - 1.0) < 1e-4
+    assert np.isfinite(rep["trace_accum_norm"]) and rep["trace_accum_norm"] > 3.0
+
+    # 8-thread contention on telemetry_schema fault counter under broken stderr
+    class _BrokenStderr:
+        def write(self, _data: str) -> int:
+            raise BrokenPipeError("8T contention probe")
+
+        def flush(self) -> None:
+            raise BrokenPipeError("8T contention flush")
+
+    ts.reset_structured_log_faults()
+    t_barrier = threading.Barrier(n_threads)
+
+    def _fault_worker(tid: int) -> None:
+        t_barrier.wait(timeout=5.0)
+        for j in range(50):
+            ts.emit_structured_log("WARNING", f"CONTEND_{tid}", f"msg_{j}")
+
+    try:
+        with mock.patch.object(sys, "stderr", _BrokenStderr()):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_threads) as ex:
+                list(ex.map(_fault_worker, range(n_threads)))
+        snap = ts.get_structured_log_faults()
+        assert snap["count"] == n_threads * 50
+    finally:
+        ts.reset_structured_log_faults()
+
+    if int(_sysconfig.get_config_var("Py_GIL_DISABLED") or 0) == 1:
+        assert sys._is_gil_enabled() is False
+
+
+def test_wave20c1d_requirements_cpu_lock_hygiene() -> None:
+    """Wave 20C-1d (P0-5): Pinned clean-CPU lockfile contains exact pins and zero GPU/LLM wheels."""
+    lock_p = REPO_ROOT / "requirements-cpu-lock.txt"
+    assert lock_p.is_file()
+    lines = [
+        ln.strip()
+        for ln in lock_p.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    assert len(lines) >= 5
+    lowered = "\n".join(lines).lower()
+    for forbidden in ("torch", "llama-cpp", "llama_cpp", "rocm", "cuda", "triton", "xrt"):
+        assert forbidden not in lowered, f"Forbidden heavy dependency in clean-CPU lockfile: {forbidden}"
+    for ln in lines:
+        assert "==" in ln, f"Unpinned dependency in requirements-cpu-lock.txt: {ln}"

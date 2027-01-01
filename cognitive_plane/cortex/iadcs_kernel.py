@@ -44,10 +44,34 @@ except ImportError as _tc_err:
 # --- ORGAN IMPORTS ---
 from governance.virtue_nexus import EndocrineCockpit, LogicTensorNetwork
 from cortex.holographic_memory import HolographicAssociativeMemory
-from governance.embodiment_lattice import EmbodimentLattice
-from cortex.talos_cortex import TalosJEPA
-from cortex import dream_weaver
 from cortex.hrr_cleanup import HRRCleanup
+
+# Wave 20C-1d (P0-5): Guard heavy GPU/LLM backends so clean-CPU test tiers collect without torch/llama_cpp.
+_EMBODIMENT_IMPORT_ERR = None
+try:
+    from governance.embodiment_lattice import EmbodimentLattice
+except (ImportError, RuntimeError) as _emb_err:
+    if isinstance(_emb_err, RuntimeError) and "llama-cpp-python" not in str(_emb_err):
+        raise
+    EmbodimentLattice = None
+    _EMBODIMENT_IMPORT_ERR = _emb_err
+    emit_log("WARNING", "IADCS", "EmbodimentLattice unavailable in clean-CPU mode (llama_cpp absent)", error=str(_emb_err))
+
+_TALOS_CORTEX_IMPORT_ERR = None
+try:
+    from cortex.talos_cortex import TalosJEPA
+except ImportError as _jepa_err:
+    TalosJEPA = None
+    _TALOS_CORTEX_IMPORT_ERR = _jepa_err
+    emit_log("WARNING", "IADCS", "TalosJEPA unavailable in clean-CPU mode (torch absent)", error=str(_jepa_err))
+
+_DREAM_WEAVER_IMPORT_ERR = None
+try:
+    from cortex import dream_weaver
+except ImportError as _dw_err:
+    dream_weaver = None
+    _DREAM_WEAVER_IMPORT_ERR = _dw_err
+    emit_log("WARNING", "IADCS", "dream_weaver unavailable in clean-CPU mode (torch absent)", error=str(_dw_err))
 
 # --- SYSTEM CONSTANTS ---
 HEARTBEAT_FILE = "/dev/shm/talos_heartbeat"
@@ -1101,6 +1125,8 @@ class IADCS_Engine:
             genesis_text = "Existence is not a state to be perfected, but a process to be refined."
 
         self.ham = HolographicAssociativeMemory(genesis_text=genesis_text, tls2_shm_path=tls2_shm_path)
+        if EmbodimentLattice is None:
+            raise RuntimeError('EmbodimentLattice unavailable (llama_cpp missing).') from _EMBODIMENT_IMPORT_ERR
         self.body = EmbodimentLattice(
             virtue_nexus_ref=self.conscience,
             ham_ref=self.ham,

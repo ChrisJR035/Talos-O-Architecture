@@ -19,6 +19,7 @@ import stat
 import struct
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import traceback
@@ -605,6 +606,26 @@ try:
 except ImportError as exc:
     emit_log("CRITICAL", "BOOTSTRAP", "Dependency load failure", error=str(exc))
     sys.exit(1)
+
+
+def verify_runtime_nogil(strict: bool = True) -> dict:
+    """Wave 20C-1d (P0-5): Fail closed if a Py_GIL_DISABLED=1 runtime silently re-enabled the GIL."""
+    py_gil_disabled = int(sysconfig.get_config_var("Py_GIL_DISABLED") or 0)
+    is_gil_enabled_fn = getattr(sys, "_is_gil_enabled", None)
+    gil_enabled = bool(is_gil_enabled_fn()) if callable(is_gil_enabled_fn) else True
+    status = {
+        "py_gil_disabled": py_gil_disabled,
+        "gil_enabled": gil_enabled,
+        "python_version": sys.version.split()[0],
+    }
+    if py_gil_disabled == 1 and gil_enabled:
+        emit_log("CRITICAL", "RUNTIME_GIL", "Free-threaded runtime silently re-enabled the GIL after imports", **status)
+        if strict:
+            raise RuntimeError("PEP 703 violation: C extension silently re-enabled the GIL on a Py_GIL_DISABLED=1 runtime.")
+    return status
+
+
+_RUNTIME_NOGIL_STATUS = verify_runtime_nogil(strict=True)
 
 # --- CONFIGURATION ---
 TELEMETRY_SHM_NAME = "talos_telemetry"
