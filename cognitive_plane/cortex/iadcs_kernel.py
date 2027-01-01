@@ -1462,7 +1462,12 @@ class IADCS_Engine:
         if self.daydream_daemon is not None and self.step_count % 100 == 0:
             self.daydream_daemon.autonomic_trigger(t_cpu, dE_dt_watts)
         if self.body is not None and self.step_count % 1000 == 0:
-            self._dispatch_meditation(t_cpu, dE_dt_watts, self.latent_store.snapshot())
+            _now_mono = time.monotonic()
+            _med_cd = float(os.environ.get("TALOS_MEDITATION_COOLDOWN_S", "300.0"))
+            _last_med = float(getattr(self, "_last_meditation_mono", 0.0))
+            if t_cpu < 70.0 and (_now_mono - _last_med) >= _med_cd:
+                self._last_meditation_mono = _now_mono
+                self._dispatch_meditation(t_cpu, dE_dt_watts, self.latent_store.snapshot())
 
     def _dispatch_meditation(self, t_cpu: float, dE_dt_watts: float, current_z: np.ndarray):
         if getattr(self, "_meditation_active", False) or self.body is None:
@@ -1645,9 +1650,17 @@ class IADCS_Engine:
                 continue
 
             if snapshot is not None:
+                _step_t0 = time.monotonic()
                 self.think_step(snapshot)
-                if HAS_CORE and hasattr(talos_core, "hardware_rest"):
-                    talos_core.hardware_rest()
+                # Wave 20A-5: Enforce true 10 Hz (100 ms) cognitive tick pacing to prevent
+                # ~300 Hz idle CPU spin and back-to-back meditation GPU burn.
+                _rem_s = 0.10 - (time.monotonic() - _step_t0)
+                if _rem_s > 0.001:
+                    if HAS_CORE and hasattr(talos_core, "hardware_rest"):
+                        talos_core.hardware_rest(max(1, int(_rem_s * 1000)))
+                    _rem_after = 0.10 - (time.monotonic() - _step_t0)
+                    if _rem_after > 0.001:
+                        time.sleep(_rem_after)
 
     def stop(self):
         emit_log("INFO", "IADCS", "Halting IADCS Engine and closing handles.")
