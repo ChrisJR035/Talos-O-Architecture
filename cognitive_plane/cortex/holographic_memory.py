@@ -1139,21 +1139,23 @@ class HolographicAssociativeMemory:
         return float(max(0.0, min(1.0, geo / arith)))
 
     @staticmethod
-    def _shard_bloom_probes(vec: np.ndarray) -> Tuple[int, int, int, int]:
-        """4 deterministic bit indices in [0, 1024) from quantized unit direction (exact-key filter)."""
+    def _shard_bloom_probes(vec: np.ndarray) -> Tuple[int, ...]:
+        """
+        Wave 20B-3a: 7 deterministic bit indices in [0, 1024) from quantized unit direction.
+        Optimal probe count k* = floor((1024 / 96) * ln(2)) = 7 cuts single-shard FP rate
+        from 0.956% (k=4) to 0.599% within the exact same 128 B Bloom filter footprint.
+        """
         v = np.asarray(vec, dtype=np.float32).reshape(-1)
         n = float(np.linalg.norm(v))
         if n > 1e-9:
             v = v / np.float32(n)
         q = np.round(v * np.float32(1000.0)).astype(np.int32)
-        digest = hashlib.blake2b(q.tobytes(), digest_size=8).digest()
-        u0, u1, u2, u3 = (
-            int.from_bytes(digest[0:2], "little") & 1023,
-            int.from_bytes(digest[2:4], "little") & 1023,
-            int.from_bytes(digest[4:6], "little") & 1023,
-            int.from_bytes(digest[6:8], "little") & 1023,
+        digest = hashlib.blake2b(q.tobytes(), digest_size=14).digest()
+        mask = HRR_SHARD_BLOOM_BITS - 1
+        return tuple(
+            int.from_bytes(digest[i : i + 2], "little") & mask
+            for i in range(0, 14, 2)
         )
-        return (u0, u1, u2, u3)
 
     def _init_new_shard_unlocked(self) -> Dict[str, Any]:
         if len(self.episodic_shards) >= HRR_SHARD_MAX_BANKS:
@@ -1268,6 +1270,18 @@ class HolographicAssociativeMemory:
                 "routed_to_scar_replay": routed_scar,
             }
 
+    def _bloom_matching_shards_unlocked(self, q_unit: np.ndarray) -> List[int]:
+        """Return populated shard indices whose 128 B Bloom filter matches all 7 probes of q_unit."""
+        probes = self._shard_bloom_probes(q_unit)
+        bloom_hits: List[int] = []
+        for idx, s in enumerate(self.episodic_shards):
+            if s["pair_count"] == 0:
+                continue
+            bb = s["bloom_bits"]
+            if all((int(bb[b >> 3]) & (1 << (b & 7))) != 0 for b in probes):
+                bloom_hits.append(idx)
+        return bloom_hits
+
     def route_candidate_shards(self, query_latent: np.ndarray, top_k: int = 3) -> List[int]:
         """Sub-400us coarse centroid + 128B Bloom router selecting candidate shards for unbinding."""
         with self._lock:
@@ -1278,14 +1292,7 @@ class HolographicAssociativeMemory:
             q_unit = (q_v / np.float32(qn)) if qn > 1e-9 else q_v
 
             # 1. Exact-key 128 B Bloom filter matches first
-            probes = self._shard_bloom_probes(q_unit)
-            bloom_hits: List[int] = []
-            for idx, s in enumerate(self.episodic_shards):
-                if s["pair_count"] == 0:
-                    continue
-                bb = s["bloom_bits"]
-                if all((int(bb[b >> 3]) & (1 << (b & 7))) != 0 for b in probes):
-                    bloom_hits.append(idx)
+            bloom_hits = self._bloom_matching_shards_unlocked(q_unit)
 
             # 2. Vectorized cosine similarity over shard centroids
             scores = self._shard_centroids @ q_unit
@@ -1306,8 +1313,10 @@ class HolographicAssociativeMemory:
         dT_dt: float = 0.0,
     ) -> Dict[str, Any]:
         """
-        Wave 15C-1: Route query through K<=96 sharded episodic banks, unbind winning shard,
-        unpermute back to latent space, and attach [SNR, Age, T_die_origin] provenance.
+        Wave 15C-1 + Wave 20B-3a: Route query through K<=96 sharded episodic banks with strict
+        128 B Bloom-priority selection (preventing non-Bloom noise shards from overriding exact
+        matches on raw L2 norm, while preserving automatic centroid fallback for noisy queries),
+        unbind winning shard, unpermute back to latent space, and attach provenance.
         """
         with self._lock:
             self.metrics["sharded_recalls"] += 1
@@ -1315,7 +1324,17 @@ class HolographicAssociativeMemory:
             qn = float(np.linalg.norm(q_v))
             q_unit = (q_v / np.float32(qn)) if qn > 1e-9 else q_v
 
-            cand_ids = self.route_candidate_shards(q_unit, top_k=top_k_shards)
+            if not self.episodic_shards or self._shard_centroids is None:
+                return {"valid": False, "vector": np.zeros(DIM_LATENT, dtype=np.float32), "shard_id": -1, "snr": 0.0, "error": "no_populated_shards"}
+
+            bloom_hits = self._bloom_matching_shards_unlocked(q_unit)
+            if bloom_hits:
+                cand_ids = bloom_hits
+                routing_mode = "bloom_priority"
+            else:
+                cand_ids = self.route_candidate_shards(q_unit, top_k=top_k_shards)
+                routing_mode = "centroid_fallback"
+
             if not cand_ids:
                 return {"valid": False, "vector": np.zeros(DIM_LATENT, dtype=np.float32), "shard_id": -1, "snr": 0.0, "error": "no_populated_shards"}
 
@@ -1333,7 +1352,6 @@ class HolographicAssociativeMemory:
                 if not np.all(np.isfinite(raw_lat)):
                     continue
                 lat_unperm = self.unpermute_from_hrr(raw_lat)
-                # Peak-to-RMS energy ratio cleanly separates matched shards from noise shards
                 l_norm = float(np.linalg.norm(lat_unperm))
                 if l_norm > best_score:
                     best_score = l_norm
@@ -1355,6 +1373,8 @@ class HolographicAssociativeMemory:
                 "age_s": float(age_s),
                 "t_die_origin": float(best_shard["t_die_mean"]),
                 "echo_norm": float(best_score),
+                "routing_mode": routing_mode,
+                "bloom_candidates": int(len(bloom_hits)),
                 "error": None,
             }
 

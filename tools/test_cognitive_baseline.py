@@ -176,3 +176,43 @@ def test_wave20b2c_m2_admission_parity_and_trauma_hygiene() -> None:
         ham.encode_trauma(vecs[1], t_cpu=float("nan"), dT_dt=0.0, provenance=ecb.InteroceptiveProvenance.METABOLIC_PACING)
     with _pytest.raises(ValueError, match="finite"):
         ham.encode_trauma(vecs[1], t_cpu=50.0, dT_dt=float("-inf"))
+
+
+def test_wave20b3a_sharded_bloom_priority_routing() -> None:
+    """Wave 20B-3a: verify Bloom-priority routing lifts 2-shard K=192 recall & preserves noisy centroid fallback."""
+    import numpy as _np
+
+    # 1. Held-out 2-shard K=192 recall (baseline 6e424d8 was 88.02% due to non-Bloom noise-shard override)
+    e2 = ecb.eval_e2_sharded_reference(ks=(192,))
+    assert e2["K192"]["shard_count"] == 2
+    assert e2["K192"]["shards_rotated"] == 1
+    assert e2["K192"]["top1_accuracy"] >= 0.99
+    assert e2["K192"]["early_to_late_ratio"] >= 0.85
+    assert e2["K192"]["empirical_snr"] >= 8.0
+
+    # 2. Exact key uses bloom_priority; perturbed noisy key seamlessly falls back to centroid_fallback
+    rng = _np.random.default_rng(20260707)
+    keys = ecb._sample_unit_matrix(rng, 10)
+    vals = ecb._sample_unit_matrix(rng, 10)
+    ham = ecb.HolographicAssociativeMemory(
+        genesis_text="Wave20B3a_BloomFallback",
+        tls2_shm_path=ecb.ISOLATED_TLS2_PATH,
+    )
+    for i in range(10):
+        ham.store_sharded_engram(keys[i], vals[i], t_cpu=45.0, dT_dt=0.0)
+
+    exact = ham.recall_sharded(keys[0], top_k_shards=3)
+    assert exact["valid"] is True
+    assert exact["routing_mode"] == "bloom_priority"
+    assert exact["bloom_candidates"] >= 1
+
+    noise = rng.standard_normal(ecb.DIM_LATENT).astype(_np.float32)
+    noise /= float(_np.linalg.norm(noise)) + 1e-9
+    noisy_q = (keys[0] + _np.float32(0.25) * noise).astype(_np.float32)
+    noisy_q /= float(_np.linalg.norm(noisy_q)) + 1e-9
+    fb = ham.recall_sharded(noisy_q, top_k_shards=3)
+    assert fb["valid"] is True
+    assert fb["routing_mode"] == "centroid_fallback"
+    assert fb["bloom_candidates"] == 0
+    fb_cos = float(_np.dot(fb["vector"], vals[0]) / (_np.linalg.norm(fb["vector"]) + 1e-9))
+    assert fb_cos > 0.45
