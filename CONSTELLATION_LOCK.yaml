@@ -1,7 +1,7 @@
-# Talos-O Four-Repo Constellation & Silicon Lock — Wave 18 Sealed + Wave 19 Certified
+# Talos-O Four-Repo Constellation & Silicon Lock — Wave 20B-3a Certified
 constellation_lock_v1:
-  timestamp_utc: "2026-12-31T02:15:21Z"
-  wave_anchor: "Wave 18 Sealed + Wave 19A/19B/19C Certified"
+  timestamp_utc: "2027-01-01T03:20:00Z"
+  wave_anchor: "Wave 20B-3a Certified (3e27a15; Waves 18-20B Sealed)"
   substrate_profile: "strix_halo_corsair_ai_workstation_300"
   bios: "AXB35-02 3.07"
   os: "Fedora Linux 45 (Workstation Edition)"
@@ -12,12 +12,25 @@ constellation_lock_v1:
     talos_o_architecture:
       remote: "https://github.com/ChrisJR035/Talos-O-Architecture.git"
       branch: "main"
-      commit: "d1f447a54764"
+      commit: "3e27a155b119"
       signed_chain_wave18:
         - "e9335a4 (Wave 18A-3: Wayland SCX DSQ_INTERACTIVE, mechanic boot handoff & CONFIG_KEXEC_FILE=y)"
         - "fe10f95 (Wave 18B-Seal: r8003 Forge Provenance Manifest)"
         - "bb8fd91 (Wave 18B-Parity + Wave 18C-1: in-tree amdxdna.* parity & Phoenix Protocol v2)"
         - "d1f447a (Wave 18C-2: Rule 4 Cerberus-to-Phoenix proactive .A/.B checkpoint hook)"
+      signed_chain_wave19_20b:
+        - "b317764 (Wave 19C: Constellation Lock, SA-010/P0-5 Closure & Wave 18/19 Doc Sync)"
+        - "e4b1275 (Wave 20A-2: Phoenix Protocol v2 P3 drm_dev_wedged_event udev supervisor & T8 gate)"
+        - "60eacef (Wave 20A-4: Eliminate 58.1 C false-positive NPU HARD_BRAKE cliff & CMakeLists fix)"
+        - "ea2d270 (Wave 20A-5: Enforce true 10 Hz IADCS loop pacing & 300 s adverbial meditation cooldown)"
+        - "4ba835f (Wave 20B-1a G-02: Independently pinned 0444/0400 cryptographic Genesis anchor)"
+        - "8b50fa3 (Wave 20B-1b G-03: Consolidated dir_fd Ed25519 trust-key loader & fingerprint pinning)"
+        - "f54bbbd (Wave 20B-1c G-04: Durable flock+fsync+O_NOFOLLOW ShiftNonceStore replay ledger)"
+        - "6e424d8 (Wave 20B-1d G-05: Keyed HMAC-SHA256 AuditJournal, full pre-append check & external head anchor)"
+        - "a9211b5 (Wave 20B-2a: Frozen held-out cognitive baseline eval harness sha256=1ae9d1359bbaccc1)"
+        - "0ca62cf (Wave 20B-2b M1: 40 KiB unnormalized running-sum _trace_accum lifting K=96 Top-1 10.42% -> 100.00%)"
+        - "ff31e2a (Wave 20B-2c M2: 2 Hz/10 Hz odd-tick admission parity 0 -> 10/100 & encode_trauma hygiene/dedup)"
+        - "3e27a15 (Wave 20B-3a: Optimal 7-probe 128 B Bloom filter & bloom_priority routing lifting K=192 88.02% -> 100.00%)"
     linux_chimera:
       remote: "https://github.com/ChrisJR035/linux-chimera.git"
       branch: "master"
@@ -57,6 +70,9 @@ constellation_lock_v1:
     phoenix_v2_sha256: "5eff026ea3d9809040ae6e6310b7ca469970c960b6e4e1e98fb1bc3370bb8298"
     phoenix_systemd_dropin: "/etc/systemd/system/talos-omni.service.d/20-phoenix-hook.conf"
     sa010_openssl3_compat: "openssl3-libs-1:3.5.9-1.fc45.x86_64 (dnf userinstalled; OpenSSL 4 used by llama-server)"
+    genesis_anchor_pin: "~/.talos/secrets/genesis_anchor.sha256 (0400) -> projector_frozen.npy (0444; cryptographically_verified)"
+    audit_journal_hmac_key: "~/.talos/secrets/audit_journal_hmac.key (0400, 32B host-local Z3; zero bytes tracked)"
+    frozen_cognitive_eval: "tools/eval_cognitive_baseline.py (sha256=1ae9d1359bbaccc1)"
   verification_tethers:
     wave17b_security_cpu_pytest: "19/19 PASS (0 XFAIL, 11/11 revert-caught; 572fb14..355f446)"
     wave18_standalone_cpu_pytest: "26/26 PASS in 6.31 s (d1f447a; tools/test_phoenix_v2.py + tools/test_security_cpu.py)"
@@ -64,3 +80,8 @@ constellation_lock_v1:
     wave18b_npu_parity_verify: "PASS=11 WARN=2 FAIL=0; 2 MiB DMA-BUF PRIME 9.719 us (fe10f95)"
     wave19a_live_phoenix_soak: "PASS (TALOS_PHOENIX_HOOK=1 live in talos-omni.service; Slot A/B 68/66 ms; corrupt-slot & Tier 4 SHA-256 tamper PASS)"
     wave19b_p05_fclk_aba: "CLOSED -> KEEP_1600MHZ (59.15 tok/s med @ 1600 MHz vs 60.53 tok/s @ 2000 MHz = +2.33% vs +3.65 W idle & 87.8 W peak)"
+    wave20a_autonomic_and_pacing: "PASS (e4b1275..ea2d270; Phoenix P3 udev T8, 58.1 C NPU HARD_BRAKE fix, 10 Hz IADCS pacing + 300 s cooldown)"
+    wave20b1_trust_provenance: "PASS (4ba835f..6e424d8; G-02 Genesis pin, G-03 Ed25519 SSOT, G-04 ShiftNonceStore, G-05 HMAC-SHA256 AuditJournal + head anchor)"
+    wave20b2_cognitive_core: "PASS (a9211b5..ff31e2a; E1 K=96 Top-1 10.42% -> 100.00% empSNR 8.50, E3 0 -> 10/100 parity, E4 ep=0/dup=0/nan=True)"
+    wave20b3a_sharded_bloom_routing: "PASS (3e27a15; E2 K=192 2-shard Top-1 88.02% -> 100.00%, oldest +0.0097 -> +0.2466, empSNR 7.61 -> 8.66, p99 -32.0%)"
+    wave20b_standalone_cpu_pytest: "40/40 PASS in 62.56 s (3e27a15; test_phoenix_v2 + test_security_cpu + test_ham + test_cognitive_baseline; 0 XFAIL, GIL_ENABLED=False)"
