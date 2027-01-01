@@ -959,6 +959,7 @@ def test_static_gates_hardened_files() -> None:
         REPO_ROOT / "cognitive_plane/cortex/sensory_cortex.py",
         REPO_ROOT / "cognitive_plane/governance/virtue_nexus.py",
         REPO_ROOT / "cognitive_plane/governance/ed25519_trust.py",
+        REPO_ROOT / "cognitive_plane/telemetry_schema.py",
         REPO_ROOT / "tools/decode_engram.py",
         REPO_ROOT / "tools/test_security_cpu.py",
     ]
@@ -1607,3 +1608,54 @@ def test_g05_audit_journal_hmac_preappend_and_head_anchor(tmp_path: Path) -> Non
 
     for p in (hmac_key_p, other_key_p, coloc_key):
         os.chmod(p, 0o600)
+
+
+def test_wave20c1a_zero_silent_except_all_cognitive_plane() -> None:
+    """Wave 20C-1a (P0-1): Enforce zero bare except or silent except:pass across every cognitive_plane/*.py file."""
+    cog_dir = REPO_ROOT / "cognitive_plane"
+    checked = 0
+    violations = []
+    for py_p in sorted(cog_dir.rglob("*.py")):
+        if "__pycache__" in py_p.parts or "venv" in py_p.parts:
+            continue
+        checked += 1
+        src = py_p.read_text(encoding="utf-8")
+        compile(src, str(py_p), "exec")
+        tree = ast.parse(src, filename=str(py_p))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                if node.type is None:
+                    violations.append(f"{py_p.relative_to(REPO_ROOT)}:{node.lineno} [BARE]")
+                elif len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                    violations.append(f"{py_p.relative_to(REPO_ROOT)}:{node.lineno} [SILENT_PASS]")
+    assert checked >= 15, f"Expected >= 15 cognitive_plane Python files, checked {checked}"
+    assert not violations, f"Silent/bare except handlers found in cognitive_plane/: {violations}"
+
+
+def test_wave20c1a_telemetry_schema_stderr_fault_recorded() -> None:
+    """Wave 20C-1a (P0-1): Broken stderr records rate-limited fault state without crashing, recursing, or changing 256B ABI."""
+    import ctypes as _ctypes
+    import telemetry_schema as ts
+
+    assert _ctypes.sizeof(ts.BiophysicalState) == 256
+
+    class _BrokenStderr:
+        def write(self, _data: str) -> int:
+            raise BrokenPipeError("simulated closed stderr pipe")
+
+        def flush(self) -> None:
+            raise BrokenPipeError("simulated closed stderr flush")
+
+    ts.reset_structured_log_faults()
+    try:
+        with mock.patch.object(sys, "stderr", _BrokenStderr()):
+            ts.emit_structured_log("WARNING", "WAVE20C1A_TEST", "first broken pipe")
+            ts.emit_structured_log("WARNING", "WAVE20C1A_TEST", "second burst broken pipe")
+        snap = ts.get_structured_log_faults()
+        assert snap["count"] == 2
+        assert snap["suppressed"] == 1
+        assert snap["last_subsystem"] == "WAVE20C1A_TEST"
+        assert "BrokenPipeError" in str(snap["last_error"])
+        assert snap["last_timestamp"] is not None
+    finally:
+        ts.reset_structured_log_faults()

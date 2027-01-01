@@ -8,6 +8,8 @@ import json
 import math
 import struct
 import sys
+import time
+import threading
 from datetime import datetime, timezone
 
 NPU_ABI_MAGIC = 0x544C5332  # "TLS2"
@@ -121,6 +123,58 @@ DEFCON_LEVELS = {
 }
 
 
+_STDERR_FAULT_LOCK = threading.Lock()
+_STDERR_FAULT_RATE_LIMIT_S = 1.0
+_STDERR_FAULT_STATE = {
+    "count": 0,
+    "suppressed": 0,
+    "last_timestamp": None,
+    "last_subsystem": None,
+    "last_error": None,
+    "last_monotonic_s": 0.0,
+}
+
+
+def _record_stderr_log_fault(subsystem: str, exc: BaseException) -> None:
+    """Wave 20C-1a: Rate-limited, non-recursive stderr fault registry (eliminates silent except:pass)."""
+    now_mono = time.monotonic()
+    with _STDERR_FAULT_LOCK:
+        _STDERR_FAULT_STATE["count"] += 1
+        if (
+            _STDERR_FAULT_STATE["count"] == 1
+            or (now_mono - float(_STDERR_FAULT_STATE["last_monotonic_s"])) >= _STDERR_FAULT_RATE_LIMIT_S
+        ):
+            _STDERR_FAULT_STATE["last_timestamp"] = datetime.now(timezone.utc).isoformat()
+            _STDERR_FAULT_STATE["last_subsystem"] = str(subsystem)
+            _STDERR_FAULT_STATE["last_error"] = f"{type(exc).__name__}: {exc}"
+            _STDERR_FAULT_STATE["last_monotonic_s"] = now_mono
+        else:
+            _STDERR_FAULT_STATE["suppressed"] += 1
+
+
+def get_structured_log_faults() -> dict:
+    """Return a thread-safe snapshot of structured stderr logging faults (Axiom 6 White Box)."""
+    with _STDERR_FAULT_LOCK:
+        return {
+            "count": int(_STDERR_FAULT_STATE["count"]),
+            "suppressed": int(_STDERR_FAULT_STATE["suppressed"]),
+            "last_timestamp": _STDERR_FAULT_STATE["last_timestamp"],
+            "last_subsystem": _STDERR_FAULT_STATE["last_subsystem"],
+            "last_error": _STDERR_FAULT_STATE["last_error"],
+        }
+
+
+def reset_structured_log_faults() -> None:
+    """Reset structured stderr logging fault counters for deterministic test isolation."""
+    with _STDERR_FAULT_LOCK:
+        _STDERR_FAULT_STATE["count"] = 0
+        _STDERR_FAULT_STATE["suppressed"] = 0
+        _STDERR_FAULT_STATE["last_timestamp"] = None
+        _STDERR_FAULT_STATE["last_subsystem"] = None
+        _STDERR_FAULT_STATE["last_error"] = None
+        _STDERR_FAULT_STATE["last_monotonic_s"] = 0.0
+
+
 def emit_structured_log(level: str, subsystem: str, message: str, **kwargs) -> None:
     """Unified, injection-safe JSON-lines logger for governance & cortex (Axioms 6 & 8)."""
     record = {
@@ -145,8 +199,8 @@ def emit_structured_log(level: str, subsystem: str, message: str, **kwargs) -> N
     try:
         sys.stderr.write(line + "\n")
         sys.stderr.flush()
-    except Exception:
-        pass
+    except Exception as write_exc:
+        _record_stderr_log_fault(str(subsystem), write_exc)
 
 
 def read_biophysical_state_safe(mm, max_retries: int = 32):
