@@ -1,0 +1,21 @@
+# /etc/systemd/system/talos-phoenix-wedged@.service
+# Talos-O Wave 20C-1c: Burst-limited, non-destructive Phoenix Protocol v2 P3 drm_dev_wedged_event handler.
+# Triggered asynchronously by 99-talos-substrate.rules via SYSTEMD_WANTS (never inside udev RUN+=).
+[Unit]
+Description=Talos-O Phoenix Protocol v2 P3 DRM Wedged Supervisor (%i)
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+TimeoutStartSec=3s
+RuntimeDirectory=talos-phoenix
+RuntimeDirectoryMode=0750
+LogsDirectory=talos-phoenix
+LogsDirectoryMode=0750
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/log/talos-phoenix /var/lib/talos /run/talos-phoenix
+ExecStart=/usr/local/libexec/talos-phoenix-wedged-hook.sh %i

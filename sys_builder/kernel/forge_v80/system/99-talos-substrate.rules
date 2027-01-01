@@ -7,5 +7,5 @@ SUBSYSTEM=="dma_heap", KERNEL=="*", GROUP="render", MODE="0660"
 # Automatic volatile devcoredump capture for GPU/NPU Error Metabolism
 ACTION=="add", SUBSYSTEM=="devcoredump", RUN+="/usr/local/libexec/talos-devcoredump-capture.sh %k"
 
-# Phoenix Protocol v2 P3: non-destructive drm_dev_wedged_event supervisor hook
-ACTION=="change", SUBSYSTEM=="drm", ENV{WEDGED}=="*", RUN+="/usr/local/libexec/talos-phoenix-wedged-hook.sh %k $env{WEDGED}"
+# Phoenix Protocol v2 P3 (Wave 20C-1c): delegate drm_dev_wedged_event to burst-limited systemd oneshot
+ACTION=="change", SUBSYSTEM=="drm", ENV{WEDGED}=="*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="talos-phoenix-wedged@%k.service"

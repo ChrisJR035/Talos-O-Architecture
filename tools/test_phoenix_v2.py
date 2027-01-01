@@ -262,23 +262,45 @@ def test_t7_cerberus_phoenix_checkpoint_hook_and_debounce(tmp_path: Path, monkey
 def test_t8_phoenix_wedged_udev_hook_dry_run_and_safety(tmp_path: Path) -> None:
     import subprocess
 
-    hook = REPO_ROOT / "sys_builder/kernel/forge_v80/system/talos-phoenix-wedged-hook.sh"
-    rules = REPO_ROOT / "sys_builder/kernel/forge_v80/system/99-talos-substrate.rules"
-    assert hook.is_file() and rules.is_file()
+    sys_dir = REPO_ROOT / "sys_builder/kernel/forge_v80/system"
+    hook = sys_dir / "talos-phoenix-wedged-hook.sh"
+    rules = sys_dir / "99-talos-substrate.rules"
+    unit = sys_dir / "talos-phoenix-wedged@.service"
+    tmpf = sys_dir / "talos-phoenix-tmpfiles.conf"
+    assert hook.is_file() and rules.is_file() and unit.is_file() and tmpf.is_file()
+
+    # Wave 20C-1c: udev delegates asynchronously via SYSTEMD_WANTS (never RUN+=)
     rtxt = rules.read_text(encoding="utf-8")
     assert 'ENV{WEDGED}=="*"' in rtxt
-    assert "/usr/local/libexec/talos-phoenix-wedged-hook.sh" in rtxt
+    assert 'TAG+="systemd"' in rtxt
+    assert 'ENV{SYSTEMD_WANTS}+="talos-phoenix-wedged@%k.service"' in rtxt
+    assert 'RUN+="/usr/local/libexec/talos-phoenix-wedged-hook.sh' not in rtxt
 
-    # Ensure hook never invokes --execute, --tier3, or --tier4
+    utxt = unit.read_text(encoding="utf-8")
+    assert "Type=oneshot" in utxt
+    assert "StartLimitIntervalSec=60" in utxt
+    assert "StartLimitBurst=3" in utxt
+    assert "TimeoutStartSec=3s" in utxt
+    assert "ExecStart=/usr/local/libexec/talos-phoenix-wedged-hook.sh %i" in utxt
+
+    ftxt = tmpf.read_text(encoding="utf-8")
+    assert "d /var/log/talos-phoenix 0750 root root -" in ftxt
+    assert "d /run/talos-phoenix 0750 root root -" in ftxt
+
+    # Ensure hook never invokes live Tier 3/4 reset flags and bans raw shell printf JSON interpolation
     htxt = hook.read_text(encoding="utf-8")
-    for forbidden in ("--execute", "--confirm-live-reset", "--confirm-live-kexec", "--tier3", "--tier4"):
-        assert forbidden not in htxt, f"Forbidden live-reset flag in udev hook: {forbidden}"
+    for forbidden in ("--execute", "--confirm-live-reset", "--confirm-live-kexec", "--tier3", "--tier4", "printf '{"):
+        assert forbidden not in htxt, f"Forbidden token in wedged hook: {forbidden}"
+    assert "flock -n" in htxt
+    assert "O_NOFOLLOW" in htxt
 
-    log_dir = tmp_path / "coredumps"
+    log_dir = tmp_path / "logs"
+    lock_file = tmp_path / "run/wedged.lock"
     state_dir = tmp_path / "phoenix_state"
     env = os.environ.copy()
     env["TALOS_PHOENIX_BIN"] = str(PHOENIX_PATH)
     env["TALOS_WEDGED_LOG_DIR"] = str(log_dir)
+    env["TALOS_WEDGED_LOCK_FILE"] = str(lock_file)
     env["TALOS_PHOENIX_STATE_DIR"] = str(state_dir)
 
     proc = subprocess.run(
@@ -296,5 +318,109 @@ def test_t8_phoenix_wedged_udev_hook_dry_run_and_safety(tmp_path: Path) -> None:
     assert rec["device"] == "card1"
     assert rec["wedged_reason"] == "rebind"
     assert rec["checkpoint_ok"] is True
+    assert isinstance(rec["checkpoint_sha256"], str) and len(rec["checkpoint_sha256"]) == 64
+    assert rec["checkpoint_sha_matched"] is True
+    assert rec["canary_schema_valid"] is True
+    assert isinstance(rec["canary_healthy"], bool)
     assert rec["auto_reset"] is False
+    assert float(rec["wcet_ms"]) < 1500.0
     assert (state_dir / "checkpoint_slot_A.json").is_file()
+
+
+def test_t9_phoenix_wedged_injection_flock_symlink_and_canary_allowlist(tmp_path: Path) -> None:
+    """Wave 20C-1c: prove JSONL injection safety, flock coalescing, O_NOFOLLOW symlink block & strict canary allowlist."""
+    import fcntl
+    import subprocess
+
+    hook = REPO_ROOT / "sys_builder/kernel/forge_v80/system/talos-phoenix-wedged-hook.sh"
+    log_dir = tmp_path / "logs"
+    lock_file = tmp_path / "run/wedged.lock"
+    state_dir = tmp_path / "state"
+    base_env = os.environ.copy()
+    base_env["TALOS_PHOENIX_BIN"] = str(PHOENIX_PATH)
+    base_env["TALOS_WEDGED_LOG_DIR"] = str(log_dir)
+    base_env["TALOS_WEDGED_LOCK_FILE"] = str(lock_file)
+    base_env["TALOS_PHOENIX_STATE_DIR"] = str(state_dir)
+
+    # 1. Hostile quotes, backslashes, newlines, Unicode & cold-reset escalation hint -> single valid JSONL line, auto_reset=False
+    hostile_dev = 'card1"}\n{"forged":true}'
+    hostile_reason = 'cold-reset\\"\t\n\u2603'
+    p_inj = subprocess.run(
+        ["bash", str(hook), hostile_dev, hostile_reason],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    assert p_inj.returncode == 0, p_inj.stderr
+    lines = (log_dir / "phoenix_wedged.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1, f"Hostile newline broke JSONL framing: {lines}"
+    rec = json.loads(lines[0])
+    assert rec["device"] == hostile_dev
+    assert rec["wedged_reason"] == hostile_reason
+    assert rec["auto_reset"] is False
+
+    # 2. Non-blocking flock coalesces overlapping wedged storms without corrupting or double-writing JSONL
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_file, "w", encoding="utf-8") as lfd:
+        fcntl.flock(lfd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            p_busy = subprocess.run(
+                ["bash", str(hook), "card1", "bus-reset"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            assert p_busy.returncode == 0
+        finally:
+            fcntl.flock(lfd.fileno(), fcntl.LOCK_UN)
+    assert len((log_dir / "phoenix_wedged.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+
+    # 3. Symlink log target rejected fail-closed via O_NOFOLLOW (decoy target untouched)
+    sym_dir = tmp_path / "sym_logs"
+    sym_dir.mkdir(parents=True, exist_ok=True)
+    decoy = tmp_path / "decoy_target.txt"
+    decoy.write_text("IMMUTABLE_DECOY\n", encoding="utf-8")
+    (sym_dir / "phoenix_wedged.jsonl").symlink_to(decoy)
+    sym_env = dict(base_env, TALOS_WEDGED_LOG_DIR=str(sym_dir))
+    p_sym = subprocess.run(
+        ["bash", str(hook), "card1", "rebind"],
+        env=sym_env,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    assert p_sym.returncode != 0, "Symlink log write must fail closed via O_NOFOLLOW"
+    assert decoy.read_text(encoding="utf-8") == "IMMUTABLE_DECOY\n"
+
+    # 4. STATUS_RC=0 with poisoned/unhealthy canary schema must NOT set canary_healthy or canary_ok
+    fake_phoenix = tmp_path / "fake_phoenix.py"
+    fake_phoenix.write_text(
+        "import json, sys\n"
+        "if '--checkpoint' in sys.argv:\n"
+        "    print(json.dumps({'ok': True, 'action': 'checkpoint', 'slot': 'A', 'generation': 1, 'sha256': 'a'*64}))\n"
+        "elif '--status' in sys.argv:\n"
+        "    print(json.dumps({'schema': 'talos_phoenix_v2_status', 'tier3_kfd_canary': {'ok': False, 'decision': 'ESCALATE_TIER4'}}))\n",
+        encoding="utf-8",
+    )
+    fake_log_dir = tmp_path / "fake_logs"
+    fake_env = dict(base_env, TALOS_PHOENIX_BIN=str(fake_phoenix), TALOS_WEDGED_LOG_DIR=str(fake_log_dir))
+    p_fake = subprocess.run(
+        ["bash", str(hook), "card1", "bus-reset"],
+        env=fake_env,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    assert p_fake.returncode == 0, p_fake.stderr
+    frec = json.loads((fake_log_dir / "phoenix_wedged.jsonl").read_text(encoding="utf-8").strip())
+    assert frec["canary_schema_valid"] is True
+    assert frec["canary_healthy"] is False
+    assert frec["canary_ok"] is False
+    assert frec["canary_decision"] == "ESCALATE_TIER4"
+    assert frec["auto_reset"] is False
