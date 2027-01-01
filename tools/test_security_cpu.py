@@ -1445,3 +1445,165 @@ def test_g04_durable_shift_nonces_restart_race_and_integrity(tmp_path: Path) -> 
     # Restore writable perms for pytest tmp_path cleanup
     for p in (anch, pin_file, pub_p):
         os.chmod(p, 0o600)
+
+
+def test_g05_audit_journal_hmac_preappend_and_head_anchor(tmp_path: Path) -> None:
+    """Wave 20B-1d (G-05): keyed HMAC-SHA256 AuditJournal, pre-append chain check & external head anchor."""
+    import json as _json
+    import secrets as _secrets
+
+    proj_root = tmp_path / "proj"
+    proj_root.mkdir(mode=0o700)
+    journal_p = proj_root / "AuditJournal.txt"
+
+    sec_dir = tmp_path / "secrets"
+    sec_dir.mkdir(mode=0o700)
+    hmac_key_p = sec_dir / "audit_journal_hmac.key"
+    hmac_key_p.write_bytes(_secrets.token_bytes(32))
+    os.chmod(hmac_key_p, 0o400)
+    head_anchor_p = sec_dir / "audit_journal_head.json"
+
+    clean_env = {
+        "HOME": str(tmp_path),
+        "TALOS_AUDIT_HMAC_KEY_PATH": str(hmac_key_p),
+        "TALOS_AUDIT_JOURNAL_HEAD_PATH": str(head_anchor_p),
+    }
+    with mock.patch.dict(os.environ, clean_env, clear=False):
+        ltn = vn.LogicTensorNetwork(
+            audit_journal_path=journal_p,
+            project_root=proj_root,
+            skip_vocab_load=True,
+            audit_hmac_key_path=hmac_key_p,
+            audit_head_anchor_path=head_anchor_p,
+        )
+
+        # 1. Valid keyed appends build authenticated chain & separated external head anchor (0600)
+        for _ in range(5):
+            e = ltn.append_audit_journal_entry(np.full(12, 0.90, dtype=np.float64), t_die_c=50.0)
+            assert len(e["entry_hash"]) == 64 and len(e["entry_hmac"]) == 64
+        assert head_anchor_p.is_file()
+        assert (os.stat(head_anchor_p).st_mode & 0o777) == 0o600
+        ok, info = ltn.verify_audit_journal_consensus(window=5)
+        assert ok is True, f"Expected authenticated consensus PASS, got {info}"
+
+        # Snapshot valid 5-entry journal for rollback replay test
+        snap_5 = journal_p.read_bytes()
+
+        # Append 2 more entries (total 7, head seq=6)
+        for _ in range(2):
+            ltn.append_audit_journal_entry(np.full(12, 0.90, dtype=np.float64), t_die_c=50.0)
+        ok, _ = ltn.verify_audit_journal_consensus(window=5)
+        assert ok is True
+        snap_7 = journal_p.read_bytes()
+
+        # 2. Rollback replay attack (restore older 5-entry file with valid HMACs) -> blocked by head anchor
+        journal_p.write_bytes(snap_5)
+        ok_rb, info_rb = ltn.verify_audit_journal_consensus(window=5)
+        assert ok_rb is False and info_rb["reason"] == "audit_journal_head_anchor_mismatch"
+        with pytest.raises(RuntimeError, match="head mismatch"):
+            ltn.append_audit_journal_entry(np.full(12, 0.90, dtype=np.float64), t_die_c=50.0)
+
+        # 3. Full truncation / wipe while external head anchor exists -> blocked on BOTH verify and append
+        journal_p.write_text("", encoding="utf-8")
+        ok_tr, info_tr = ltn.verify_audit_journal_consensus(window=5)
+        assert ok_tr is False and info_tr["reason"] == "audit_journal_truncation_detected"
+        with pytest.raises(RuntimeError, match="truncation"):
+            ltn.append_audit_journal_entry(np.full(12, 0.90, dtype=np.float64), t_die_c=50.0)
+
+        # 4. Pre-append full-chain check: tamper with entry 0 while leaving tail entry 6 intact
+        journal_p.write_bytes(snap_7)
+        lines = journal_p.read_text(encoding="utf-8").splitlines()
+        rec0 = _json.loads(lines[0])
+        rec0["t_die_c"] = 41.234
+        lines[0] = _json.dumps(rec0, sort_keys=True, separators=(",", ":"))
+        journal_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ok_t0, info_t0 = ltn.verify_audit_journal_consensus(window=5)
+        assert ok_t0 is False and info_t0["reason"] == "audit_journal_hash_mismatch" and info_t0["seq"] == 0
+        with pytest.raises(RuntimeError, match="Pre-append AuditJournal chain verification failed"):
+            ltn.append_audit_journal_entry(np.full(12, 0.90, dtype=np.float64), t_die_c=50.0)
+        assert len(journal_p.read_text(encoding="utf-8").splitlines()) == 7
+
+        # 5. Unkeyed forgery attack (valid SHA-256 chain from seq 0, missing or forged entry_hmac)
+        forged_body = {
+            "schema_version": vn.VIRTUE_SCHEMA_VERSION,
+            "seq": 0,
+            "prev_hash": "GENESIS",
+            "timestamp": "2026-12-31T00:00:00+00:00",
+            "anchor_status": "cryptographically_verified",
+            "t_die_c": 45.0,
+            "virtue_scores": [0.95] * 12,
+            "min_virtue": 0.95,
+            "scar_status": "NONE",
+            "scar_id": None,
+            "post_scar_delta_v": 0.0,
+        }
+        forged_hash = vn.LogicTensorNetwork._hash_journal_body(forged_body)
+        forged_no_hmac = dict(forged_body, entry_hash=forged_hash)
+        journal_p.write_text(_json.dumps(forged_no_hmac, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+        ok_nh, info_nh = ltn.verify_audit_journal_consensus(window=1)
+        assert ok_nh is False and info_nh["reason"] == "audit_journal_missing_hmac"
+
+        forged_bad_hmac = dict(forged_body, entry_hash=forged_hash, entry_hmac="a" * 64)
+        journal_p.write_text(_json.dumps(forged_bad_hmac, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+        ok_bh, info_bh = ltn.verify_audit_journal_consensus(window=1)
+        assert ok_bh is False and info_bh["reason"] == "audit_journal_hmac_mismatch"
+
+        # Restore valid 7-entry journal for remaining key/anchor checks
+        journal_p.write_bytes(snap_7)
+        assert ltn.verify_audit_journal_consensus(window=5)[0] is True
+
+        # 6. Wrong / rotated HMAC key fails closed
+        other_key_p = sec_dir / "other_hmac.key"
+        other_key_p.write_bytes(_secrets.token_bytes(32))
+        os.chmod(other_key_p, 0o400)
+        ltn_other = vn.LogicTensorNetwork(
+            audit_journal_path=journal_p,
+            project_root=proj_root,
+            skip_vocab_load=True,
+            audit_hmac_key_path=other_key_p,
+            audit_head_anchor_path=head_anchor_p,
+        )
+        ok_ok, info_ok = ltn_other.verify_audit_journal_consensus(window=5)
+        assert ok_ok is False and info_ok["reason"] == "audit_journal_hmac_mismatch"
+
+        # 7. Deleted external head anchor fails closed
+        head_backup = head_anchor_p.read_bytes()
+        head_anchor_p.unlink()
+        ok_mh, info_mh = ltn.verify_audit_journal_consensus(window=5)
+        assert ok_mh is False and info_mh["reason"] == "audit_journal_head_anchor_missing"
+        head_anchor_p.write_bytes(head_backup)
+        os.chmod(head_anchor_p, 0o600)
+
+        # 8. Co-located key, group-readable key, symlinked key & short key fail closed
+        coloc_key = proj_root / "coloc_hmac.key"
+        coloc_key.write_bytes(_secrets.token_bytes(32))
+        os.chmod(coloc_key, 0o400)
+        ltn_coloc = vn.LogicTensorNetwork(
+            audit_journal_path=journal_p,
+            project_root=proj_root,
+            skip_vocab_load=True,
+            audit_hmac_key_path=coloc_key,
+            audit_head_anchor_path=head_anchor_p,
+        )
+        ok_co, info_co = ltn_coloc.verify_audit_journal_consensus(window=5)
+        assert ok_co is False and info_co["reason"] == "audit_journal_hmac_key_error"
+
+        sym_key = sec_dir / "sym_hmac.key"
+        sym_key.symlink_to(hmac_key_p)
+        ltn_sym = vn.LogicTensorNetwork(
+            audit_journal_path=journal_p,
+            project_root=proj_root,
+            skip_vocab_load=True,
+            audit_hmac_key_path=sym_key,
+            audit_head_anchor_path=head_anchor_p,
+        )
+        ok_sy, info_sy = ltn_sym.verify_audit_journal_consensus(window=5)
+        assert ok_sy is False and info_sy["reason"] == "audit_journal_hmac_key_error"
+
+        os.chmod(hmac_key_p, 0o640)
+        ok_perm, info_perm = ltn.verify_audit_journal_consensus(window=5)
+        assert ok_perm is False and info_perm["reason"] == "audit_journal_hmac_key_error"
+        os.chmod(hmac_key_p, 0o400)
+
+    for p in (hmac_key_p, other_key_p, coloc_key):
+        os.chmod(p, 0o600)

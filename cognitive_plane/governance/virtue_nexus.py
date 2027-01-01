@@ -10,6 +10,7 @@ import hashlib
 import re
 import io
 import hmac
+import secrets
 import time
 import stat
 import subprocess
@@ -483,6 +484,8 @@ class LogicTensorNetwork:
         auto_journal_enabled=None,
         skip_vocab_load=False,
         shift_nonce_ledger_path=None,
+        audit_hmac_key_path=None,
+        audit_head_anchor_path=None,
     ):
         if virtue_dim != 12:
             raise ValueError(f"Canonical VIRTUE_MAP requires virtue_dim == 12, got {virtue_dim}")
@@ -504,6 +507,12 @@ class LogicTensorNetwork:
             Path(audit_journal_path)
             if audit_journal_path is not None
             else (self.project_root / "AuditJournal.txt")
+        )
+        self._explicit_audit_hmac_key_path = (
+            Path(audit_hmac_key_path) if audit_hmac_key_path is not None else None
+        )
+        self._explicit_audit_head_anchor_path = (
+            Path(audit_head_anchor_path) if audit_head_anchor_path is not None else None
         )
         self._anchor_path = (
             Path(anchor_path)
@@ -929,126 +938,288 @@ class LogicTensorNetwork:
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-    def append_audit_journal_entry(
-        self,
-        virtue_scores,
-        t_die_c: float,
-        scar_status: str = "NONE",
-        post_scar_delta_v: float = 0.0,
-        scar_id=None,
-        journal_path=None,
-    ) -> dict:
-        """
-        Append one tamper-evident SHA-256 hash-chained JSONL entry under cross-process
-        fcntl.flock(LOCK_EX), enforcing strict [0.0, 1.0] bounds on all 12 virtue scores.
-        """
-        path = Path(journal_path) if journal_path is not None else self.audit_journal_path
-        scores = np.asarray(virtue_scores, dtype=np.float64)
-        if scores.shape != (self.dim,) or not np.all(np.isfinite(scores)):
-            raise ValueError("virtue_scores must be finite 12D vector")
-        if np.any(scores < 0.0) or np.any(scores > 1.0):
-            raise ValueError("virtue_scores must lie strictly within [0.0, 1.0]")
-        if not math.isfinite(t_die_c) or not math.isfinite(post_scar_delta_v):
-            raise ValueError("t_die_c and post_scar_delta_v must be finite")
+    @staticmethod
+    def _compute_journal_hmac(hmac_key: bytes, body: dict, entry_hash: str) -> str:
+        """Wave 20B-1d (G-05): domain-separated keyed HMAC-SHA256 over canonical entry body + hash."""
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        mac_input = b"TALOS_AUDIT_JOURNAL_V2:" + canonical + b":" + entry_hash.encode("ascii")
+        return hmac.new(hmac_key, mac_input, hashlib.sha256).hexdigest()
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock:
-            fd = os.open(
-                str(path),
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
+    @staticmethod
+    def _audit_allowed_uids() -> set:
+        uids = {os.getuid()}
+        if os.geteuid() == 0:
+            raw_sudo = os.environ.get("SUDO_UID", "").strip()
+            if raw_sudo.isdigit():
+                uids.add(int(raw_sudo))
+        return uids
+
+    def _resolve_audit_hmac_key_path(self) -> tuple:
+        """Returns (key_path, is_explicit)."""
+        if self._explicit_audit_hmac_key_path is not None:
+            return self._explicit_audit_hmac_key_path, True
+        env_key = os.environ.get("TALOS_AUDIT_HMAC_KEY_PATH", "").strip()
+        if env_key:
+            return Path(env_key), True
+        return Path.home() / ".talos" / "secrets" / "audit_journal_hmac.key", False
+
+    def _resolve_audit_head_anchor_path(self, head_anchor_path=None) -> Path:
+        if head_anchor_path is not None:
+            return Path(head_anchor_path)
+        if self._explicit_audit_head_anchor_path is not None:
+            return self._explicit_audit_head_anchor_path
+        env_head = os.environ.get("TALOS_AUDIT_JOURNAL_HEAD_PATH", "").strip()
+        if env_head:
+            return Path(env_head)
+        return Path.home() / ".talos" / "secrets" / "audit_journal_head.json"
+
+    @classmethod
+    def _open_separated_secret_dir(
+        cls,
+        target_path: Path,
+        journal_path: Path,
+        *,
+        label: str,
+        create_if_missing: bool,
+    ) -> int:
+        """Open trust-root parent dir via O_DIRECTORY|O_NOFOLLOW and verify separation from journal dir."""
+        try:
+            secret_parent = target_path.parent.resolve()
+            journal_parent = journal_path.parent.resolve()
+        except OSError as exc:
+            raise RuntimeError(f"Failed to resolve {label} directory: {exc}") from exc
+        if secret_parent == journal_parent:
+            raise RuntimeError(
+                f"{label} must reside in an independent trust root separate from AuditJournal directory."
+            )
+        parent = target_path.parent
+        parent_str = str(parent) if str(parent) else "."
+        if create_if_missing and not parent.exists() and not parent.is_symlink():
+            parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            dir_fd = os.open(parent_str, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(f"Symlink attack blocked on {label} directory ({parent_str}): ELOOP") from exc
+            raise
+        try:
+            dir_st = os.fstat(dir_fd)
+            if dir_st.st_uid not in cls._audit_allowed_uids():
+                raise RuntimeError(f"{label} directory owner mismatch (uid={dir_st.st_uid}): {parent_str}")
+            if dir_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise RuntimeError(f"{label} directory is group/world writable: {parent_str}")
+            return dir_fd
+        except Exception:
+            os.close(dir_fd)
+            raise
+
+    def _load_audit_hmac_key(self, journal_path: Path, *, allow_create_default: bool = False) -> bytes:
+        """
+        Load dedicated >=32-byte AuditJournal HMAC secret from independent trust root via dir_fd+O_NOFOLLOW.
+        Fails closed on symlinks, co-located paths, unsafe perms (0o022), wrong UID, or short keys.
+        Only auto-provisions a fresh 0o600 32-byte key on Genesis append when using the default path.
+        """
+        key_path, is_explicit = self._resolve_audit_hmac_key_path()
+        can_create = bool(allow_create_default and not is_explicit)
+        allowed_uids = self._audit_allowed_uids()
+        dir_fd = -1
+        key_fd = -1
+        try:
+            dir_fd = self._open_separated_secret_dir(
+                key_path,
+                journal_path,
+                label="AuditJournal HMAC key",
+                create_if_missing=can_create,
             )
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise RuntimeError("AuditJournal target is not a regular file.")
-
-                with os.fdopen(os.dup(fd), "r+", encoding="utf-8") as f:
-                    f.seek(0)
-                    lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
-                    if lines:
-                        last = json.loads(lines[-1])
-                        seq = int(last["seq"]) + 1
-                        prev_hash = str(last["entry_hash"])
-                    else:
-                        seq = 0
-                        prev_hash = "GENESIS"
-
-                    body = {
-                        "schema_version": VIRTUE_SCHEMA_VERSION,
-                        "seq": seq,
-                        "prev_hash": prev_hash,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                        "anchor_status": self.health_state.get("projector_anchor", "unprovisioned"),
-                        "t_die_c": round(float(t_die_c), 3),
-                        "virtue_scores": [round(float(x), 6) for x in scores.tolist()],
-                        "min_virtue": round(float(np.min(scores)), 6),
-                        "scar_status": str(scar_status),
-                        "scar_id": None if scar_id is None else str(scar_id),
-                        "post_scar_delta_v": round(float(post_scar_delta_v), 6),
-                    }
-                    entry = dict(body)
-                    entry["entry_hash"] = self._hash_journal_body(body)
-
-                    f.seek(0, os.SEEK_END)
-                    f.write(json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-                return entry
-            finally:
+                key_fd = os.open(key_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            except FileNotFoundError:
+                if not can_create:
+                    raise
+                new_key = secrets.token_bytes(32)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
+                    create_fd = os.open(
+                        key_path.name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        0o600,
+                        dir_fd=dir_fd,
+                    )
+                    try:
+                        os.write(create_fd, new_key)
+                        os.fsync(create_fd)
+                    finally:
+                        os.close(create_fd)
+                    os.fsync(dir_fd)
+                except FileExistsError:
+                    emit_log(
+                        "INFO",
+                        "PHRONESIS",
+                        "Concurrent AuditJournal HMAC key initialization detected; opening existing key.",
+                    )
+                key_fd = os.open(key_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RuntimeError(f"Symlink attack blocked on AuditJournal HMAC key ({key_path}): ELOOP") from exc
+                raise
 
-    def verify_audit_journal_consensus(
-        self,
-        journal_path=None,
-        window: int = AUDIT_WINDOW_DEFAULT,
-    ) -> tuple:
-        """
-        Gate 3 Historical Virtue Check (axiomatic_shift_protocol.md):
-        1. Unbroken SHA-256 hash chain from Genesis entry 0 through head N (under LOCK_SH).
-        2. Every virtue score strictly finite and in [0.0, 1.0].
-        3. Zero open Tier-0 (thermal >= 90C, dmem OOM) or Tier-1 security scars.
-        4. Positive post-scar recovery (post_scar_delta_v > 0) for resolved scars in trailing W window.
-        5. Q_0.10(min_i v_i) >= 0.72 across trailing W verified episodes.
-        """
-        path = Path(journal_path) if journal_path is not None else self.audit_journal_path
-        fd = None
-        try:
-            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            fcntl.flock(fd, fcntl.LOCK_SH)
-            st = os.fstat(fd)
+            st = os.fstat(key_fd)
             if not stat.S_ISREG(st.st_mode):
-                return False, {"reason": "audit_journal_not_regular_file"}
-            with os.fdopen(os.dup(fd), "r", encoding="utf-8") as f:
-                raw_lines = [ln.strip() for ln in f if ln.strip()]
-        except FileNotFoundError:
-            return False, {"reason": "audit_journal_missing"}
-        except Exception as exc:
-            return False, {"reason": "audit_journal_read_error", "error": str(exc)}
+                raise RuntimeError(f"AuditJournal HMAC key is not a regular file: {key_path}")
+            if st.st_uid not in allowed_uids:
+                raise RuntimeError(f"AuditJournal HMAC key owner mismatch (uid={st.st_uid}): {key_path}")
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH | stat.S_IRGRP | stat.S_IROTH):
+                raise RuntimeError(f"AuditJournal HMAC key has unsafe group/world permissions: {key_path}")
+            if st.st_size < 32 or st.st_size > 4096:
+                raise RuntimeError(f"AuditJournal HMAC key size out of bounds ({st.st_size} B; expected 32..4096 B)")
+
+            with os.fdopen(key_fd, "rb") as kf:
+                key_fd = -1
+                raw_key = kf.read(4097)
+            if len(raw_key) < 32 or len(raw_key) > 4096:
+                raise RuntimeError("AuditJournal HMAC key length out of bounds (expected 32..4096 bytes).")
+            return raw_key
         finally:
-            if fd is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
+            if key_fd >= 0:
+                os.close(key_fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
-        if not raw_lines:
-            return False, {"reason": "audit_journal_empty"}
+    def _read_external_head_anchor(self, journal_path: Path, head_anchor_path=None):
+        """Read external AuditJournal head-hash anchor via dir_fd+O_NOFOLLOW; returns dict or None if absent."""
+        head_path = self._resolve_audit_head_anchor_path(head_anchor_path)
+        allowed_uids = self._audit_allowed_uids()
+        dir_fd = -1
+        head_fd = -1
+        try:
+            dir_fd = self._open_separated_secret_dir(
+                head_path,
+                journal_path,
+                label="AuditJournal head anchor",
+                create_if_missing=False,
+            )
+            try:
+                head_fd = os.open(head_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RuntimeError(f"Symlink attack blocked on AuditJournal head anchor ({head_path}): ELOOP") from exc
+                raise
+            st = os.fstat(head_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"AuditJournal head anchor is not a regular file: {head_path}")
+            if st.st_uid not in allowed_uids:
+                raise RuntimeError(f"AuditJournal head anchor owner mismatch (uid={st.st_uid}): {head_path}")
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise RuntimeError(f"AuditJournal head anchor is group/world writable: {head_path}")
+            with os.fdopen(head_fd, "r", encoding="utf-8") as hf:
+                head_fd = -1
+                data = json.loads(hf.read(4096))
+            if not isinstance(data, dict):
+                raise RuntimeError("Malformed AuditJournal head anchor (expected JSON object).")
+            seq = data.get("seq")
+            eh = data.get("entry_hash")
+            em = data.get("entry_hmac")
+            if (
+                not isinstance(seq, int)
+                or seq < 0
+                or not isinstance(eh, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", eh)
+                or not isinstance(em, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", em)
+            ):
+                raise RuntimeError("Malformed fields in AuditJournal head anchor.")
+            return data
+        except FileNotFoundError:
+            return None
+        finally:
+            if head_fd >= 0:
+                os.close(head_fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
+    def _write_external_head_anchor(self, journal_path: Path, entry: dict, head_anchor_path=None) -> None:
+        """Atomically persist external AuditJournal head anchor (temp+O_EXCL+fsync+replace+dir fsync)."""
+        head_path = self._resolve_audit_head_anchor_path(head_anchor_path)
+        dir_fd = -1
+        tmp_fd = -1
+        tmp_created = False
+        replaced = False
+        tmp_name = f".{head_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+        try:
+            dir_fd = self._open_separated_secret_dir(
+                head_path,
+                journal_path,
+                label="AuditJournal head anchor",
+                create_if_missing=True,
+            )
+            payload = (
+                json.dumps(
+                    {
+                        "schema_version": VIRTUE_SCHEMA_VERSION,
+                        "seq": int(entry["seq"]),
+                        "entry_hash": str(entry["entry_hash"]),
+                        "entry_hmac": str(entry["entry_hmac"]),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                + "\n"
+            ).encode("utf-8")
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+                dir_fd=dir_fd,
+            )
+            tmp_created = True
+            total = 0
+            while total < len(payload):
+                w = os.write(tmp_fd, payload[total:])
+                if w <= 0:
+                    raise OSError("Short write persisting AuditJournal head anchor")
+                total += w
+            os.fsync(tmp_fd)
+            os.close(tmp_fd)
+            tmp_fd = -1
+            os.replace(tmp_name, head_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            replaced = True
+            os.fsync(dir_fd)
+        finally:
+            if tmp_fd >= 0:
+                os.close(tmp_fd)
+            if dir_fd >= 0:
+                if tmp_created and not replaced:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError as exc:
+                        emit_log(
+                            "WARNING",
+                            "PHRONESIS",
+                            "Failed removing stale temporary AuditJournal head anchor",
+                            error=str(exc),
+                        )
+                os.close(dir_fd)
+
+    def _verify_journal_records(self, raw_lines: list, hmac_key: bytes) -> tuple:
+        """
+        Canonical full-chain verifier (seq 0..N-1) shared by append_audit_journal_entry()
+        and verify_audit_journal_consensus() (Wave 20B-1d G-05).
+        """
         entries = []
         expected_prev = "GENESIS"
         open_scars = set()
         anon_open_count = 0
+        last_seq = -1
+        last_hash = "GENESIS"
+        last_hmac = ""
 
         for idx, line in enumerate(raw_lines):
             try:
                 rec = json.loads(line)
             except Exception as exc:
                 return False, {"reason": "audit_journal_corrupt_json", "seq": idx, "error": str(exc)}
+            if not isinstance(rec, dict):
+                return False, {"reason": "audit_journal_corrupt_json", "seq": idx}
 
             if int(rec.get("seq", -1)) != idx:
                 return False, {"reason": "audit_journal_seq_gap", "expected": idx, "got": rec.get("seq")}
@@ -1056,10 +1227,20 @@ class LogicTensorNetwork:
                 return False, {"reason": "audit_journal_chain_broken", "seq": idx}
 
             claimed_hash = rec.get("entry_hash")
-            body = {k: v for k, v in rec.items() if k != "entry_hash"}
-            computed_hash = self._hash_journal_body(body)
-            if not isinstance(claimed_hash, str) or claimed_hash != computed_hash:
+            claimed_hmac = rec.get("entry_hmac")
+            if not isinstance(claimed_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", claimed_hash):
                 return False, {"reason": "audit_journal_hash_mismatch", "seq": idx}
+            if not isinstance(claimed_hmac, str) or not re.fullmatch(r"[0-9a-f]{64}", claimed_hmac):
+                return False, {"reason": "audit_journal_missing_hmac", "seq": idx}
+
+            body = {k: v for k, v in rec.items() if k not in ("entry_hash", "entry_hmac")}
+            computed_hash = self._hash_journal_body(body)
+            if not hmac.compare_digest(claimed_hash, computed_hash):
+                return False, {"reason": "audit_journal_hash_mismatch", "seq": idx}
+
+            computed_hmac = self._compute_journal_hmac(hmac_key, body, computed_hash)
+            if not hmac.compare_digest(claimed_hmac, computed_hmac):
+                return False, {"reason": "audit_journal_hmac_mismatch", "seq": idx}
 
             vs = rec.get("virtue_scores")
             if not isinstance(vs, list) or len(vs) != self.dim:
@@ -1069,6 +1250,9 @@ class LogicTensorNetwork:
                 return False, {"reason": "virtue_scores_out_of_range", "seq": idx}
 
             expected_prev = claimed_hash
+            last_seq = idx
+            last_hash = claimed_hash
+            last_hmac = claimed_hmac
             status = str(rec.get("scar_status", "NONE")).upper()
             sid = rec.get("scar_id")
             if status in {"OPEN_TIER0", "OPEN_TIER1"}:
@@ -1083,6 +1267,261 @@ class LogicTensorNetwork:
                     anon_open_count -= 1
 
             entries.append((rec, float(np.min(vs_arr))))
+
+        return True, {
+            "entries": entries,
+            "open_scars": open_scars,
+            "anon_open_count": anon_open_count,
+            "last_seq": last_seq,
+            "last_hash": last_hash,
+            "last_hmac": last_hmac,
+        }
+
+    def append_audit_journal_entry(
+        self,
+        virtue_scores,
+        t_die_c: float,
+        scar_status: str = "NONE",
+        post_scar_delta_v: float = 0.0,
+        scar_id=None,
+        journal_path=None,
+        head_anchor_path=None,
+    ) -> dict:
+        """
+        Append one keyed HMAC-SHA256 authenticated, hash-chained JSONL entry under cross-process
+        fcntl.flock(LOCK_EX) (Wave 20B-1d G-05):
+        - Verifies full existing chain (0..N-1), HMACs, and external head anchor BEFORE appending.
+        - Enforces strict [0.0, 1.0] finite bounds on all 12 virtue scores.
+        - fsyncs journal entry and atomically updates the separated external head-hash anchor.
+        """
+        path = Path(journal_path) if journal_path is not None else self.audit_journal_path
+        scores = np.asarray(virtue_scores, dtype=np.float64)
+        if scores.shape != (self.dim,) or not np.all(np.isfinite(scores)):
+            raise ValueError("virtue_scores must be finite 12D vector")
+        if np.any(scores < 0.0) or np.any(scores > 1.0):
+            raise ValueError("virtue_scores must lie strictly within [0.0, 1.0]")
+        if not math.isfinite(t_die_c) or not math.isfinite(post_scar_delta_v):
+            raise ValueError("t_die_c and post_scar_delta_v must be finite")
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        allowed_uids = self._audit_allowed_uids()
+        with self.lock:
+            dir_fd = -1
+            fd = -1
+            locked = False
+            try:
+                dir_fd = os.open(
+                    str(path.parent),
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                )
+                fd = os.open(
+                    path.name,
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError("AuditJournal target is not a regular file.")
+                if st.st_uid not in allowed_uids:
+                    raise RuntimeError(f"AuditJournal owner mismatch (uid={st.st_uid}).")
+                if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                    raise RuntimeError("AuditJournal is group/world writable.")
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                chunks = []
+                while True:
+                    blk = os.read(fd, 65536)
+                    if not blk:
+                        break
+                    chunks.append(blk)
+                raw_text = b"".join(chunks).decode("utf-8", errors="strict")
+                lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+
+                head_anchor = self._read_external_head_anchor(path, head_anchor_path=head_anchor_path)
+                hmac_key = self._load_audit_hmac_key(
+                    path,
+                    allow_create_default=(len(lines) == 0 and head_anchor is None),
+                )
+
+                if not lines:
+                    if head_anchor is not None:
+                        raise RuntimeError(
+                            "AuditJournal truncation/reset detected: journal empty while external head anchor exists."
+                        )
+                    seq = 0
+                    prev_hash = "GENESIS"
+                else:
+                    chain_ok, chain_info = self._verify_journal_records(lines, hmac_key)
+                    if not chain_ok:
+                        raise RuntimeError(
+                            f"Pre-append AuditJournal chain verification failed: {chain_info.get('reason')} ({chain_info})"
+                        )
+                    if head_anchor is None:
+                        raise RuntimeError(
+                            "Pre-append AuditJournal external head anchor missing for non-empty journal."
+                        )
+                    if (
+                        head_anchor["seq"] != chain_info["last_seq"]
+                        or not hmac.compare_digest(head_anchor["entry_hash"], chain_info["last_hash"])
+                        or not hmac.compare_digest(head_anchor["entry_hmac"], chain_info["last_hmac"])
+                    ):
+                        raise RuntimeError(
+                            "Pre-append AuditJournal head mismatch against external head anchor (possible rollback/tamper)."
+                        )
+                    seq = chain_info["last_seq"] + 1
+                    prev_hash = chain_info["last_hash"]
+
+                body = {
+                    "schema_version": VIRTUE_SCHEMA_VERSION,
+                    "seq": seq,
+                    "prev_hash": prev_hash,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "anchor_status": self.health_state.get("projector_anchor", "unprovisioned"),
+                    "t_die_c": round(float(t_die_c), 3),
+                    "virtue_scores": [round(float(x), 6) for x in scores.tolist()],
+                    "min_virtue": round(float(np.min(scores)), 6),
+                    "scar_status": str(scar_status),
+                    "scar_id": None if scar_id is None else str(scar_id),
+                    "post_scar_delta_v": round(float(post_scar_delta_v), 6),
+                }
+                entry = dict(body)
+                entry_hash = self._hash_journal_body(body)
+                entry["entry_hash"] = entry_hash
+                entry["entry_hmac"] = self._compute_journal_hmac(hmac_key, body, entry_hash)
+
+                payload = (json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+                os.lseek(fd, 0, os.SEEK_END)
+                total_w = 0
+                while total_w < len(payload):
+                    w = os.write(fd, payload[total_w:])
+                    if w <= 0:
+                        raise OSError("Short write appending AuditJournal entry")
+                    total_w += w
+                os.fsync(fd)
+                self._write_external_head_anchor(path, entry, head_anchor_path=head_anchor_path)
+                return entry
+            finally:
+                if locked and fd >= 0:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                if fd >= 0:
+                    os.close(fd)
+                if dir_fd >= 0:
+                    os.close(dir_fd)
+
+    def verify_audit_journal_consensus(
+        self,
+        journal_path=None,
+        window: int = AUDIT_WINDOW_DEFAULT,
+        head_anchor_path=None,
+    ) -> tuple:
+        """
+        Gate 3 Historical Virtue Check (Wave 20B-1d G-05):
+        1. Unbroken SHA-256 + keyed HMAC-SHA256 chain from Genesis entry 0 through head N (under LOCK_SH).
+        2. Exact match against separated external head-hash anchor (blocks truncation & rollback).
+        3. Every virtue score strictly finite and in [0.0, 1.0].
+        4. Zero open Tier-0 (thermal >= 90C, dmem OOM) or Tier-1 security scars.
+        5. Positive post-scar recovery (post_scar_delta_v > 0) for resolved scars in trailing W window.
+        6. Q_0.10(min_i v_i) >= 0.72 across trailing W verified episodes.
+        """
+        path = Path(journal_path) if journal_path is not None else self.audit_journal_path
+        allowed_uids = self._audit_allowed_uids()
+        dir_fd = -1
+        fd = -1
+        locked = False
+        journal_missing = False
+        raw_lines = []
+        head_anchor = None
+        head_anchor_loaded = False
+        head_anchor_err = None
+        try:
+            dir_fd = os.open(
+                str(path.parent),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            )
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            locked = True
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False, {"reason": "audit_journal_not_regular_file"}
+            if st.st_uid not in allowed_uids:
+                return False, {"reason": "audit_journal_owner_mismatch", "uid": st.st_uid}
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return False, {"reason": "audit_journal_unsafe_permissions"}
+            chunks = []
+            while True:
+                blk = os.read(fd, 65536)
+                if not blk:
+                    break
+                chunks.append(blk)
+            raw_text = b"".join(chunks).decode("utf-8", errors="strict")
+            raw_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            try:
+                head_anchor = self._read_external_head_anchor(path, head_anchor_path=head_anchor_path)
+                head_anchor_loaded = True
+            except Exception as exc:
+                head_anchor_err = exc
+        except FileNotFoundError:
+            journal_missing = True
+        except Exception as exc:
+            return False, {"reason": "audit_journal_read_error", "error": str(exc)}
+        finally:
+            if locked and fd >= 0:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            if fd >= 0:
+                os.close(fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
+
+        if head_anchor_err is not None:
+            return False, {"reason": "audit_journal_head_anchor_error", "error": str(head_anchor_err)}
+        if not head_anchor_loaded:
+            try:
+                head_anchor = self._read_external_head_anchor(path, head_anchor_path=head_anchor_path)
+            except Exception as exc:
+                return False, {"reason": "audit_journal_head_anchor_error", "error": str(exc)}
+
+        if journal_missing:
+            if head_anchor is not None:
+                return False, {"reason": "audit_journal_truncation_detected"}
+            return False, {"reason": "audit_journal_missing"}
+
+        if not raw_lines:
+            if head_anchor is not None:
+                return False, {"reason": "audit_journal_truncation_detected"}
+            return False, {"reason": "audit_journal_empty"}
+
+        if head_anchor is None:
+            return False, {"reason": "audit_journal_head_anchor_missing"}
+
+        try:
+            hmac_key = self._load_audit_hmac_key(path, allow_create_default=False)
+        except FileNotFoundError:
+            return False, {"reason": "audit_journal_hmac_key_missing"}
+        except Exception as exc:
+            return False, {"reason": "audit_journal_hmac_key_error", "error": str(exc)}
+
+        chain_ok, chain_info = self._verify_journal_records(raw_lines, hmac_key)
+        if not chain_ok:
+            return False, chain_info
+
+        if (
+            head_anchor["seq"] != chain_info["last_seq"]
+            or not hmac.compare_digest(head_anchor["entry_hash"], chain_info["last_hash"])
+            or not hmac.compare_digest(head_anchor["entry_hmac"], chain_info["last_hmac"])
+        ):
+            return False, {
+                "reason": "audit_journal_head_anchor_mismatch",
+                "anchor_seq": head_anchor["seq"],
+                "journal_seq": chain_info["last_seq"],
+            }
+
+        entries = chain_info["entries"]
+        open_scars = chain_info["open_scars"]
+        anon_open_count = chain_info["anon_open_count"]
 
         if open_scars or anon_open_count > 0:
             return False, {
@@ -1117,7 +1556,8 @@ class LogicTensorNetwork:
             "entries_verified": len(entries),
             "window_checked": len(tail),
             "q10_min_virtue": round(q10, 4),
-            "head_hash": expected_prev,
+            "head_hash": chain_info["last_hash"],
+            "head_hmac": chain_info["last_hmac"],
         }
 
     # =========================================================================
