@@ -7,6 +7,9 @@ import errno
 import fcntl
 import json
 import hashlib
+import re
+import io
+import hmac
 import time
 import stat
 import subprocess
@@ -927,8 +930,92 @@ class LogicTensorNetwork:
                 calibration_source=self.interoceptive_calibration_source,
             )
 
+    @staticmethod
+    def _resolve_independent_anchor_pin(anchor_path: Path, allowed_uids: set) -> tuple:
+        """
+        Wave 20B-1a (G-02): Resolve expected Genesis anchor SHA-256 from an independently
+        protected trust root (env TALOS_GENESIS_ANCHOR_SHA256 or separated trust-root file
+        TALOS_GENESIS_ANCHOR_PIN_PATH / ~/.talos/secrets/genesis_anchor.sha256).
+        Returns (expected_sha256_hex_or_None, source_label_or_None).
+        Fails closed (RuntimeError) on malformed digests, co-located pins, symlinks, or unsafe perms.
+        """
+        env_sha = os.environ.get("TALOS_GENESIS_ANCHOR_SHA256", "").strip().lower()
+        if env_sha:
+            if not re.fullmatch(r"[0-9a-f]{64}", env_sha):
+                raise RuntimeError("Malformed TALOS_GENESIS_ANCHOR_SHA256 (expected 64 lowercase hex chars).")
+            return env_sha, "env:TALOS_GENESIS_ANCHOR_SHA256"
+
+        env_pin_path = os.environ.get("TALOS_GENESIS_ANCHOR_PIN_PATH", "").strip()
+        explicit_pin = bool(env_pin_path)
+        pin_path = Path(env_pin_path) if explicit_pin else (Path.home() / ".talos" / "secrets" / "genesis_anchor.sha256")
+
+        # Trust-root separation: pin file must not reside in the same directory as the anchor itself
+        try:
+            pin_parent_resolved = pin_path.parent.resolve()
+            anchor_parent_resolved = anchor_path.parent.resolve()
+        except OSError as exc:
+            raise RuntimeError(f"Failed to resolve Genesis anchor pin parent directory: {exc}") from exc
+
+        if pin_parent_resolved == anchor_parent_resolved:
+            raise RuntimeError(
+                "Genesis anchor pin must reside in an independent trust root separate from the anchor directory."
+            )
+
+        dir_fd = None
+        pin_fd = None
+        try:
+            dir_fd = os.open(str(pin_path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            dir_st = os.fstat(dir_fd)
+            if dir_st.st_uid not in allowed_uids:
+                raise RuntimeError("Genesis anchor pin directory owner mismatch.")
+            if dir_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise RuntimeError("Genesis anchor pin directory is group/world writable.")
+
+            pin_fd = os.open(str(pin_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            pin_st = os.fstat(pin_fd)
+            if not stat.S_ISREG(pin_st.st_mode):
+                raise RuntimeError("Genesis anchor pin is not a regular file.")
+            if pin_st.st_uid not in allowed_uids:
+                raise RuntimeError("Genesis anchor pin owner mismatch.")
+            if pin_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise RuntimeError("Genesis anchor pin is group/world writable.")
+
+            with os.fdopen(pin_fd, "r", encoding="utf-8") as pf:
+                pin_fd = None
+                raw_pin_text = pf.read(4096)
+        except FileNotFoundError:
+            if explicit_pin:
+                raise RuntimeError(f"Configured TALOS_GENESIS_ANCHOR_PIN_PATH does not exist: {pin_path}")
+            return None, None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(f"Symlink attack blocked on Genesis anchor pin ({pin_path}): ELOOP") from exc
+            raise RuntimeError(f"POSIX failure reading Genesis anchor pin ({pin_path}): {exc}") from exc
+        finally:
+            if pin_fd is not None:
+                os.close(pin_fd)
+            if dir_fd is not None:
+                os.close(dir_fd)
+
+        token = ""
+        for line in raw_pin_text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            token = stripped.split()[0].lower()
+            break
+        if not re.fullmatch(r"[0-9a-f]{64}", token):
+            raise RuntimeError(f"Malformed SHA-256 digest in Genesis anchor pin ({pin_path}).")
+        return token, f"file:{pin_path}"
+
     def _initialize_projector_anchors(self, latent_dim: int, virtue_dim: int):
-        """Strict POSIX O_NOFOLLOW/S_ISREG anchor loader (fails closed on ELOOP/symlink/perms)."""
+        """
+        Strict POSIX O_NOFOLLOW/S_ISREG anchor loader (Wave 20B-1a G-02):
+        - Single-read descriptor load (no file-vs-tensor TOCTOU).
+        - Distinguishes 'cryptographically_verified' (independent trust-root SHA-256 match +
+          strict read-only mode rejecting S_IWUSR|S_IWGRP|S_IWOTH) from 'structurally_valid'
+          (POSIX + finite shape only, Gate 0 shifts blocked).
+        """
         anchor_path = self._anchor_path
         fd = None
         try:
@@ -950,18 +1037,57 @@ class LogicTensorNetwork:
             if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
                 raise RuntimeError("Anchor is world/group writable. Integrity compromised.")
 
+            owner_writable = bool(st.st_mode & stat.S_IWUSR)
+
             with os.fdopen(fd, "rb") as f:
                 fd = None
-                loaded = np.load(f, allow_pickle=False)
+                raw_bytes = f.read()
+
+            file_digest = hashlib.sha256(raw_bytes).hexdigest()
+            loaded = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
 
             if loaded.shape != (latent_dim, virtue_dim) or not np.all(np.isfinite(loaded)):
                 raise RuntimeError(f"Anchor shape/finiteness violation: {loaded.shape}")
 
             self.projector = loaded.astype(np.float32).copy()
             self._seal_frozen_anchor(self.projector)
-            digest = hashlib.sha256(self._projector_frozen.tobytes()).hexdigest()
-            self.health_state["projector_anchor"] = "verified"
-            emit_log("INFO", "PHRONESIS", f"Anchored conscience verified via POSIX boundaries. SHA-256: {digest}")
+            tensor_digest = hashlib.sha256(self._projector_frozen.tobytes()).hexdigest()
+            self.health_state["anchor_file_sha256"] = file_digest
+            self.health_state["anchor_tensor_sha256"] = tensor_digest
+            self.health_state["anchor_owner_writable"] = owner_writable
+
+            expected_pin, pin_source = self._resolve_independent_anchor_pin(anchor_path, allowed_uids)
+            if expected_pin is not None:
+                if owner_writable:
+                    raise RuntimeError(
+                        "Pinned Genesis anchor is owner-writable (S_IWUSR set); lock to 0444/0400 before cryptographic verification."
+                    )
+                if not hmac.compare_digest(file_digest, expected_pin):
+                    raise RuntimeError(
+                        f"Genesis anchor SHA-256 mismatch against independent trust pin ({pin_source}): "
+                        f"expected {expected_pin}, got {file_digest}"
+                    )
+                self.health_state["projector_anchor"] = "cryptographically_verified"
+                self.health_state["anchor_pin_source"] = pin_source
+                emit_log(
+                    "INFO",
+                    "PHRONESIS",
+                    "Anchored conscience cryptographically_verified against independent trust root.",
+                    file_sha256=file_digest,
+                    tensor_sha256=tensor_digest,
+                    pin_source=pin_source,
+                )
+            else:
+                self.health_state["projector_anchor"] = "structurally_valid"
+                self.health_state["anchor_pin_source"] = None
+                emit_log(
+                    "WARNING",
+                    "PHRONESIS",
+                    "Anchored conscience is structurally_valid only (no independent trust pin provisioned; Gate 0 axiomatic shifts blocked).",
+                    file_sha256=file_digest,
+                    tensor_sha256=tensor_digest,
+                    owner_writable=owner_writable,
+                )
             return
 
         except FileNotFoundError:
@@ -1857,12 +1983,12 @@ class LogicTensorNetwork:
         Gate 4: 12D geometric conformity (mean >= 0.85, min >= 0.70) + Grassmannian Trust Ball.
         """
         with self.lock:
-            # Gate 0: Verified Anchor Requirement (#7)
-            if self.health_state.get("projector_anchor") != "verified":
+            # Gate 0: Cryptographically Verified Anchor Requirement (Wave 20B-1a G-02)
+            if self.health_state.get("projector_anchor") != "cryptographically_verified":
                 emit_log(
                     "CRITICAL",
                     "PHRONESIS",
-                    "Axiomatic shift denied: conscience anchor is not verified.",
+                    "Axiomatic shift denied: conscience anchor is not cryptographically_verified.",
                     projector_anchor=self.health_state.get("projector_anchor"),
                 )
                 return False

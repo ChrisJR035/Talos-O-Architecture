@@ -1076,3 +1076,74 @@ def test_cs6_decode_engram_tls2_and_d01_d02_d03(tmp_path: Path) -> None:
     assert rep["engram_count"] == 1
     assert rep["items"][0]["summary"] == "[REDACTED_Z3_PRIVATE]"
     assert rep["items"][0]["id"].startswith("z3_redacted_")
+
+
+def test_g02_genesis_anchor_independent_pin_and_readonly(tmp_path: Path) -> None:
+    """Wave 20B-1a (G-02): distinguish structurally_valid vs cryptographically_verified & reject S_IWUSR."""
+    import hashlib as _hashlib
+
+    gov_dir = tmp_path / "governance"
+    gov_dir.mkdir(mode=0o700)
+    anch = gov_dir / "projector_frozen.npy"
+    np.save(anch, np.ones((1024, 12), dtype=np.float32) * 0.01)
+    anch_sha = _hashlib.sha256(anch.read_bytes()).hexdigest()
+
+    # 1. Unpinned anchor (even 0444) is structurally_valid ONLY; Gate 0 must block axiomatic shift
+    os.chmod(anch, 0o444)
+    missing_pin = tmp_path / "no_such_secrets" / "genesis_anchor.sha256"
+    with mock.patch.dict(os.environ, {"HOME": str(tmp_path), "TALOS_GENESIS_ANCHOR_SHA256": ""}, clear=False):
+        os.environ.pop("TALOS_GENESIS_ANCHOR_PIN_PATH", None)
+        ltn_unpinned = vn.LogicTensorNetwork(anchor_path=anch, skip_vocab_load=True)
+        assert ltn_unpinned.health_state["projector_anchor"] == "structurally_valid"
+        assert ltn_unpinned.health_state["anchor_file_sha256"] == anch_sha
+        assert ltn_unpinned.request_axiomatic_shift({"nonce": "n1"}) is False
+        assert not missing_pin.exists()
+
+    # 2. Independent trust root directory (0700) + read-only pin file (0400)
+    sec_dir = tmp_path / "secrets"
+    sec_dir.mkdir(mode=0o700)
+    pin_file = sec_dir / "genesis_anchor.sha256"
+    pin_file.write_text(f"{anch_sha}  projector_frozen.npy\n", encoding="utf-8")
+    os.chmod(pin_file, 0o400)
+
+    # 2a. Pinned anchor with owner-write bit (0600) MUST fail closed
+    os.chmod(anch, 0o600)
+    with mock.patch.dict(os.environ, {"TALOS_GENESIS_ANCHOR_PIN_PATH": str(pin_file), "TALOS_GENESIS_ANCHOR_SHA256": ""}):
+        with pytest.raises(RuntimeError, match="owner-writable"):
+            vn.LogicTensorNetwork(anchor_path=anch, skip_vocab_load=True)
+
+    # 2b. Pinned read-only anchor (0444) with matching independent pin -> cryptographically_verified
+    os.chmod(anch, 0o444)
+    with mock.patch.dict(os.environ, {"TALOS_GENESIS_ANCHOR_PIN_PATH": str(pin_file), "TALOS_GENESIS_ANCHOR_SHA256": ""}):
+        ltn_verified = vn.LogicTensorNetwork(anchor_path=anch, skip_vocab_load=True)
+        assert ltn_verified.health_state["projector_anchor"] == "cryptographically_verified"
+        assert ltn_verified.health_state["anchor_file_sha256"] == anch_sha
+        assert ltn_verified.health_state["anchor_owner_writable"] is False
+
+    # 2c. Pinned anchor with wrong digest (tamper) MUST fail closed
+    bad_pin = sec_dir / "bad_anchor.sha256"
+    bad_pin.write_text("0" * 64 + "\n", encoding="utf-8")
+    os.chmod(bad_pin, 0o400)
+    with mock.patch.dict(os.environ, {"TALOS_GENESIS_ANCHOR_PIN_PATH": str(bad_pin), "TALOS_GENESIS_ANCHOR_SHA256": ""}):
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+            vn.LogicTensorNetwork(anchor_path=anch, skip_vocab_load=True)
+
+    # 2d. Co-located pin in same directory as anchor MUST fail closed
+    coloc_pin = gov_dir / "genesis_anchor.sha256"
+    coloc_pin.write_text(f"{anch_sha}\n", encoding="utf-8")
+    os.chmod(coloc_pin, 0o400)
+    with mock.patch.dict(os.environ, {"TALOS_GENESIS_ANCHOR_PIN_PATH": str(coloc_pin), "TALOS_GENESIS_ANCHOR_SHA256": ""}):
+        with pytest.raises(RuntimeError, match="separate"):
+            vn.LogicTensorNetwork(anchor_path=anch, skip_vocab_load=True)
+
+    # 2e. Symlinked pin MUST fail closed (ELOOP)
+    sym_pin = sec_dir / "sym_anchor.sha256"
+    sym_pin.symlink_to(pin_file)
+    with mock.patch.dict(os.environ, {"TALOS_GENESIS_ANCHOR_PIN_PATH": str(sym_pin), "TALOS_GENESIS_ANCHOR_SHA256": ""}):
+        with pytest.raises(RuntimeError, match="Symlink attack"):
+            vn.LogicTensorNetwork(anchor_path=anch, skip_vocab_load=True)
+
+    # Restore writable perms in tmp_path for pytest cleanup
+    os.chmod(anch, 0o600)
+    for p in (pin_file, bad_pin, coloc_pin):
+        os.chmod(p, 0o600)
