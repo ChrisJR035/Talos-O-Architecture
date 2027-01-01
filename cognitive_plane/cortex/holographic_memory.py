@@ -781,33 +781,60 @@ class HolographicAssociativeMemory:
         immutable_tier0: bool = False,
     ) -> bool:
         """
-        P0-3 / Q-32 / Q-38 / Q-50:
+        P0-3 / Q-32 / Q-38 / Q-50 + Wave 20B-2c (M2-B):
+        - Rejects non-finite t_cpu / dT_dt telemetry fail-closed (ValueError) before logging or mutation.
         - Hard-blocks METABOLIC_PACING transients from polluting trauma_registry (anti-agoraphobia).
-        - Encodes genuine EPISTEMIC_FRACTURE / CONSTITUTIONAL_BREACH into 40 KiB 4-bit Counting SBC
-          with a provenance sidecar forbidding purge of immutable Tier-0/1 safety scars.
+        - Encodes genuine EPISTEMIC_FRACTURE / CONSTITUTIONAL_BREACH into isolated 40 KiB 4-bit Counting SBC
+          without inflating working-trace episodic_count and deduplicating repeated scars by engram_hash.
         """
+        t_cpu_f = float(t_cpu)
+        dT_dt_f = float(dT_dt)
+        if (not math.isfinite(t_cpu_f)) or (not math.isfinite(dT_dt_f)):
+            raise ValueError("t_cpu and dT_dt must be finite for trauma encoding.")
+
         with self._lock:
             prov = str(provenance) if str(provenance) in InteroceptiveProvenance.VALID else InteroceptiveProvenance.EPISTEMIC_FRACTURE
             if prov == InteroceptiveProvenance.METABOLIC_PACING:
                 self.metrics["metabolic_trauma_blocked"] += 1
-                emit_log("INFO", "HAM_TRAUMA", "Blocked METABOLIC_PACING event from trauma_registry (Q-32)", t_die=round(float(t_cpu), 2))
+                emit_log("INFO", "HAM_TRAUMA", "Blocked METABOLIC_PACING event from trauma_registry (Q-32)", t_die=round(t_cpu_f, 2))
                 return False
 
-            self.metrics["trauma_events"] += 1
             failed_v = self._validate_latent("failed_latent", failed_latent)
+            is_tier0 = bool(immutable_tier0) or (prov == InteroceptiveProvenance.CONSTITUTIONAL_BREACH)
+            engram_hash = hashlib.sha256(failed_v.tobytes()).hexdigest()[:16]
+
+            existing = self.trauma_sidecar.get(engram_hash)
+            if existing is not None:
+                existing["t_die_at_encoding"] = max(float(existing.get("t_die_at_encoding", t_cpu_f)), t_cpu_f)
+                existing["immutable_tier0_flag"] = bool(existing.get("immutable_tier0_flag", False)) or is_tier0
+                if prov == InteroceptiveProvenance.CONSTITUTIONAL_BREACH:
+                    existing["provenance_class"] = prov
+                existing["repeat_count"] = int(existing.get("repeat_count", 1)) + 1
+                self.trauma_sidecar.move_to_end(engram_hash)
+                emit_log(
+                    "INFO",
+                    "HAM_TRAUMA",
+                    "Duplicate trauma engram already tracked in 40 KiB Counting SBC; refreshed sidecar without inflating active_count",
+                    t_die=round(t_cpu_f, 2),
+                    provenance=existing["provenance_class"],
+                    immutable_tier0=existing["immutable_tier0_flag"],
+                    repeat_count=existing["repeat_count"],
+                    active_count=self.trauma_active_count,
+                )
+                return True
+
+            self.metrics["trauma_events"] += 1
             block_slots = self._trauma_sbc_indices(failed_v)
             for b, s in enumerate(block_slots):
                 self._add_4bit_counter(b * self.trauma_sbc_slots + int(s), +1)
             self.trauma_active_count += 1
-            self.episodic_count += 1
 
-            is_tier0 = bool(immutable_tier0) or (prov == InteroceptiveProvenance.CONSTITUTIONAL_BREACH)
-            engram_hash = hashlib.sha256(failed_v.tobytes()).hexdigest()[:16]
             self.trauma_sidecar[engram_hash] = {
                 "engram_hash": engram_hash,
-                "t_die_at_encoding": float(t_cpu),
+                "t_die_at_encoding": t_cpu_f,
                 "provenance_class": prov,
                 "immutable_tier0_flag": is_tier0,
+                "repeat_count": 1,
                 "latent_fp16": failed_v.astype(np.float16),
             }
             while len(self.trauma_sidecar) > TRAUMA_SIDECAR_MAXLEN:
@@ -817,7 +844,7 @@ class HolographicAssociativeMemory:
                 "CRITICAL",
                 "HAM_TRAUMA",
                 "Trauma engram encoded into 40 KiB 4-bit Counting SBC",
-                t_die=round(float(t_cpu), 2),
+                t_die=round(t_cpu_f, 2),
                 provenance=prov,
                 immutable_tier0=is_tier0,
                 active_count=self.trauma_active_count,

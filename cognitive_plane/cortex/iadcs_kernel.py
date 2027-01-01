@@ -1423,7 +1423,8 @@ class IADCS_Engine:
                         provenance=prov,
                         immutable_tier0=(prov == "CONSTITUTIONAL_BREACH"),
                     )
-            elif (triadic_value * sat) > 0.35 or (self.step_count % 10 == 0 and phase == "COMPRESSION"):
+            # Wave 20B-2c (M2-A): Odd step_count % 10 == 9 aligns with odd-tick COMPRESSION phase (1 Hz @ 10 Hz)
+            elif (triadic_value * sat) > 0.35 or (self.step_count % 10 == 9 and phase == "COMPRESSION"):
                 z_mem = self.latent_store.snapshot()
                 self.ham.remember(z_mem, z_mem, t_cpu, dT_dt_c)
             self.ham.verify_aletheia(0 if self.physics.r_kura >= 0.15 else 1, t_cpu < 85.0, t_cpu=t_cpu)

@@ -119,3 +119,60 @@ def test_wave20b2b_m1_unnormalized_running_sum_retention() -> None:
     cos19 = float(_np.dot(r19["vector"], vals[19]) / (_np.linalg.norm(r19["vector"]) + 1e-9))
     assert cos0 > 0.35 and cos19 > 0.40
     assert abs(cos10) < 0.12
+
+
+def test_wave20b2c_m2_admission_parity_and_trauma_hygiene() -> None:
+    """Wave 20B-2c (M2): verify 2 Hz/10 Hz compression admission parity & encode_trauma hygiene/dedup."""
+    import numpy as _np
+    import pytest as _pytest
+
+    # M2-A: Live AST parity audit confirms 10/100 periodic compression admissions (1 Hz @ 10 Hz)
+    e3 = ecb.eval_e3_iadcs_admission_parity()
+    assert e3["ticks_evaluated"] == 100
+    assert e3["expansion_steps"] == 50
+    assert e3["compression_steps"] == 50
+    assert e3["periodic_admission_hits"] == 10
+    assert e3["parity_dead_code_detected"] is False
+    assert e3["periodic_hit_steps"] == [9, 19, 29, 39, 49, 59, 69, 79, 89, 99]
+
+    # M2-B: Frozen E4 trauma probe confirms 0 episodic_count leak, 0 duplicate inflation & NaN/inf rejection
+    e4 = ecb.eval_e4_trauma_sbc_hygiene()
+    assert e4["tp_min_sim"] >= 0.99
+    assert e4["fpr_above_035"] <= 0.01
+    assert e4["metabolic_pacing_blocked_ok"] is True
+    assert e4["episodic_count_delta_on_25_traumas"] == 0
+    assert e4["duplicate_5x_active_count_delta"] == 0
+    assert e4["nonfinite_telemetry_rejected"] is True
+
+    # Verify single purge clears a 5x-re-encoded non-Tier0 scar cleanly, and duplicate Tier-0 escalation sticks
+    rng = _np.random.default_rng(20260606)
+    vecs = ecb._sample_unit_matrix(rng, 2)
+    ham = ecb.HolographicAssociativeMemory(
+        genesis_text="Wave20B2c_M2_Trauma_Dedup",
+        tls2_shm_path=ecb.ISOLATED_TLS2_PATH,
+    )
+    for _ in range(5):
+        assert ham.encode_trauma(vecs[0], t_cpu=86.0, dT_dt=1.2) is True
+    assert ham.trauma_active_count == 1
+    assert ham.episodic_count == 0
+    assert ham.retrieve_trauma_similarity(vecs[0]) >= 0.99
+    assert ham.purge_resolved_trauma(vecs[0]) is True
+    assert ham.trauma_active_count == 0
+    assert ham.retrieve_trauma_similarity(vecs[0]) == 0.0
+
+    # Escalate non-Tier0 scar to immutable CONSTITUTIONAL_BREACH via duplicate refresh -> purge blocked
+    assert ham.encode_trauma(vecs[1], t_cpu=86.0, dT_dt=1.0) is True
+    assert ham.encode_trauma(
+        vecs[1],
+        t_cpu=89.0,
+        dT_dt=1.5,
+        provenance=ecb.InteroceptiveProvenance.CONSTITUTIONAL_BREACH,
+    ) is True
+    assert ham.trauma_active_count == 1
+    assert ham.purge_resolved_trauma(vecs[1], force_tier0=False) is False
+
+    # Non-finite telemetry raises ValueError even for METABOLIC_PACING
+    with _pytest.raises(ValueError, match="finite"):
+        ham.encode_trauma(vecs[1], t_cpu=float("nan"), dT_dt=0.0, provenance=ecb.InteroceptiveProvenance.METABOLIC_PACING)
+    with _pytest.raises(ValueError, match="finite"):
+        ham.encode_trauma(vecs[1], t_cpu=50.0, dT_dt=float("-inf"))
