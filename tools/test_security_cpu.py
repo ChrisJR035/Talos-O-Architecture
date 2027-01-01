@@ -1280,3 +1280,168 @@ def test_g03_ed25519_trust_key_loader_parity_and_pinning(tmp_path: Path) -> None
     # Restore perms for tmp_path cleanup
     for p in (pub_p, unsafe_pub, pin_file):
         os.chmod(p, 0o600)
+
+
+def test_g04_durable_shift_nonces_restart_race_and_integrity(tmp_path: Path) -> None:
+    """Wave 20B-1c (G-04): durable flock+fsync+O_NOFOLLOW shift nonces survive restarts & concurrent races."""
+    import hashlib as _hashlib
+    import subprocess as _subprocess
+    import threading as _threading
+
+    proj_root = tmp_path / "proj"
+    gov_dir = proj_root / "cognitive_plane" / "governance"
+    gov_dir.mkdir(parents=True, mode=0o700)
+    target_file = proj_root / "cognitive_plane" / "governance" / "virtue_nexus.py"
+    target_file.write_text("# target\n", encoding="utf-8")
+
+    # Independent full-rank Genesis anchor (0444) + pin (0400) for Gate 0 cryptographically_verified
+    anch = gov_dir / "projector_frozen.npy"
+    rng = np.random.default_rng(seed=20261231)
+    np.save(anch, rng.standard_normal((1024, 12)).astype(np.float32) * 0.01)
+    anch_sha = _hashlib.sha256(anch.read_bytes()).hexdigest()
+    os.chmod(anch, 0o444)
+
+    sec_dir = tmp_path / "secrets"
+    sec_dir.mkdir(mode=0o700)
+    pin_file = sec_dir / "genesis_anchor.sha256"
+    pin_file.write_text(f"{anch_sha}  projector_frozen.npy\n", encoding="utf-8")
+    os.chmod(pin_file, 0o400)
+
+    # Sovereign OpenSSL 3 Ed25519 keypair for Gate 1
+    priv_p = sec_dir / "mechanic_ed25519.key"
+    pub_p = sec_dir / "mechanic_ed25519.pub"
+    _subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv_p)],
+        check=True,
+        capture_output=True,
+    )
+    os.chmod(priv_p, 0o600)
+    _subprocess.run(
+        ["openssl", "pkey", "-in", str(priv_p), "-pubout", "-out", str(pub_p)],
+        check=True,
+        capture_output=True,
+    )
+    os.chmod(pub_p, 0o400)
+
+    journal_p = proj_root / "AuditJournal.txt"
+    ledger_p = sec_dir / "axiomatic_shift_nonces.jsonl"
+
+    class _StubTelemetry:
+        def __init__(self, temp_c: float):
+            self.temp_c = temp_c
+
+        def read_temperature(self) -> float:
+            return self.temp_c
+
+    def _make_ltn(temp_c: float, ledger_override: Path | None = None):
+        return vn.LogicTensorNetwork(
+            telemetry_provider=_StubTelemetry(temp_c),
+            audit_journal_path=journal_p,
+            anchor_path=anch,
+            mechanic_pubkey_path=pub_p,
+            project_root=proj_root,
+            skip_vocab_load=True,
+            shift_nonce_ledger_path=ledger_override if ledger_override is not None else ledger_p,
+        )
+
+    def _sign_manifest(ltn_ref, nonce_val: str, diff_tag: str = "diff_g04") -> dict:
+        manifest = {
+            "diff_hash": diff_tag,
+            "test_report_hash": "report_ok",
+            "rollback_plan_hash": "rollback_ok",
+            "target_paths": [str(target_file)],
+            "nonce": nonce_val,
+        }
+        canonical = ltn_ref.canonicalize_manifest(manifest)
+        msg_p = sec_dir / f"msg_{nonce_val}.bin"
+        sig_p = sec_dir / f"sig_{nonce_val}.bin"
+        msg_p.write_bytes(canonical)
+        _subprocess.run(
+            [
+                "openssl", "pkeyutl", "-sign",
+                "-inkey", str(priv_p), "-rawin",
+                "-in", str(msg_p), "-out", str(sig_p),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        manifest["mechanic_signature"] = sig_p.read_bytes().hex()
+        return manifest
+
+    clean_env = {
+        "HOME": str(tmp_path),
+        "TALOS_GENESIS_ANCHOR_PIN_PATH": str(pin_file),
+        "TALOS_GENESIS_ANCHOR_SHA256": "",
+        "TALOS_MECHANIC_PUBKEY_SHA256": "",
+        "TALOS_ARCHITECT_PUBKEY_SHA256": "",
+        "TALOS_MECHANIC_PUBKEY_PIN_PATH": "",
+        "TALOS_SHIFT_NONCE_LEDGER": "",
+    }
+    with mock.patch.dict(os.environ, clean_env, clear=False):
+        ltn_hot = _make_ltn(72.0)
+        assert ltn_hot.health_state["projector_anchor"] == "cryptographically_verified"
+
+        # Seed Gate 3 W=50 healthy AuditJournal window
+        for _ in range(vn.AUDIT_WINDOW_DEFAULT):
+            ltn_hot.append_audit_journal_entry(np.full(12, 0.90, dtype=np.float64), t_die_c=52.0)
+
+        # 1. Transient Gate 2 thermal refusal MUST NOT burn a valid unused nonce
+        m1 = _sign_manifest(ltn_hot, "shift_nonce_alpha")
+        assert ltn_hot.request_axiomatic_shift(m1) is False
+        assert not ledger_p.exists()
+
+        # 2. Cool silicon succeeds once and persists nonce durably (0600)
+        ltn_cool = _make_ltn(52.0)
+        assert ltn_cool.request_axiomatic_shift(m1) is True
+        assert ledger_p.is_file()
+        assert (os.stat(ledger_p).st_mode & 0o777) == 0o600
+
+        # 3. Same-instance immediate replay rejected
+        assert ltn_cool.request_axiomatic_shift(m1) is False
+
+        # 4. Simulated process restart: fresh LogicTensorNetwork instance rejects replayed nonce
+        ltn_restarted = _make_ltn(52.0)
+        assert ltn_restarted.request_axiomatic_shift(m1) is False
+
+        # 5. Concurrent cross-instance race on a fresh signed nonce -> strictly 1 winner, 1 loser
+        ltn_racer_a = _make_ltn(52.0)
+        ltn_racer_b = _make_ltn(52.0)
+        m_race = _sign_manifest(ltn_racer_a, "shift_nonce_race", diff_tag="diff_race")
+        barrier = _threading.Barrier(2)
+        outcomes: list[bool] = []
+        out_lock = _threading.Lock()
+
+        def _racer(inst):
+            barrier.wait(timeout=5.0)
+            res = inst.request_axiomatic_shift(dict(m_race))
+            with out_lock:
+                outcomes.append(res)
+
+        t_a = _threading.Thread(target=_racer, args=(ltn_racer_a,))
+        t_b = _threading.Thread(target=_racer, args=(ltn_racer_b,))
+        t_a.start()
+        t_b.start()
+        t_a.join(timeout=15.0)
+        t_b.join(timeout=15.0)
+        assert len(outcomes) == 2
+        assert outcomes.count(True) == 1
+        assert outcomes.count(False) == 1
+
+        # 6. Symlinked nonce ledger fails closed (O_NOFOLLOW)
+        sym_ledger = sec_dir / "sym_shift_nonces.jsonl"
+        sym_ledger.symlink_to(ledger_p)
+        ltn_sym = _make_ltn(52.0, ledger_override=sym_ledger)
+        m_sym = _sign_manifest(ltn_sym, "shift_nonce_sym")
+        assert ltn_sym.request_axiomatic_shift(m_sym) is False
+
+        # 7. Corrupted JSONL nonce ledger fails closed
+        corrupt_ledger = sec_dir / "corrupt_shift_nonces.jsonl"
+        corrupt_ledger.write_text("{corrupt_json\n", encoding="utf-8")
+        os.chmod(corrupt_ledger, 0o600)
+        ltn_corrupt = _make_ltn(52.0, ledger_override=corrupt_ledger)
+        m_corrupt = _sign_manifest(ltn_corrupt, "shift_nonce_corrupt")
+        assert ltn_corrupt.request_axiomatic_shift(m_corrupt) is False
+
+    # Restore writable perms for pytest tmp_path cleanup
+    for p in (anch, pin_file, pub_p):
+        os.chmod(p, 0o600)
