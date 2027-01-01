@@ -1016,9 +1016,13 @@ class NerveCenter(threading.Thread):
         if not callable(verifier):
             return False, "ed25519_verifier_unavailable"
 
-        pubkey_env = os.environ.get("TALOS_ARCHITECT_ED25519_PUBKEY")
-        pubkey_path = Path(pubkey_env) if pubkey_env else getattr(conscience, "architect_pubkey_path", None)
-        if pubkey_path is None or not Path(pubkey_path).is_file():
+        pubkey_env = os.environ.get("TALOS_ARCHITECT_ED25519_PUBKEY") or os.environ.get("TALOS_MECHANIC_ED25519_PUBKEY")
+        pubkey_path = (
+            Path(pubkey_env)
+            if pubkey_env
+            else (getattr(conscience, "architect_pubkey_path", None) or getattr(conscience, "_mechanic_pubkey_path", None))
+        )
+        if pubkey_path is None or (not Path(pubkey_path).exists() and not Path(pubkey_path).is_symlink()):
             return False, "architect_ed25519_pubkey_missing"
 
         try:

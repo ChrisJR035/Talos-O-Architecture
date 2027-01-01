@@ -1867,50 +1867,18 @@ class LogicTensorNetwork:
             signed_manifest, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
 
+    @property
+    def architect_pubkey_path(self) -> Path:
+        """Canonical public-key path alias used by talos_daemon ingress verification (Wave 20B-1b G-03)."""
+        return self._mechanic_pubkey_path
+
     def _verify_ed25519_bytes(self, message: bytes, signature_bytes: bytes, pubkey_path: Path) -> bool:
-        """Verify asymmetric Ed25519 signature via cryptography library or OpenSSL 3 fallback."""
-        fd = os.open(str(pubkey_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        """Verify asymmetric Ed25519 signature via canonical ed25519_trust loader (Wave 20B-1b G-03)."""
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise RuntimeError("Ed25519 public key is not a regular file.")
-            with os.fdopen(fd, "rb") as f:
-                fd = None
-                pem_bytes = f.read()
-        finally:
-            if fd is not None:
-                os.close(fd)
-
-        try:
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-            from cryptography.hazmat.primitives import serialization
-
-            pub = serialization.load_pem_public_key(pem_bytes)
-            if not isinstance(pub, Ed25519PublicKey):
-                raise TypeError("Public key is not an Ed25519PublicKey.")
-            pub.verify(signature_bytes, message)
-            return True
+            from governance.ed25519_trust import verify_ed25519_signature
         except ImportError:
-            with tempfile.TemporaryDirectory(prefix="talos_ed25519_") as td:
-                os.chmod(td, 0o700)
-                msg_p = Path(td) / "msg.bin"
-                sig_p = Path(td) / "sig.bin"
-                pub_p = Path(td) / "pub.pem"
-                msg_p.write_bytes(message)
-                sig_p.write_bytes(signature_bytes)
-                pub_p.write_bytes(pem_bytes)
-                proc = subprocess.run(
-                    [
-                        "openssl", "pkeyutl", "-verify", "-pubin",
-                        "-inkey", str(pub_p), "-rawin",
-                        "-in", str(msg_p), "-sigfile", str(sig_p),
-                    ],
-                    capture_output=True,
-                    check=False,
-                )
-                return proc.returncode == 0
-        except Exception:
-            return False
+            from cognitive_plane.governance.ed25519_trust import verify_ed25519_signature
+        return verify_ed25519_signature(message, signature_bytes, Path(pubkey_path))
 
     def _verify_mechanic_signature(self, manifest_dict: dict) -> bool:
         """

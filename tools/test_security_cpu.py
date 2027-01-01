@@ -958,6 +958,7 @@ def test_static_gates_hardened_files() -> None:
         REPO_ROOT / "cognitive_plane/cortex/ouroboros_forge.py",
         REPO_ROOT / "cognitive_plane/cortex/sensory_cortex.py",
         REPO_ROOT / "cognitive_plane/governance/virtue_nexus.py",
+        REPO_ROOT / "cognitive_plane/governance/ed25519_trust.py",
         REPO_ROOT / "tools/decode_engram.py",
         REPO_ROOT / "tools/test_security_cpu.py",
     ]
@@ -1146,4 +1147,136 @@ def test_g02_genesis_anchor_independent_pin_and_readonly(tmp_path: Path) -> None
     # Restore writable perms in tmp_path for pytest cleanup
     os.chmod(anch, 0o600)
     for p in (pin_file, bad_pin, coloc_pin):
+        os.chmod(p, 0o600)
+
+def test_g03_ed25519_trust_key_loader_parity_and_pinning(tmp_path: Path) -> None:
+    """Wave 20B-1b (G-03): unified Ed25519 trust loader parity across virtue_nexus & ouroboros_forge."""
+    import hashlib as _hashlib
+    import subprocess as _subprocess
+
+    key_dir = tmp_path / "trusted_keys"
+    key_dir.mkdir(mode=0o700)
+    priv_p = key_dir / "mechanic_ed25519.key"
+    pub_p = key_dir / "mechanic_ed25519.pub"
+    msg_p = key_dir / "msg.bin"
+    sig_p = key_dir / "sig.bin"
+
+    _subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv_p)],
+        check=True,
+        capture_output=True,
+    )
+    os.chmod(priv_p, 0o600)
+    _subprocess.run(
+        ["openssl", "pkey", "-in", str(priv_p), "-pubout", "-out", str(pub_p)],
+        check=True,
+        capture_output=True,
+    )
+    pem_bytes = pub_p.read_bytes()
+    os.chmod(pub_p, 0o400)
+    pub_sha = _hashlib.sha256(pem_bytes).hexdigest()
+
+    msg = b'{"wave":"20B-1b","check":"g03"}'
+    msg_p.write_bytes(msg)
+    _subprocess.run(
+        [
+            "openssl", "pkeyutl", "-sign",
+            "-inkey", str(priv_p), "-rawin",
+            "-in", str(msg_p), "-out", str(sig_p),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    sig = sig_p.read_bytes()
+    bad_sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
+
+    ltn = vn.LogicTensorNetwork(mechanic_pubkey_path=pub_p, skip_vocab_load=True)
+    assert ltn.architect_pubkey_path == pub_p
+
+    clean_env = {
+        "HOME": str(tmp_path),
+        "TALOS_MECHANIC_PUBKEY_SHA256": "",
+        "TALOS_ARCHITECT_PUBKEY_SHA256": "",
+        "TALOS_MECHANIC_PUBKEY_PIN_PATH": "",
+    }
+    with mock.patch.dict(os.environ, clean_env, clear=False):
+        # 1. Valid signature & tampered signature parity on both callers
+        assert ltn._verify_ed25519_bytes(msg, sig, pub_p) is True
+        assert of._verify_ed25519_signature(msg, sig, pub_p) is True
+        assert ltn._verify_ed25519_bytes(msg, bad_sig, pub_p) is False
+        assert of._verify_ed25519_signature(msg, bad_sig, pub_p) is False
+
+        # 2. Symlinked key rejected (ELOOP) on both callers
+        sym_p = key_dir / "sym_ed25519.pub"
+        sym_p.symlink_to(pub_p)
+        with pytest.raises(RuntimeError, match="Symlink attack"):
+            ltn._verify_ed25519_bytes(msg, sig, sym_p)
+        with pytest.raises(RuntimeError, match="Symlink attack"):
+            of._verify_ed25519_signature(msg, sig, sym_p)
+
+        # 3. Group-writable key rejected on BOTH virtue_nexus and ouroboros_forge
+        os.chmod(pub_p, 0o660)
+        with pytest.raises(RuntimeError, match="writable"):
+            ltn._verify_ed25519_bytes(msg, sig, pub_p)
+        with pytest.raises(RuntimeError, match="writable"):
+            of._verify_ed25519_signature(msg, sig, pub_p)
+        os.chmod(pub_p, 0o400)
+
+        # 4. Group/world-writable parent directory rejected on BOTH callers
+        unsafe_dir = tmp_path / "unsafe_parent"
+        unsafe_dir.mkdir(mode=0o700)
+        unsafe_pub = unsafe_dir / "mech.pub"
+        unsafe_pub.write_bytes(pem_bytes)
+        os.chmod(unsafe_pub, 0o400)
+        os.chmod(unsafe_dir, 0o775)
+        with pytest.raises(RuntimeError, match="parent directory is group/world writable"):
+            ltn._verify_ed25519_bytes(msg, sig, unsafe_pub)
+        with pytest.raises(RuntimeError, match="parent directory is group/world writable"):
+            of._verify_ed25519_signature(msg, sig, unsafe_pub)
+        os.chmod(unsafe_dir, 0o700)
+
+        # 5. Owner UID mismatch rejected on BOTH callers
+        real_fstat = os.fstat
+
+        class _FakeStat:
+            def __init__(self, st, uid):
+                self.st_mode = st.st_mode
+                self.st_uid = uid
+                self.st_size = st.st_size
+
+        with (
+            mock.patch.object(os, "geteuid", return_value=1000),
+            mock.patch.object(os, "getuid", return_value=1000),
+            mock.patch.object(os, "fstat", side_effect=lambda fd: _FakeStat(real_fstat(fd), 99999)),
+        ):
+            with pytest.raises(RuntimeError, match="owner mismatch"):
+                ltn._verify_ed25519_bytes(msg, sig, pub_p)
+            with pytest.raises(RuntimeError, match="owner mismatch"):
+                of._verify_ed25519_signature(msg, sig, pub_p)
+
+    # 6. Independent fingerprint pinning (rejects S_IWUSR and mismatch; passes 0400 + match)
+    pin_dir = tmp_path / "pins"
+    pin_dir.mkdir(mode=0o700)
+    pin_file = pin_dir / "mechanic_pubkey.sha256"
+    pin_file.write_text(f"{pub_sha}  mechanic_ed25519.pub\n", encoding="utf-8")
+    os.chmod(pin_file, 0o400)
+
+    os.chmod(pub_p, 0o600)
+    with mock.patch.dict(os.environ, {**clean_env, "TALOS_MECHANIC_PUBKEY_PIN_PATH": str(pin_file)}):
+        with pytest.raises(RuntimeError, match="owner-writable"):
+            ltn._verify_ed25519_bytes(msg, sig, pub_p)
+
+    os.chmod(pub_p, 0o400)
+    with mock.patch.dict(os.environ, {**clean_env, "TALOS_MECHANIC_PUBKEY_PIN_PATH": str(pin_file)}):
+        assert ltn._verify_ed25519_bytes(msg, sig, pub_p) is True
+        assert of._verify_ed25519_signature(msg, sig, pub_p) is True
+
+    with mock.patch.dict(os.environ, {**clean_env, "TALOS_MECHANIC_PUBKEY_SHA256": "f" * 64}):
+        with pytest.raises(RuntimeError, match="fingerprint mismatch"):
+            ltn._verify_ed25519_bytes(msg, sig, pub_p)
+        with pytest.raises(RuntimeError, match="fingerprint mismatch"):
+            of._verify_ed25519_signature(msg, sig, pub_p)
+
+    # Restore perms for tmp_path cleanup
+    for p in (pub_p, unsafe_pub, pin_file):
         os.chmod(p, 0o600)

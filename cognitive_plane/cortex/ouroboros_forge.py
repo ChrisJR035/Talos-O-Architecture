@@ -294,59 +294,30 @@ def _resolve_mechanic_pubkey_path(explicit_pubkey: Path | str | None = None) -> 
     return Path("/run/secrets/talos_mechanic_ed25519.pub")
 
 
-def _load_trusted_ed25519_pubkey(pubkey_path: Path) -> bytes:
-    """Open Ed25519 public key with O_NOFOLLOW, S_ISREG, owner check, and non-group/world-writable guard."""
-    fd = os.open(str(pubkey_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+def _import_ed25519_trust():
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise RuntimeError(f"Ed25519 public key is not a regular file: {pubkey_path}")
-        allowed_uids = {0, os.getuid()}
-        if st.st_uid not in allowed_uids:
-            raise RuntimeError(f"Ed25519 public key owner mismatch (uid={st.st_uid}): {pubkey_path}")
-        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            raise RuntimeError(f"Ed25519 public key is group/world writable: {pubkey_path}")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            return fh.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
+        from governance import ed25519_trust as _mod
+        return _mod
+    except ImportError:
+        from cognitive_plane.governance import ed25519_trust as _mod
+        return _mod
+
+
+def _load_trusted_ed25519_pubkey(pubkey_path: Path) -> bytes:
+    """Delegate Ed25519 public key loading to canonical governance.ed25519_trust (Wave 20B-1b G-03)."""
+    return _import_ed25519_trust().load_trusted_ed25519_pubkey(Path(pubkey_path))
 
 
 def _verify_ed25519_signature(message: bytes, signature_bytes: bytes, pubkey_path: Path) -> bool:
-    pem_bytes = _load_trusted_ed25519_pubkey(pubkey_path)
-    try:
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
-        pub = serialization.load_pem_public_key(pem_bytes)
-        if not isinstance(pub, Ed25519PublicKey):
-            raise TypeError("Public key is not an Ed25519PublicKey.")
-        pub.verify(signature_bytes, message)
-        return True
-    except ImportError:
-        with tempfile.TemporaryDirectory(prefix="talos_forge_ed25519_") as td:
-            os.chmod(td, 0o700)
-            msg_p = Path(td) / "msg.bin"
-            sig_p = Path(td) / "sig.bin"
-            pub_p = Path(td) / "pub.pem"
-            msg_p.write_bytes(message)
-            sig_p.write_bytes(signature_bytes)
-            pub_p.write_bytes(pem_bytes)
-            proc = subprocess.run(
-                [
-                    "openssl", "pkeyutl", "-verify", "-pubin",
-                    "-inkey", str(pub_p), "-rawin",
-                    "-in", str(msg_p), "-sigfile", str(sig_p),
-                ],
-                capture_output=True,
-                check=False,
-            )
-            return proc.returncode == 0
-    except Exception as exc:
-        _emit_forge_stderr("CRITICAL", "Ed25519 signature verification failed", error=str(exc))
-        return False
+    """Delegate Ed25519 verification to canonical governance.ed25519_trust (Wave 20B-1b G-03)."""
+    return _import_ed25519_trust().verify_ed25519_signature(
+        message,
+        signature_bytes,
+        Path(pubkey_path),
+        on_crypto_error=lambda exc: _emit_forge_stderr(
+            "CRITICAL", "Ed25519 signature verification failed", error=str(exc)
+        ),
+    )
 
 
 def sha256_file(path: Path) -> str:
