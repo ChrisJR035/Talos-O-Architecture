@@ -216,3 +216,99 @@ def test_wave20b3a_sharded_bloom_priority_routing() -> None:
     assert fb["bloom_candidates"] == 0
     fb_cos = float(_np.dot(fb["vector"], vals[0]) / (_np.linalg.norm(fb["vector"]) + 1e-9))
     assert fb_cos > 0.45
+
+
+def test_wave20c1b_aletheia_hybrid_guard_and_blas_hrr_speedup() -> None:
+    """Wave 20C-1b (P0-3): verify BLAS HRR exactness + T1 (<10ms) latency, hybrid verify_aletheia guard & causal_hash wiring."""
+    import time as _time
+    from unittest import mock as _mock
+    import numpy as _np
+    from cortex import holographic_memory as _hm
+
+    # 1. BLAS projection exactness vs packed chunked reference + read-only guard + T1 (<10 ms) p99 latency
+    rng = _np.random.default_rng(20270101)
+    vecs = ecb._sample_unit_matrix(rng, 50)
+    ham = ecb.HolographicAssociativeMemory(
+        genesis_text="Wave20C1b_BLAS_Parity",
+        tls2_shm_path=ecb.ISOLATED_TLS2_PATH,
+    )
+    assert ham._proj_f32 is not None
+    assert ham._proj_f32.flags.writeable is False
+    assert ham.status_report()["proj_bytes"] == 2_621_440
+
+    fast_fwd = ham._project_to_hypercomplex(vecs[0])
+    fast_bwd = ham.project_to_latent(fast_fwd)
+    saved_cache = ham._proj_f32
+    try:
+        ham._proj_f32 = None
+        ref_fwd = ham._project_to_hypercomplex(vecs[0])
+        ref_bwd = ham.project_to_latent(ref_fwd)
+    finally:
+        ham._proj_f32 = saved_cache
+    assert _np.allclose(fast_fwd, ref_fwd, atol=1e-4, rtol=1e-4)
+    assert _np.allclose(fast_bwd, ref_bwd, atol=1e-4, rtol=1e-4)
+
+    assert ham.remember(vecs[0], vecs[1], t_cpu=45.0, dT_dt=0.0, causal_hash="warm") is True
+    assert ham.verify_aletheia(0, True, causal_hash="warm", t_cpu=45.0) == 1
+    lat_us = []
+    for i in range(50):
+        t0 = _time.perf_counter_ns()
+        res = ham.recall(vecs[i], t_cpu=45.0, dT_dt=0.0)
+        lat_us.append((_time.perf_counter_ns() - t0) / 1000.0)
+        assert res["valid"] is True
+    p99_us = float(_np.percentile(lat_us, 99))
+    assert p99_us < 10_000.0, f"Expected T1 CPU HRR recall p99 < 10,000 us, got {p99_us:.1f} us"
+
+    # 2. Hybrid verify_aletheia guard survives 7.5 Hz / 90 s pacing dip (0 drops) and faults only on >1250 ticks AND >180 s
+    ham_guard = ecb.HolographicAssociativeMemory(
+        genesis_text="Wave20C1b_HybridGuard",
+        tls2_shm_path=ecb.ISOLATED_TLS2_PATH,
+    )
+    # Consume step_admitted=0 slot first
+    assert ham_guard.remember(vecs[0], vecs[1], t_cpu=45.0, dT_dt=0.0, causal_hash="boot0") is True
+    assert ham_guard.verify_aletheia(0, True, causal_hash="boot0", t_cpu=45.0) == 1
+
+    # Admit un-tagged engram; simulate 90 s wall time (> old 60 s cliff) at 7.5 Hz (499 -> 500 ticks)
+    assert ham_guard.remember(vecs[2], vecs[3], t_cpu=45.0, dT_dt=0.0, causal_hash=None) is True
+    ham_guard.shadow_buffer[0]["admitted_ns"] -= 90_000_000_000
+    ham_guard.cognitive_step_clock = ham_guard.shadow_buffer[0]["step_admitted"] + (_hm.SHADOW_BUFFER_MATURATION_TICKS - 1)
+    assert ham_guard.verify_aletheia(0, True, t_cpu=45.0) == 1
+    assert ham_guard.metrics["aletheia_expired_unmatured"] == 0
+    assert ham_guard.metrics["shadow_expired"] == 0
+
+    # Orphan hash-tagged engram: >180 s wall time alone (age_ticks <= 1250) must NOT expire yet
+    assert ham_guard.remember(vecs[4], vecs[5], t_cpu=45.0, dT_dt=0.0, causal_hash="orphan_h") is True
+    ham_guard.shadow_buffer[0]["admitted_ns"] -= 190_000_000_000
+    ham_guard.cognitive_step_clock = ham_guard.shadow_buffer[0]["step_admitted"] + 600
+    assert ham_guard.verify_aletheia(0, True, t_cpu=45.0) == 0
+    assert ham_guard.metrics["aletheia_expired_unmatured"] == 0
+    assert len(ham_guard.shadow_buffer) == 1
+
+    # Once BOTH age_ticks > 1250 AND age_wall_s > 180 s hold, expire cleanly and emit ALETHEIA_EXPIRED_UNMATURED
+    ham_guard.cognitive_step_clock = ham_guard.shadow_buffer[0]["step_admitted"] + _hm.SHADOW_BUFFER_EXPIRE_TICKS
+    logged_subsystems = []
+    orig_emit = _hm.emit_log
+
+    def _capture_emit(level, subsystem, message, **kwargs):
+        logged_subsystems.append(subsystem)
+        return orig_emit(level, subsystem, message, **kwargs)
+
+    with _mock.patch.object(_hm, "emit_log", side_effect=_capture_emit):
+        assert ham_guard.verify_aletheia(0, True, t_cpu=45.0) == 0
+    assert ham_guard.metrics["aletheia_expired_unmatured"] == 1
+    assert ham_guard.metrics["shadow_expired"] == 1
+    assert "ALETHEIA_EXPIRED_UNMATURED" in logged_subsystems
+
+    # 3. Verify iadcs_kernel.py::think_step propagates causal_hash into both remember() and verify_aletheia()
+    ik_tree = ast.parse((_REPO_ROOT / "cognitive_plane/cortex/iadcs_kernel.py").read_text(encoding="utf-8"))
+    think_fn = next(n for n in ast.walk(ik_tree) if isinstance(n, ast.FunctionDef) and n.name == "think_step")
+    rem_has_kw = False
+    ver_has_kw = False
+    for node in ast.walk(think_fn):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            kw_names = {kw.arg for kw in node.keywords}
+            if node.func.attr == "remember" and "causal_hash" in kw_names:
+                rem_has_kw = True
+            if node.func.attr == "verify_aletheia" and "causal_hash" in kw_names:
+                ver_has_kw = True
+    assert rem_has_kw and ver_has_kw, "iadcs_kernel.py::think_step must pass causal_hash to remember() and verify_aletheia()"

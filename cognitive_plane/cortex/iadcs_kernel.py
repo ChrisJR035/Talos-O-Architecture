@@ -1411,6 +1411,7 @@ class IADCS_Engine:
         )
 
         if self.ham is not None:
+            step_causal_hash = None
             if sat < 0.20 and self.physics.r_kura < 0.30:
                 prov = self.classify_interoceptive_provenance(t_cpu, self.is_quiescent_heat_shock, sat, self.physics.r_kura)
                 if prov == "METABOLIC_PACING":
@@ -1426,8 +1427,14 @@ class IADCS_Engine:
             # Wave 20B-2c (M2-A): Odd step_count % 10 == 9 aligns with odd-tick COMPRESSION phase (1 Hz @ 10 Hz)
             elif (triadic_value * sat) > 0.35 or (self.step_count % 10 == 9 and phase == "COMPRESSION"):
                 z_mem = self.latent_store.snapshot()
-                self.ham.remember(z_mem, z_mem, t_cpu, dT_dt_c)
-            self.ham.verify_aletheia(0 if self.physics.r_kura >= 0.15 else 1, t_cpu < 85.0, t_cpu=t_cpu)
+                step_causal_hash = f"iadcs_step:{self.step_count}"
+                self.ham.remember(z_mem, z_mem, t_cpu, dT_dt_c, causal_hash=step_causal_hash)
+            self.ham.verify_aletheia(
+                0 if self.physics.r_kura >= 0.15 else 1,
+                t_cpu < 85.0,
+                causal_hash=step_causal_hash,
+                t_cpu=t_cpu,
+            )
 
         # Non-degenerate complexity proxy using pre_norm_energy + log(R_eff) (A09xV01)
         pre_e = float(getattr(self.ham, "pre_norm_energy", 0.0)) if self.ham else 0.0

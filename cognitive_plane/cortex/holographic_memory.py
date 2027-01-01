@@ -29,7 +29,10 @@ DIM_HYPER = 10240
 DIM_COMPLEX = DIM_HYPER // 2  # 5120 complex64 modes
 DIM_LATENT = 1024
 SHADOW_BUFFER_MAXLEN = 1024
-SHADOW_BUFFER_TTL_NS = 60_000_000_000  # 60 s retention cap (A03xV07)
+SHADOW_BUFFER_MATURATION_TICKS = 500
+SHADOW_BUFFER_EXPIRE_TICKS = int(SHADOW_BUFFER_MATURATION_TICKS * 2.5)  # 1,250 ticks (Wave 20C-1b hybrid guard)
+SHADOW_BUFFER_TTL_NS = 180_000_000_000  # 180 s hybrid wall-clock guard (Wave 20C-1b; replaces 60 s cliff)
+ALETHEIA_EXPIRE_LOG_RATE_LIMIT_NS = 1_000_000_000  # 1.0 s fault log rate limit
 DEFERRAL_RING_MAXLEN = 256             # Q-32: 256 x 4 KiB FP16 concept/value pairs == 1.00 MiB exact cap
 DEFERRAL_COMMIT_TEMP_C = 80.0          # Q-32: drain benign deferred engrams once T_die <= 80.0C
 TRAUMA_SIDECAR_MAXLEN = 512            # Q-38: bounded provenance sidecar for cool-valley extinction
@@ -162,6 +165,7 @@ class HolographicAssociativeMemory:
             "rem_success": 0,
             "rem_aborted": 0,
             "shadow_expired": 0,
+            "aletheia_expired_unmatured": 0,
             "aletheia_committed": 0,
             "aletheia_deferred": 0,
             "aletheia_rejected": 0,
@@ -206,6 +210,12 @@ class HolographicAssociativeMemory:
         self.proj_scale = float(math.sqrt(3.0 / float(self.dim)))
         self.proj_packed = self._build_packed_achlioptas(proj_rng)
         self._unpack_lut = self._build_unpack_lut(self.proj_scale)
+        # Wave 20C-1b: Read-only 40.0 MiB contiguous FP32 BLAS cache unpacked once from 2.50 MiB packed ternary
+        self._proj_f32 = np.ascontiguousarray(
+            self._unpack_lut[self.proj_packed].reshape(DIM_LATENT, self.dim),
+            dtype=np.float32,
+        )
+        self._proj_f32.setflags(write=False)
 
         # Read-only 256B TLS2 telemetry handle
         self._tls2_reader = _ReadOnlyTLS2Telemetry(shm_path=tls2_shm_path)
@@ -215,6 +225,8 @@ class HolographicAssociativeMemory:
         self.last_escape_hatch_trigger = 0.0
         self.shadow_buffer: collections.deque = collections.deque(maxlen=SHADOW_BUFFER_MAXLEN)
         self.cognitive_step_clock = 0
+        self._last_aletheia_expire_log_ns = 0
+        self._aletheia_expire_log_suppressed = 0
 
         # Chained Epoch Ledger (A11xV11: replaces cyclic 16-step array roll)
         self.episodic_count = 0
@@ -355,10 +367,13 @@ class HolographicAssociativeMemory:
 
     def _project_to_hypercomplex(self, latent: np.ndarray) -> np.ndarray:
         """
-        Chunked 2-bit ternary Achlioptas forward projection: (1024,) -> (5120,) complex64.
-        Never materializes an 80 MiB FP64 matrix.
+        Wave 20C-1b: Vectorized float32 BLAS Achlioptas forward projection: (1024,) -> (5120,) complex64.
+        Uses immutable 40.0 MiB FP32 cache unpacked once from 2.50 MiB packed ternary (never 80 MiB FP64).
         """
         x = self._validate_latent("latent", latent)
+        if self._proj_f32 is not None:
+            out = np.ascontiguousarray(x @ self._proj_f32, dtype=np.float32)
+            return out.view(np.complex64).copy()
         out = np.zeros(self.dim, dtype=np.float32)
         for r0 in range(0, DIM_LATENT, 64):
             r1 = min(DIM_LATENT, r0 + 64)
@@ -368,12 +383,14 @@ class HolographicAssociativeMemory:
 
     def project_to_latent(self, hypercomplex: np.ndarray) -> np.ndarray:
         """
-        Chunked 2-bit ternary Achlioptas transpose projection: (5120,) complex64 -> (1024,) float32.
+        Wave 20C-1b: Vectorized float32 BLAS Achlioptas transpose projection: (5120,) complex64 -> (1024,) float32.
         """
         hc = np.ascontiguousarray(hypercomplex, dtype=np.complex64)
         if hc.shape != (self.dim_complex,):
             raise ValueError(f"Expected ({self.dim_complex},) complex64, got {hc.shape}")
-        hr = hc.view(np.float32)
+        hr = np.ascontiguousarray(hc.view(np.float32), dtype=np.float32)
+        if self._proj_f32 is not None:
+            return np.ascontiguousarray(self._proj_f32 @ hr, dtype=np.float32)
         out = np.empty(DIM_LATENT, dtype=np.float32)
         for r0 in range(0, DIM_LATENT, 64):
             r1 = min(DIM_LATENT, r0 + 64)
@@ -659,16 +676,44 @@ class HolographicAssociativeMemory:
             self.cognitive_step_clock += 1
             now_ns = time.monotonic_ns()
 
-            while self.shadow_buffer and (now_ns - self.shadow_buffer[0]["admitted_ns"]) > SHADOW_BUFFER_TTL_NS:
-                expired = self.shadow_buffer.popleft()
-                self.metrics["shadow_expired"] += 1
-                emit_log("WARNING", "ALETHEIA", "Expired unverified shadow engram (>60s TTL)", step=expired["step_admitted"])
-
+            # Wave 20C-1b: Hybrid maturation expiration guard — require BOTH age_ticks > 2.5x maturation_ticks
+            # (1,250) AND age_wall_s > 180.0 s before expiring an unmatured engram, emitting rate-limited fault events.
             to_process = []
             remaining = collections.deque(maxlen=SHADOW_BUFFER_MAXLEN)
             for item in self.shadow_buffer:
+                age_ticks = int(self.cognitive_step_clock - item["step_admitted"])
+                age_wall_ns = int(now_ns - item["admitted_ns"])
                 is_hash_match = (causal_hash is not None and item.get("causal_hash") == causal_hash)
-                is_matured = (item["step_admitted"] == 0) or ((self.cognitive_step_clock - item["step_admitted"]) >= 500)
+                item_has_hash = item.get("causal_hash") is not None
+
+                if (not is_hash_match) and (age_ticks > SHADOW_BUFFER_EXPIRE_TICKS) and (age_wall_ns > SHADOW_BUFFER_TTL_NS):
+                    self.metrics["shadow_expired"] += 1
+                    self.metrics["aletheia_expired_unmatured"] += 1
+                    if (
+                        self._last_aletheia_expire_log_ns == 0
+                        or (now_ns - self._last_aletheia_expire_log_ns) >= ALETHEIA_EXPIRE_LOG_RATE_LIMIT_NS
+                    ):
+                        suppressed = self._aletheia_expire_log_suppressed
+                        self._aletheia_expire_log_suppressed = 0
+                        self._last_aletheia_expire_log_ns = now_ns
+                        emit_log(
+                            "WARNING",
+                            "ALETHEIA_EXPIRED_UNMATURED",
+                            "Expired unmatured shadow engram beyond hybrid tick+wall guard",
+                            step_admitted=int(item["step_admitted"]),
+                            age_ticks=age_ticks,
+                            age_wall_s=round(age_wall_ns / 1e9, 2),
+                            causal_hash=item.get("causal_hash"),
+                            suppressed_since_last=suppressed,
+                            total_expired=self.metrics["aletheia_expired_unmatured"],
+                        )
+                    else:
+                        self._aletheia_expire_log_suppressed += 1
+                    continue
+
+                is_matured = (not item_has_hash) and (
+                    (item["step_admitted"] == 0) or (age_ticks >= SHADOW_BUFFER_MATURATION_TICKS)
+                )
                 if is_hash_match or is_matured:
                     to_process.append(item)
                 else:
