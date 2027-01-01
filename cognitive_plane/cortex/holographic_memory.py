@@ -174,8 +174,10 @@ class HolographicAssociativeMemory:
             "z3_privacy_masked": 0,
         }
 
-        # Unitary Complex Manifold working trace (40 KiB) + P0-3/Q-50 40 KiB 4-bit Counting SBC Trauma Filter
+        # Unitary Complex Manifold working trace (40 KiB unit-norm view) + Wave 20B-2b (M1) 40 KiB
+        # unnormalized running-sum accumulator + P0-3/Q-50 40 KiB 4-bit Counting SBC Trauma Filter
         # B=64 blocks x L=1,280 slots = 81,920 4-bit saturating counters packed into 40,960 bytes (40.00 KiB exact)
+        self._trace_accum = np.zeros(self.dim_complex, dtype=np.complex64)
         self.trace = np.zeros(self.dim_complex, dtype=np.complex64)
         self.trauma_sbc_blocks = 64
         self.trauma_sbc_slots = 1280
@@ -575,18 +577,39 @@ class HolographicAssociativeMemory:
             return True
 
     def _commit_fractal_node_unlocked(self, fractal_node: np.ndarray, dT_dt: float):
+        """
+        Wave 20B-2b (M1): Unnormalized running-sum accumulation into _trace_accum (40 KiB complex64)
+        eliminating iterative-normalization exponential amnesia (0.703^k -> 0.994^k, BIBO K_eff ~ 83.65 <= 96)
+        while maintaining unit-normalized self.trace readout view and true sqrt(K_eff) pre_norm_energy.
+        """
         gamma_t = min(0.999, max(0.1, self.gamma_opt * math.exp(-self.beta * max(0.0, float(dT_dt)))))
         lambda_decay = 0.995
-        proposed = (np.float32(lambda_decay * gamma_t) * self.trace) + fractal_node
-        proposed = self.normalize(proposed, track_energy=True)
-        if float(np.std(proposed)) < 1e-6:
+        base_accum = (
+            self._trace_accum
+            if float(np.linalg.norm(self._trace_accum)) > 1e-9
+            else self.trace
+        )
+        proposed_accum = ((np.float32(lambda_decay * gamma_t) * base_accum) + fractal_node).astype(np.complex64)
+        accum_norm = float(np.linalg.norm(proposed_accum))
+        if not math.isfinite(accum_norm):
+            raise ValueError("Non-finite holographic working-trace accumulator detected.")
+        if accum_norm > 1e4:
+            proposed_accum = (proposed_accum * np.float32(1e4 / accum_norm)).astype(np.complex64)
+            accum_norm = 1e4
+        self.pre_norm_energy = accum_norm
+        normalized_view = self.normalize(proposed_accum, track_energy=False)
+        if float(np.std(normalized_view)) < 1e-6:
             frac = (
                 self.rng.standard_normal(self.dim_complex)
                 + 1j * self.rng.standard_normal(self.dim_complex)
             ).astype(np.complex64) * np.float32(0.05)
-            self.trace = self.normalize(proposed + frac, track_energy=True)
+            proposed_accum = (proposed_accum + frac).astype(np.complex64)
+            self.pre_norm_energy = float(np.linalg.norm(proposed_accum))
+            self._trace_accum = proposed_accum
+            self.trace = self.normalize(proposed_accum, track_energy=False)
         else:
-            self.trace = proposed
+            self._trace_accum = proposed_accum
+            self.trace = normalized_view
         self.episodic_count += 1
         self.metrics["aletheia_committed"] += 1
 
@@ -703,16 +726,24 @@ class HolographicAssociativeMemory:
             rebound_pair = self.bind(hyper_concept, hyper_val)
             b_0 = self._epoch_rotate(rebound_pair, self.epoch_vector)
             b0_64 = b_0.astype(np.complex128)
-            tr_64 = self.trace.astype(np.complex128)
+            base_tr = (
+                self._trace_accum
+                if float(np.linalg.norm(self._trace_accum)) > 1e-9
+                else self.trace
+            )
+            tr_64 = base_tr.astype(np.complex128)
             denom = float(np.vdot(b0_64, b0_64).real)
             if denom < 1e-12:
                 return False
             alpha = np.vdot(b0_64, tr_64) / denom
             residual_64 = tr_64 - (alpha * b0_64)
             if float(np.linalg.norm(residual_64)) > 1e-3:
-                self.trace = self.normalize(residual_64.astype(np.complex64), track_energy=True)
+                self._trace_accum = residual_64.astype(np.complex64)
+                self.trace = self.normalize(self._trace_accum, track_energy=True)
             else:
+                self._trace_accum = np.zeros(self.dim_complex, dtype=np.complex64)
                 self.trace = np.zeros(self.dim_complex, dtype=np.complex64)
+                self.pre_norm_energy = 0.0
             self.metrics["engram_purges"] += 1
             emit_log("INFO", "ALETHEIA", "Exact orthogonal false-engram purge completed.")
             return True
@@ -876,7 +907,13 @@ class HolographicAssociativeMemory:
                 weight = np.float32(math.pow(gamma_decay, n - i - 1))
                 complex_sum += weight * self._epoch_rotate(self.normalize(self._unit_phasor(hyper_z)), self.epoch_vector)
             z_digest = self.normalize(complex_sum)
-            self.trace = self.normalize(self.trace + z_digest, track_energy=True)
+            base_accum = (
+                self._trace_accum
+                if float(np.linalg.norm(self._trace_accum)) > 1e-9
+                else self.trace
+            )
+            self._trace_accum = (base_accum + z_digest).astype(np.complex64)
+            self.trace = self.normalize(self._trace_accum, track_energy=True)
             self.episodic_count += n
             return z_digest
 
@@ -979,7 +1016,11 @@ class HolographicAssociativeMemory:
                     purified += self._epoch_rotate(echo, h_c)
                 if float(np.linalg.norm(purified)) < 1e-8:
                     return False
-                self.trace = self.normalize(self._epoch_rotate(purified, self.epoch_vector))
+                prev_scale = max(1.0, float(np.linalg.norm(self._trace_accum)))
+                unit_purified = self.normalize(self._epoch_rotate(purified, self.epoch_vector))
+                self._trace_accum = (unit_purified * np.float32(prev_scale)).astype(np.complex64)
+                self.pre_norm_energy = float(np.linalg.norm(self._trace_accum))
+                self.trace = unit_purified
             return True
 
     def rem_sleep_collapse(self, min_episodes: int = 10) -> bool:
@@ -997,7 +1038,12 @@ class HolographicAssociativeMemory:
                 return False
 
             old_epoch = self.epoch_vector
-            semantic_core = self.unbind(self.trace, old_epoch)
+            base_rem = (
+                self._trace_accum
+                if float(np.linalg.norm(self._trace_accum)) > 1e-9
+                else self.trace
+            )
+            semantic_core = self.unbind(base_rem, old_epoch)
 
             # Full-spectrum soft-threshold unitary shrinkage across all 5,120 modes
             mags = np.abs(semantic_core)
@@ -1015,8 +1061,11 @@ class HolographicAssociativeMemory:
             epoch_salt = self._hash_to_hypervector(f"epoch:{self.epoch_id}")
             new_epoch = self.bind(self.genesis_anchor, epoch_salt)
 
-            # Re-anchor both trace and trauma_registry cleanly into new_epoch
-            self.trace = self.normalize(self._epoch_rotate(pruned_core, new_epoch), strict=True)
+            # Re-anchor both trace accumulator and unit-norm view cleanly into new_epoch
+            consolidated = self.normalize(self._epoch_rotate(pruned_core, new_epoch), strict=True)
+            self._trace_accum = consolidated.copy()
+            self.pre_norm_energy = float(np.linalg.norm(self._trace_accum))
+            self.trace = consolidated
             # 4-bit Counting SBC trauma_registry is epoch-invariant across REM cycles (zero drift)
 
             self.epoch_vector = new_epoch
@@ -1161,8 +1210,9 @@ class HolographicAssociativeMemory:
             self._shard_centroids[self._active_shard_idx] = active["centroid_unit"]
             self.metrics["sharded_stored"] += 1
 
-            # Mirror active shard trace into 40 KiB M0 MALL working trace
-            self.trace = self.normalize(self._epoch_rotate(active["trace"], self.epoch_vector))
+            # Mirror active shard's unnormalized trace into 40 KiB M0 MALL accumulator + unit-norm view
+            self._trace_accum = self._epoch_rotate(active["trace"], self.epoch_vector).astype(np.complex64, copy=True)
+            self.trace = self.normalize(self._trace_accum, track_energy=True)
 
             # Route high-surprise or explicit ROLE_SCAR episodes into decay-exempt replay buffer
             routed_scar = False
@@ -1295,6 +1345,9 @@ class HolographicAssociativeMemory:
         """Attenuate working trace by salience-gated gamma_e while keeping scar_replay_buffer 100% exempt."""
         gamma_e = self.compute_salience_gamma(surprise, virtue_salience, theta=theta)
         with self._lock:
+            if float(np.linalg.norm(self._trace_accum)) > 1e-9:
+                self._trace_accum = (np.float32(gamma_e) * self._trace_accum).astype(np.complex64)
+                self.pre_norm_energy = float(np.linalg.norm(self._trace_accum))
             self.trace = (np.float32(gamma_e) * self.trace).astype(np.complex64)
         return gamma_e
 
@@ -1423,6 +1476,7 @@ class HolographicAssociativeMemory:
                 "epoch_id": self.epoch_id,
                 "episodic_count": self.episodic_count,
                 "trace_norm": float(np.linalg.norm(self.trace)),
+                "trace_accum_norm": float(np.linalg.norm(self._trace_accum)),
                 "trace_bytes": int(self.trace.nbytes),
                 "trauma_norm": float(np.linalg.norm(self.trauma_registry)),
                 "pre_norm_energy": float(self.pre_norm_energy),

@@ -69,3 +69,53 @@ def test_wave20b2a_static_ast_and_portability_hygiene() -> None:
                 assert not (len(node.body) == 1 and isinstance(node.body[0], ast.Pass)), (
                     f"Silent except:pass in {rel}:{node.lineno}"
                 )
+
+
+def test_wave20b2b_m1_unnormalized_running_sum_retention() -> None:
+    """Wave 20B-2b (M1): verify unnormalized running-sum trace eliminates iterative-norm amnesia."""
+    import numpy as _np
+
+    e1 = ecb.eval_e1_working_trace_retention(ks=(32, 96))
+
+    # K=32: jumped from 6e424d8 baseline (Top1=37.50%, oldest=-0.0224, ratio=-0.007, empSNR=4.45)
+    assert e1["K32"]["top1_accuracy"] >= 0.98
+    assert e1["K32"]["oldest_cos"] >= 0.25
+    assert e1["K32"]["early_to_late_ratio"] >= 0.70
+    assert e1["K32"]["empirical_snr"] >= 10.0
+
+    # K=96: jumped from 6e424d8 baseline (Top1=10.42%, oldest=-0.0826, earlyQ1=-0.0036, ratio=-0.018, empSNR=1.55)
+    assert e1["K96"]["top1_accuracy"] >= 0.98
+    assert e1["K96"]["early_q1_cos"] >= 0.18
+    assert e1["K96"]["oldest_cos"] >= 0.12
+    assert e1["K96"]["early_to_late_ratio"] >= 0.60
+    assert e1["K96"]["empirical_snr"] >= 7.30
+
+    # Verify unit-norm self.trace view + growing pre_norm_energy + orthogonal purge stability
+    rng = _np.random.default_rng(20260505)
+    keys = ecb._sample_unit_matrix(rng, 20)
+    vals = ecb._sample_unit_matrix(rng, 20)
+    ham = ecb.HolographicAssociativeMemory(
+        genesis_text="Wave20B2b_M1_Invariants",
+        tls2_shm_path=ecb.ISOLATED_TLS2_PATH,
+    )
+    for i in range(20):
+        tag = f"m1_inv_{i}"
+        assert ham.remember(keys[i], vals[i], t_cpu=45.0, dT_dt=0.0, salience=1.0, causal_hash=tag) is True
+        assert ham.verify_aletheia(posix_exit_code=0, thermal_stable=True, causal_hash=tag, t_cpu=45.0) == 1
+
+    rep = ham.status_report()
+    assert abs(rep["trace_norm"] - 1.0) < 1e-4
+    assert rep["trace_accum_norm"] > 3.5
+    assert abs(rep["pre_norm_energy"] - rep["trace_accum_norm"]) < 1e-4
+
+    # Purge item 10 and verify item 0 (oldest) & item 19 (newest) remain cleanly recalled
+    assert ham.purge_false_engram(keys[10], vals[10]) is True
+    r0 = ham.recall(keys[0])
+    r10 = ham.recall(keys[10])
+    r19 = ham.recall(keys[19])
+    assert r0["valid"] and r10["valid"] and r19["valid"]
+    cos0 = float(_np.dot(r0["vector"], vals[0]) / (_np.linalg.norm(r0["vector"]) + 1e-9))
+    cos10 = float(_np.dot(r10["vector"], vals[10]) / (_np.linalg.norm(r10["vector"]) + 1e-9))
+    cos19 = float(_np.dot(r19["vector"], vals[19]) / (_np.linalg.norm(r19["vector"]) + 1e-9))
+    assert cos0 > 0.35 and cos19 > 0.40
+    assert abs(cos10) < 0.12
