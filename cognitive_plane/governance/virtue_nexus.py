@@ -321,29 +321,67 @@ class ShiftNonceStore:
             chunks.append(blk)
         return self._parse_ledger_lines(b"".join(chunks).decode("utf-8", errors="strict"))
 
-    def _bootstrap_cache(self) -> None:
-        dir_fd = -1
+    @property
+    def _lock_filename(self) -> str:
+        return f".{self.ledger_path.name}.lock"
+
+    def _read_raw_locked(self, dir_fd: int) -> tuple:
         file_fd = -1
         try:
-            dir_fd = self._open_parent_dir_fd(create_if_missing=False)
-            file_fd = os.open(
-                self.ledger_path.name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=dir_fd,
-            )
-            self._validate_file_stat(file_fd)
-            fcntl.flock(file_fd, fcntl.LOCK_SH)
             try:
-                self._cache = self._read_all_locked(file_fd)
-            finally:
-                fcntl.flock(file_fd, fcntl.LOCK_UN)
+                file_fd = os.open(
+                    self.ledger_path.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+            except FileNotFoundError:
+                return b"", set()
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RuntimeError(f"Symlink attack blocked on shift nonce ledger ({self.ledger_path}): ELOOP") from exc
+                raise
+            self._validate_file_stat(file_fd)
+            chunks = []
+            while True:
+                blk = os.read(file_fd, 65536)
+                if not blk:
+                    break
+                chunks.append(blk)
+            raw_bytes = b"".join(chunks)
+            disk_nonces = self._parse_ledger_lines(raw_bytes.decode("utf-8", errors="strict"))
+            return raw_bytes, disk_nonces
+        finally:
+            if file_fd >= 0:
+                os.close(file_fd)
+
+    def _bootstrap_cache(self) -> None:
+        dir_fd = -1
+        lock_fd = -1
+        locked = False
+        try:
+            dir_fd = self._open_parent_dir_fd(create_if_missing=False)
+            try:
+                lock_fd = os.open(
+                    self._lock_filename,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+                self._validate_file_stat(lock_fd)
+                fcntl.flock(lock_fd, fcntl.LOCK_SH)
+                locked = True
+            except FileNotFoundError:
+                lock_fd = -1
+            _, disk_nonces = self._read_raw_locked(dir_fd)
+            self._cache = disk_nonces
         except FileNotFoundError:
             return
         except Exception as exc:
             emit_log("WARNING", "PHRONESIS", "Unable to preload shift nonce ledger; will fail closed on shift", error=str(exc))
         finally:
-            if file_fd >= 0:
-                os.close(file_fd)
+            if locked and lock_fd >= 0:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            if lock_fd >= 0:
+                os.close(lock_fd)
             if dir_fd >= 0:
                 os.close(dir_fd)
 
@@ -364,20 +402,22 @@ class ShiftNonceStore:
             if nonce in self._cache:
                 return False, "replayed_nonce"
             dir_fd = -1
-            file_fd = -1
+            lock_fd = -1
+            locked = False
             try:
                 dir_fd = self._open_parent_dir_fd(create_if_missing=False)
-                file_fd = os.open(
-                    self.ledger_path.name,
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    dir_fd=dir_fd,
-                )
-                self._validate_file_stat(file_fd)
-                fcntl.flock(file_fd, fcntl.LOCK_SH)
                 try:
-                    disk_nonces = self._read_all_locked(file_fd)
-                finally:
-                    fcntl.flock(file_fd, fcntl.LOCK_UN)
+                    lock_fd = os.open(
+                        self._lock_filename,
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        dir_fd=dir_fd,
+                    )
+                    self._validate_file_stat(lock_fd)
+                    fcntl.flock(lock_fd, fcntl.LOCK_SH)
+                    locked = True
+                except FileNotFoundError:
+                    lock_fd = -1
+                _, disk_nonces = self._read_raw_locked(dir_fd)
                 self._cache.update(disk_nonces)
                 if nonce in disk_nonces:
                     return False, "replayed_nonce"
@@ -391,57 +431,101 @@ class ShiftNonceStore:
                 emit_log("CRITICAL", "PHRONESIS", "Shift nonce ledger verification failed; failing closed", error=str(exc))
                 return False, "persistence_error"
             finally:
-                if file_fd >= 0:
-                    os.close(file_fd)
+                if locked and lock_fd >= 0:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                if lock_fd >= 0:
+                    os.close(lock_fd)
                 if dir_fd >= 0:
                     os.close(dir_fd)
 
     def check_and_consume(self, raw_nonce, diff_hash: str = "") -> tuple:
         """
-        Cross-process atomic check-and-persist under flock(LOCK_EX) + offset-0 re-read + fsync.
-        Returns (consumed_ok, reason).
+        Wave 20C-1e-1: Two-phase crash-consistent check-and-persist over a dedicated sibling lock inode:
+        dir_fd -> flock(LOCK_EX) -> re-read & validate -> tmp write -> single fsync(tmp_fd)
+        -> atomic os.replace(..., dir_fd) -> single fsync(dir_fd). Never blindly retries failed fsync.
         """
         nonce, v_reason = self.validate_nonce(raw_nonce)
         if nonce is None:
             return False, v_reason
+        try:
+            from governance.ed25519_trust import canonicalize_jcs
+        except ImportError:
+            from cognitive_plane.governance.ed25519_trust import canonicalize_jcs
+
         with self._lock:
             dir_fd = -1
-            file_fd = -1
+            lock_fd = -1
+            tmp_fd = -1
+            tmp_name = None
+            locked = False
             try:
                 dir_fd = self._open_parent_dir_fd(create_if_missing=True)
-                file_fd = os.open(
-                    self.ledger_path.name,
+                lock_fd = os.open(
+                    self._lock_filename,
                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
                     0o600,
                     dir_fd=dir_fd,
                 )
-                st = self._validate_file_stat(file_fd)
-                created_new = (st.st_size == 0)
-                fcntl.flock(file_fd, fcntl.LOCK_EX)
-                try:
-                    disk_nonces = self._read_all_locked(file_fd)
-                    self._cache.update(disk_nonces)
-                    if nonce in disk_nonces:
-                        return False, "replayed_nonce"
-                    rec = {
-                        "nonce": nonce,
-                        "diff_hash": str(diff_hash),
-                        "consumed_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                    payload = (json.dumps(rec, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
-                    os.lseek(file_fd, 0, os.SEEK_END)
-                    total_written = 0
-                    while total_written < len(payload):
-                        written = os.write(file_fd, payload[total_written:])
-                        if written <= 0:
-                            raise OSError("Short write while persisting shift nonce")
-                        total_written += written
-                    os.fsync(file_fd)
-                    if created_new:
-                        os.fsync(dir_fd)
-                    self._cache.add(nonce)
-                finally:
-                    fcntl.flock(file_fd, fcntl.LOCK_UN)
+                self._validate_file_stat(lock_fd)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                locked = True
+
+                existing_bytes, disk_nonces = self._read_raw_locked(dir_fd)
+                self._cache.update(disk_nonces)
+                if nonce in disk_nonces:
+                    return False, "replayed_nonce"
+
+                nonce_digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()[:16]
+                emit_log(
+                    "INFO",
+                    "PHRONESIS_NONCE",
+                    "Two-phase shift nonce persistence intent",
+                    nonce_sha256=nonce_digest,
+                    phase="intent",
+                )
+
+                rec = {
+                    "nonce": nonce,
+                    "diff_hash": str(diff_hash),
+                    "consumed_at": datetime.now(timezone.utc).isoformat(),
+                    "phase": "committed",
+                }
+                new_line = canonicalize_jcs(rec) + b"\n"
+                if existing_bytes and not existing_bytes.endswith(b"\n"):
+                    new_content = existing_bytes + b"\n" + new_line
+                else:
+                    new_content = existing_bytes + new_line
+
+                tmp_name = f".{self.ledger_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}"
+                tmp_fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                total_written = 0
+                while total_written < len(new_content):
+                    written = os.write(tmp_fd, new_content[total_written:])
+                    if written <= 0:
+                        raise OSError("Short write while staging two-phase shift nonce ledger")
+                    total_written += written
+                # Single-attempt fsync: never blindly retry a failed fsync (Linux clears writeback error once reported)
+                os.fsync(tmp_fd)
+                os.close(tmp_fd)
+                tmp_fd = -1
+
+                os.replace(tmp_name, self.ledger_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                tmp_name = None
+                os.fsync(dir_fd)
+
+                self._cache.add(nonce)
+                emit_log(
+                    "INFO",
+                    "PHRONESIS_NONCE",
+                    "Two-phase shift nonce persisted and directory-synced",
+                    nonce_sha256=nonce_digest,
+                    phase="committed",
+                )
                 return True, "ok"
             except ValueError as exc:
                 emit_log("CRITICAL", "PHRONESIS", "Shift nonce ledger corrupted during consume; failing closed", error=str(exc))
@@ -450,8 +534,17 @@ class ShiftNonceStore:
                 emit_log("CRITICAL", "PHRONESIS", "Shift nonce persistence failed; failing closed", error=str(exc))
                 return False, "persistence_error"
             finally:
-                if file_fd >= 0:
-                    os.close(file_fd)
+                if tmp_fd >= 0:
+                    os.close(tmp_fd)
+                if tmp_name is not None and dir_fd >= 0:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError as cleanup_exc:
+                        emit_log("WARNING", "PHRONESIS_NONCE", "Failed to unlink staged nonce temp file", error=str(cleanup_exc))
+                if locked and lock_fd >= 0:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                if lock_fd >= 0:
+                    os.close(lock_fd)
                 if dir_fd >= 0:
                     os.close(dir_fd)
 
@@ -524,11 +617,17 @@ class LogicTensorNetwork:
             if mechanic_pubkey_path is not None
             else Path("/run/secrets/talos_mechanic_ed25519.pub")
         )
-        self.auto_journal_enabled = (
-            (os.environ.get("TALOS_AUTO_JOURNAL", "0") == "1")
-            if auto_journal_enabled is None
-            else bool(auto_journal_enabled)
-        )
+        is_production = os.environ.get("TALOS_PRODUCTION", "0").strip().lower() in ("1", "true", "yes", "on")
+        if is_production:
+            if auto_journal_enabled is False or os.environ.get("TALOS_AUTO_JOURNAL", "").strip() == "0":
+                raise RuntimeError("Security policy violation: AuditJournal is mandatory and cannot be disabled when TALOS_PRODUCTION=1.")
+            self.auto_journal_enabled = True
+        else:
+            self.auto_journal_enabled = (
+                (os.environ.get("TALOS_AUTO_JOURNAL", "0") == "1")
+                if auto_journal_enabled is None
+                else bool(auto_journal_enabled)
+            )
         self._journal_interval_s = 10.0
         self._last_journal_write_ts = 0.0
         self._shift_nonce_store = ShiftNonceStore(ledger_path=shift_nonce_ledger_path)
@@ -935,15 +1034,20 @@ class LogicTensorNetwork:
     # =========================================================================
     @staticmethod
     def _hash_journal_body(body: dict) -> str:
-        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        try:
+            from governance.ed25519_trust import canonicalize_jcs
+        except ImportError:
+            from cognitive_plane.governance.ed25519_trust import canonicalize_jcs
+        return hashlib.sha256(canonicalize_jcs(body)).hexdigest()
 
     @staticmethod
     def _compute_journal_hmac(hmac_key: bytes, body: dict, entry_hash: str) -> str:
-        """Wave 20B-1d (G-05): domain-separated keyed HMAC-SHA256 over canonical entry body + hash."""
-        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        mac_input = b"TALOS_AUDIT_JOURNAL_V2:" + canonical + b":" + entry_hash.encode("ascii")
-        return hmac.new(hmac_key, mac_input, hashlib.sha256).hexdigest()
+        try:
+            from governance.ed25519_trust import AUDIT_JOURNAL_HMAC_DOMAIN, canonicalize_jcs
+        except ImportError:
+            from cognitive_plane.governance.ed25519_trust import AUDIT_JOURNAL_HMAC_DOMAIN, canonicalize_jcs
+        msg = AUDIT_JOURNAL_HMAC_DOMAIN + canonicalize_jcs(body) + b"\x00" + str(entry_hash).encode("ascii")
+        return hmac.new(hmac_key, msg, hashlib.sha256).hexdigest()
 
     @staticmethod
     def _audit_allowed_uids() -> set:
@@ -2545,9 +2649,11 @@ class LogicTensorNetwork:
             k: v for k, v in manifest_dict.items()
             if k not in {"mechanic_signature", "proposed_projector"}
         }
-        return json.dumps(
-            signed_manifest, sort_keys=True, separators=(",", ":"), allow_nan=False
-        ).encode("utf-8")
+        try:
+            from governance.ed25519_trust import canonicalize_jcs
+        except ImportError:
+            from cognitive_plane.governance.ed25519_trust import canonicalize_jcs
+        return canonicalize_jcs(signed_manifest)
 
     @property
     def architect_pubkey_path(self) -> Path:

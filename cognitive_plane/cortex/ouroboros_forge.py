@@ -413,7 +413,7 @@ def verify_ed25519_forge_manifest(
     signed_body = dict(manifest)
     signed_body.pop("signature_b64", None)
     signed_body.pop("mechanic_signature", None)
-    canonical = json.dumps(signed_body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    canonical = _import_ed25519_trust().canonicalize_jcs(signed_body)
 
     if not _verify_ed25519_signature(canonical, sig_bytes, resolved_pub):
         raise RuntimeError("W4 Gate Denied: Ed25519 signature verification failed.")

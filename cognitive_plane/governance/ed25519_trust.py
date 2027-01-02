@@ -25,6 +25,8 @@ from __future__ import annotations
 import errno
 import hashlib
 import hmac
+import json
+import math
 import os
 import re
 import stat
@@ -35,6 +37,91 @@ from typing import Callable, Optional, Set, Tuple
 
 MAX_PUBKEY_BYTES = 16384
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+SYSTEM_ED25519_PIN_PATH = Path("/etc/talos/trust/ed25519.pin")
+AUDIT_JOURNAL_HMAC_DOMAIN = b"TALOS-O-AUDIT-JOURNAL-V1\x00"
+
+
+def _format_jcs_float(val: float) -> str:
+    """IETF RFC 8785 Section 3.2.2.3 (ECMAScript Number::toString) finite IEEE-754 formatter."""
+    if not math.isfinite(val):
+        raise ValueError(f"RFC 8785 JCS forbids non-finite float: {val!r}")
+    if val == 0.0:
+        return "0"
+    sign = "-" if val < 0.0 else ""
+    raw = repr(abs(val)).lower()
+    if "e" in raw:
+        mant, exp_str = raw.split("e", 1)
+        exp10 = int(exp_str)
+    else:
+        mant = raw
+        exp10 = 0
+    if "." in mant:
+        int_part, frac_part = mant.split(".", 1)
+        digits = int_part + frac_part
+        exp10 -= len(frac_part)
+    else:
+        digits = mant
+    digits = digits.lstrip("0")
+    stripped = digits.rstrip("0")
+    exp10 += len(digits) - len(stripped)
+    digits = stripped
+    k = len(digits)
+    n = exp10 + k
+    if k <= n <= 21:
+        body = digits + ("0" * (n - k))
+    elif 0 < n <= 21:
+        body = digits[:n] + "." + digits[n:]
+    elif -6 < n <= 0:
+        body = "0." + ("0" * (-n)) + digits
+    elif k == 1:
+        e = n - 1
+        body = f"{digits}e{'+' if e >= 0 else '-'}{abs(e)}"
+    else:
+        e = n - 1
+        body = f"{digits[0]}.{digits[1:]}e{'+' if e >= 0 else '-'}{abs(e)}"
+    return sign + body
+
+
+def _serialize_jcs_str(val) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return _format_jcs_float(val)
+    if isinstance(val, str):
+        val.encode("utf-8", errors="strict")
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, (list, tuple)):
+        return "[" + ",".join(_serialize_jcs_str(item) for item in val) + "]"
+    if isinstance(val, dict):
+        parts = []
+        items = []
+        for k, v in val.items():
+            if not isinstance(k, str):
+                raise TypeError(f"RFC 8785 JCS object keys must be strings, got {type(k).__name__}")
+            k.encode("utf-8", errors="strict")
+            items.append((k.encode("utf-16-be"), k, v))
+        items.sort(key=lambda entry: entry[0])
+        for _, k, v in items:
+            parts.append(f"{json.dumps(k, ensure_ascii=False)}:{_serialize_jcs_str(v)}")
+        return "{" + ",".join(parts) + "}"
+    raise TypeError(f"Unsupported type for RFC 8785 JCS canonicalization: {type(val).__name__}")
+
+
+def canonicalize_jcs(obj) -> bytes:
+    """
+    Formal IETF RFC 8785 JSON Canonicalization Scheme (JCS) over UTF-8 (Wave 20C-1e-1).
+    Orders object keys by UTF-16BE code units (resolving astral-plane divergence vs Python sort_keys)
+    and formats numbers per ECMAScript Number::toString.
+    """
+    return _serialize_jcs_str(obj).encode("utf-8", errors="strict")
+
+
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _allowed_trust_uids() -> Set[int]:
@@ -131,19 +218,32 @@ def resolve_ed25519_pubkey_pin(
             return env_val, f"env:{env_key}"
 
     env_pin_path = os.environ.get("TALOS_MECHANIC_PUBKEY_PIN_PATH", "").strip()
-    explicit_pin = bool(env_pin_path)
-    pin_path = Path(env_pin_path) if explicit_pin else (Path.home() / ".talos" / "secrets" / "mechanic_pubkey.sha256")
+    if env_pin_path:
+        candidates = [(Path(env_pin_path), True)]
+    else:
+        candidates = [
+            (SYSTEM_ED25519_PIN_PATH, False),
+            (Path.home() / ".talos" / "secrets" / "mechanic_pubkey.sha256", False),
+        ]
 
-    try:
-        raw_pin, _ = _open_trusted_dir_and_read(
-            pin_path,
-            label="Ed25519 public key pin",
-            allowed_uids=uids,
-            max_bytes=4096,
-        )
-    except FileNotFoundError:
-        if explicit_pin:
-            raise RuntimeError(f"Configured TALOS_MECHANIC_PUBKEY_PIN_PATH does not exist: {pin_path}")
+    raw_pin = None
+    pin_path = None
+    for cand_path, is_explicit in candidates:
+        try:
+            raw_pin, _ = _open_trusted_dir_and_read(
+                cand_path,
+                label="Ed25519 public key pin",
+                allowed_uids=uids,
+                max_bytes=4096,
+            )
+            pin_path = cand_path
+            break
+        except FileNotFoundError:
+            if is_explicit:
+                raise RuntimeError(f"Configured TALOS_MECHANIC_PUBKEY_PIN_PATH does not exist: {cand_path}")
+            continue
+
+    if raw_pin is None or pin_path is None:
         return None, None
 
     token = ""
@@ -162,8 +262,19 @@ def load_trusted_ed25519_pubkey(
     pubkey_path: Path | str,
     *,
     expected_sha256: Optional[str] = None,
+    require_pin: bool = True,
 ) -> bytes:
-    """Load an Ed25519 public key under strict POSIX + optional independent fingerprint pinning."""
+    """
+    Load an Ed25519 public key under strict POSIX + fail-closed SHA-256 fingerprint pinning (Wave 20C-1e-1).
+    Unpinned verification is permitted ONLY when TALOS_DEV_ALLOW_UNPINNED=1 and TALOS_PRODUCTION != 1.
+    """
+    is_prod = _env_truthy("TALOS_PRODUCTION")
+    dev_allow_unpinned = _env_truthy("TALOS_DEV_ALLOW_UNPINNED")
+    if is_prod and dev_allow_unpinned:
+        raise RuntimeError(
+            "Security policy violation: TALOS_DEV_ALLOW_UNPINNED is strictly forbidden when TALOS_PRODUCTION=1."
+        )
+
     p = Path(pubkey_path)
     uids = _allowed_trust_uids()
     pem_bytes, st = _open_trusted_dir_and_read(
@@ -174,17 +285,25 @@ def load_trusted_ed25519_pubkey(
     )
 
     pin_sha, pin_source = resolve_ed25519_pubkey_pin(expected_sha256=expected_sha256, allowed_uids=uids)
-    if pin_sha is not None:
-        if st.st_mode & stat.S_IWUSR:
+    if pin_sha is None:
+        if require_pin and not dev_allow_unpinned:
             raise RuntimeError(
-                f"Pinned Ed25519 public key is owner-writable (S_IWUSR set); lock to 0444/0400: {p}"
+                "Ed25519 public key pin required (fail-closed): no trusted SHA-256 fingerprint pin resolved "
+                "(/etc/talos/trust/ed25519.pin, ~/.talos/secrets/mechanic_pubkey.sha256, or "
+                "TALOS_MECHANIC_PUBKEY_SHA256). Set TALOS_DEV_ALLOW_UNPINNED=1 strictly in non-production tests."
             )
-        actual_sha = hashlib.sha256(pem_bytes).hexdigest()
-        if not hmac.compare_digest(actual_sha, pin_sha):
-            raise RuntimeError(
-                f"Ed25519 public key fingerprint mismatch against {pin_source}: "
-                f"expected {pin_sha}, got {actual_sha}"
-            )
+        return pem_bytes
+
+    if st.st_mode & stat.S_IWUSR:
+        raise RuntimeError(
+            f"Pinned Ed25519 public key is owner-writable (S_IWUSR set); lock to 0444/0400: {p}"
+        )
+    actual_sha = hashlib.sha256(pem_bytes).hexdigest()
+    if not hmac.compare_digest(actual_sha, pin_sha):
+        raise RuntimeError(
+            f"Ed25519 public key fingerprint mismatch against {pin_source}: "
+            f"expected {pin_sha}, got {actual_sha}"
+        )
     return pem_bytes
 
 
@@ -194,6 +313,7 @@ def verify_ed25519_signature(
     pubkey_path: Path | str,
     *,
     expected_sha256: Optional[str] = None,
+    require_pin: bool = True,
     on_crypto_error: Optional[Callable[[Exception], None]] = None,
 ) -> bool:
     """
@@ -201,7 +321,11 @@ def verify_ed25519_signature(
     Trust-policy violations raise RuntimeError/OSError fail-closed; cryptographic
     signature mismatches return False.
     """
-    pem_bytes = load_trusted_ed25519_pubkey(pubkey_path, expected_sha256=expected_sha256)
+    pem_bytes = load_trusted_ed25519_pubkey(
+        pubkey_path,
+        expected_sha256=expected_sha256,
+        require_pin=require_pin,
+    )
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey

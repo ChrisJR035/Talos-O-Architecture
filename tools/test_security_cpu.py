@@ -55,6 +55,7 @@ if str(COG_ROOT) not in sys.path:
     sys.path.insert(0, str(COG_ROOT))
 
 from cortex import ouroboros_forge as of
+from governance import ed25519_trust as et
 from governance import virtue_nexus as vn
 from motor import motor_cortex as mc
 import talos_daemon as td
@@ -87,7 +88,7 @@ def _gen_ed25519_keypair(dir_path: Path, stem: str) -> tuple[Path, Path]:
 
 
 def _sign_manifest_openssl(priv_path: Path, body: dict) -> dict:
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    canonical = et.canonicalize_jcs(body)
     with tempfile.TemporaryDirectory(prefix="talos_w7_sign_") as td_dir:
         msg_p = Path(td_dir) / "msg.bin"
         sig_p = Path(td_dir) / "sig.bin"
@@ -690,10 +691,12 @@ def test_w4_daemon_ingress_rejects_hmac_only_and_force_thermal(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 # 6. W4: Ouroboros Forge Ed25519, MPC canary, replay & read-only TLS2
 # ---------------------------------------------------------------------------
-def test_w4_forge_ed25519_source_elf_mpc_canary_and_tls2(tmp_path: Path) -> None:
+def test_w4_forge_ed25519_source_elf_mpc_canary_and_tls2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if shutil.which("openssl") is None:
         pytest.skip("openssl CLI not installed")
 
+    monkeypatch.setenv("TALOS_DEV_ALLOW_UNPINNED", "1")
+    monkeypatch.setenv("TALOS_PRODUCTION", "0")
     priv_p, pub_p = _gen_ed25519_keypair(tmp_path, "mechanic")
     evil_priv_p, _ = _gen_ed25519_keypair(tmp_path, "attacker")
     nonce_ledger = tmp_path / "forge_nonces.jsonl"
@@ -1199,6 +1202,8 @@ def test_g03_ed25519_trust_key_loader_parity_and_pinning(tmp_path: Path) -> None
         "TALOS_MECHANIC_PUBKEY_SHA256": "",
         "TALOS_ARCHITECT_PUBKEY_SHA256": "",
         "TALOS_MECHANIC_PUBKEY_PIN_PATH": "",
+        "TALOS_DEV_ALLOW_UNPINNED": "1",
+        "TALOS_PRODUCTION": "0",
     }
     with mock.patch.dict(os.environ, clean_env, clear=False):
         # 1. Valid signature & tampered signature parity on both callers
@@ -1268,7 +1273,8 @@ def test_g03_ed25519_trust_key_loader_parity_and_pinning(tmp_path: Path) -> None
             ltn._verify_ed25519_bytes(msg, sig, pub_p)
 
     os.chmod(pub_p, 0o400)
-    with mock.patch.dict(os.environ, {**clean_env, "TALOS_MECHANIC_PUBKEY_PIN_PATH": str(pin_file)}):
+    pinned_env = {**clean_env, "TALOS_DEV_ALLOW_UNPINNED": "", "TALOS_MECHANIC_PUBKEY_PIN_PATH": str(pin_file)}
+    with mock.patch.dict(os.environ, pinned_env):
         assert ltn._verify_ed25519_bytes(msg, sig, pub_p) is True
         assert of._verify_ed25519_signature(msg, sig, pub_p) is True
 
@@ -1377,6 +1383,8 @@ def test_g04_durable_shift_nonces_restart_race_and_integrity(tmp_path: Path) -> 
         "TALOS_ARCHITECT_PUBKEY_SHA256": "",
         "TALOS_MECHANIC_PUBKEY_PIN_PATH": "",
         "TALOS_SHIFT_NONCE_LEDGER": "",
+        "TALOS_DEV_ALLOW_UNPINNED": "1",
+        "TALOS_PRODUCTION": "0",
     }
     with mock.patch.dict(os.environ, clean_env, clear=False):
         ltn_hot = _make_ltn(72.0)
@@ -1794,3 +1802,267 @@ def test_wave20c1d_requirements_cpu_lock_hygiene() -> None:
         assert forbidden not in lowered, f"Forbidden heavy dependency in clean-CPU lockfile: {forbidden}"
     for ln in lines:
         assert "==" in ln, f"Unpinned dependency in requirements-cpu-lock.txt: {ln}"
+
+
+def test_wave20c1e1_ed25519_fail_closed_pinning_and_prod_conflict(tmp_path: Path) -> None:
+    """Wave 20C-1e-1: Ed25519 pinning fails closed by default; TALOS_DEV_ALLOW_UNPINNED forbidden when TALOS_PRODUCTION=1."""
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir(mode=0o700)
+    priv_p, pub_p = _gen_ed25519_keypair(key_dir, "prod_pin")
+    os.chmod(pub_p, 0o400)
+    pub_sha = hashlib.sha256(pub_p.read_bytes()).hexdigest()
+
+    msg = b"wave20c1e1-fail-closed-pin-test"
+    msg_p = tmp_path / "msg.bin"
+    sig_p = tmp_path / "sig.bin"
+    msg_p.write_bytes(msg)
+    REAL_SUBPROCESS_RUN(
+        ["openssl", "pkeyutl", "-sign", "-inkey", str(priv_p), "-rawin", "-in", str(msg_p), "-out", str(sig_p)],
+        check=True,
+        capture_output=True,
+    )
+    sig = sig_p.read_bytes()
+
+    base_env = {
+        "HOME": str(tmp_path),
+        "TALOS_MECHANIC_PUBKEY_SHA256": "",
+        "TALOS_ARCHITECT_PUBKEY_SHA256": "",
+        "TALOS_MECHANIC_PUBKEY_PIN_PATH": "",
+        "TALOS_DEV_ALLOW_UNPINNED": "",
+        "TALOS_PRODUCTION": "",
+    }
+    missing_sys_pin = tmp_path / "nonexistent_etc_pin"
+    with mock.patch.object(et, "SYSTEM_ED25519_PIN_PATH", missing_sys_pin):
+        # 1. Default mode: NO pin resolved -> MUST fail closed
+        with mock.patch.dict(os.environ, base_env, clear=False):
+            with pytest.raises(RuntimeError, match="pin required"):
+                et.verify_ed25519_signature(msg, sig, pub_p)
+
+        # 2. Non-production explicit TALOS_DEV_ALLOW_UNPINNED=1 -> allowed
+        with mock.patch.dict(os.environ, {**base_env, "TALOS_DEV_ALLOW_UNPINNED": "1", "TALOS_PRODUCTION": "0"}):
+            assert et.verify_ed25519_signature(msg, sig, pub_p) is True
+
+        # 3. Conflict: TALOS_PRODUCTION=1 + TALOS_DEV_ALLOW_UNPINNED=1 -> MUST fail closed even with a valid pin
+        with mock.patch.dict(
+            os.environ,
+            {**base_env, "TALOS_PRODUCTION": "1", "TALOS_DEV_ALLOW_UNPINNED": "1", "TALOS_MECHANIC_PUBKEY_SHA256": pub_sha},
+        ):
+            with pytest.raises(RuntimeError, match="forbidden when TALOS_PRODUCTION=1"):
+                et.verify_ed25519_signature(msg, sig, pub_p)
+
+        # 4. Production mode with root/system pin file -> succeeds cleanly
+        sys_pin = tmp_path / "ed25519.pin"
+        sys_pin.write_text(f"{pub_sha}  ed25519.pub\n", encoding="utf-8")
+        os.chmod(sys_pin, 0o444)
+        with mock.patch.object(et, "SYSTEM_ED25519_PIN_PATH", sys_pin):
+            with mock.patch.dict(os.environ, {**base_env, "TALOS_PRODUCTION": "1"}):
+                assert et.verify_ed25519_signature(msg, sig, pub_p) is True
+
+    os.chmod(pub_p, 0o600)
+    os.chmod(sys_pin, 0o600)
+
+
+def test_wave20c1e1_rfc8785_jcs_golden_vectors_and_signed_manifests(tmp_path: Path) -> None:
+    """Wave 20C-1e-1: RFC 8785 JCS UTF-16BE key sorting (astral Unicode) & ECMAScript float formatting."""
+    # Astral Unicode UTF-16BE key order: U+1F600 (0xD83D 0xDE00) < U+E000 < U+FFFD
+    astral_obj = {"\uFFFD": 3, "\uE000": 2, "\U0001F600": 1, "a": 0}
+    jcs_bytes = et.canonicalize_jcs(astral_obj)
+    expected_jcs = '{"a":0,"\U0001F600":1,"\uE000":2,"\uFFFD":3}'.encode("utf-8")
+    assert jcs_bytes == expected_jcs
+    assert jcs_bytes != json.dumps(astral_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    num_obj = {
+        "neg_zero": -0.0,
+        "one_f": 1.0,
+        "small_fixed": 1e-6,
+        "small_exp": 1e-7,
+        "big_fixed": 1e20,
+        "big_exp": 1e21,
+        "frac_exp": 1.5e-7,
+    }
+    assert et.canonicalize_jcs(num_obj) == (
+        b'{"big_exp":1e+21,"big_fixed":100000000000000000000,"frac_exp":1.5e-7,'
+        b'"neg_zero":0,"one_f":1,"small_exp":1e-7,"small_fixed":0.000001}'
+    )
+    with pytest.raises(ValueError):
+        et.canonicalize_jcs({"bad": float("nan")})
+    with pytest.raises(ValueError):
+        et.canonicalize_jcs({"bad": float("inf")})
+
+    ltn = vn.LogicTensorNetwork(skip_vocab_load=True)
+    m_vec = {"\uFFFD": 1.0, "\U0001F600": -0.0, "mechanic_signature": "00" * 64}
+    assert ltn.canonicalize_manifest(m_vec) == '{"\U0001F600":0,"\uFFFD":1}'.encode("utf-8")
+
+    key_dir = tmp_path / "jcs_keys"
+    key_dir.mkdir(mode=0o700)
+    priv_p, pub_p = _gen_ed25519_keypair(key_dir, "jcs_mech")
+    os.chmod(pub_p, 0o400)
+    pub_sha = hashlib.sha256(pub_p.read_bytes()).hexdigest()
+    now_ts = int(time.time())
+    src_sha = "1" * 64
+    signed_m = _sign_manifest_openssl(
+        priv_p,
+        {
+            "mode": "mole",
+            "nonce": "jcs_astral_nonce_1",
+            "timestamp": now_ts,
+            "artifact_sha256": src_sha,
+            "\uFFFD": "last",
+            "\U0001F600": "first",
+        },
+    )
+    with mock.patch.dict(os.environ, {"TALOS_MECHANIC_PUBKEY_SHA256": pub_sha, "TALOS_PRODUCTION": "1", "TALOS_DEV_ALLOW_UNPINNED": ""}):
+        verified = of.verify_ed25519_forge_manifest(
+            signed_m,
+            mode="mole",
+            expected_artifact_sha256=src_sha,
+            pubkey_path=pub_p,
+            consume_nonce=False,
+        )
+        assert verified["nonce"] == "jcs_astral_nonce_1"
+    os.chmod(pub_p, 0o600)
+
+
+def test_wave20c1e1_shift_nonce_two_phase_crash_and_mandatory_prod_journal(tmp_path: Path) -> None:
+    """Wave 20C-1e-1: Two-phase ShiftNonceStore never retries failed fsync or corrupts ledger; TALOS_PRODUCTION=1 mandates AuditJournal."""
+    ledger_p = tmp_path / "shift_nonces.jsonl"
+    store = vn.ShiftNonceStore(ledger_path=ledger_p)
+
+    ok, reason = store.check_and_consume("nonce_phase_1", diff_hash="aa" * 32)
+    assert ok is True and reason == "ok"
+    assert ledger_p.is_file()
+    assert (tmp_path / ".shift_nonces.jsonl.lock").is_file()
+    assert not [p for p in tmp_path.iterdir() if ".tmp." in p.name]
+    rec0 = json.loads(ledger_p.read_text(encoding="utf-8").strip())
+    assert rec0["nonce"] == "nonce_phase_1" and rec0["phase"] == "committed"
+
+    fsync_calls = []
+
+    def _failing_fsync(_fd: int) -> None:
+        fsync_calls.append(_fd)
+        raise OSError(5, "Simulated EIO on fsync")
+
+    with mock.patch.object(os, "fsync", side_effect=_failing_fsync):
+        ok_io, reason_io = store.check_and_consume("nonce_io_fail", diff_hash="bb" * 32)
+    assert ok_io is False and reason_io == "persistence_error"
+    assert len(fsync_calls) == 1, f"Must never blindly retry failed fsync; observed {len(fsync_calls)} calls"
+    assert not [p for p in tmp_path.iterdir() if ".tmp." in p.name]
+    assert len(ledger_p.read_text(encoding="utf-8").splitlines()) == 1
+    assert "nonce_io_fail" not in store.cached_nonces
+
+    barrier = threading.Barrier(8)
+
+    def _race_worker(_i: int) -> bool:
+        barrier.wait(timeout=5.0)
+        s_local = vn.ShiftNonceStore(ledger_path=ledger_p)
+        accepted, _ = s_local.check_and_consume("nonce_8t_race", diff_hash="cc" * 32)
+        return accepted
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        wins = list(ex.map(_race_worker, range(8)))
+    assert sum(1 for w in wins if w) == 1
+
+    with mock.patch.dict(os.environ, {"TALOS_PRODUCTION": "1", "TALOS_AUTO_JOURNAL": ""}):
+        ltn_prod = vn.LogicTensorNetwork(skip_vocab_load=True)
+        assert ltn_prod.auto_journal_enabled is True
+        with pytest.raises(RuntimeError, match="mandatory"):
+            vn.LogicTensorNetwork(skip_vocab_load=True, auto_journal_enabled=False)
+    with mock.patch.dict(os.environ, {"TALOS_PRODUCTION": "1", "TALOS_AUTO_JOURNAL": "0"}):
+        with pytest.raises(RuntimeError, match="mandatory"):
+            vn.LogicTensorNetwork(skip_vocab_load=True)
+
+
+def test_wave20c1e1_offline_constellation_verifier_e2e_and_tamper(tmp_path: Path) -> None:
+    """Wave 20C-1e-1: Standalone tools/verify_constellation_offline.py has zero Talos imports and catches tampering."""
+    verifier_p = REPO_ROOT / "tools/verify_constellation_offline.py"
+    assert verifier_p.is_file()
+    v_src = verifier_p.read_text(encoding="utf-8")
+
+    v_tree = ast.parse(v_src, filename=str(verifier_p))
+    for node in ast.walk(v_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith(("cognitive_plane", "governance", "cortex", "motor", "telemetry_schema"))
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith(("cognitive_plane", "governance", "cortex", "motor", "telemetry_schema"))
+        elif isinstance(node, ast.ExceptHandler):
+            assert node.type is not None
+            assert not (len(node.body) == 1 and isinstance(node.body[0], ast.Pass))
+    assert not re.findall(r"/home/(?!talos(?:/|$))[A-Za-z0-9._-]+", v_src)
+
+    gen_p = tmp_path / "projector_frozen.npy"
+    gen_p.write_bytes(b"SYNTHETIC_GENESIS_TENSOR_BYTES_20C1E1")
+    os.chmod(gen_p, 0o444)
+    gen_pin = tmp_path / "genesis_anchor.sha256"
+    gen_pin.write_text(f"{hashlib.sha256(gen_p.read_bytes()).hexdigest()}  projector_frozen.npy\n", encoding="utf-8")
+
+    key_dir = tmp_path / "ed_keys"
+    key_dir.mkdir(mode=0o700)
+    priv_p, pub_p = _gen_ed25519_keypair(key_dir, "offline")
+    os.chmod(pub_p, 0o400)
+    pub_pin = tmp_path / "ed25519.pin"
+    pub_pin.write_text(f"{hashlib.sha256(pub_p.read_bytes()).hexdigest()}  offline_pub.pem\n", encoding="utf-8")
+
+    manifest_obj = _sign_manifest_openssl(priv_p, {"action": "audit", "\uFFFD": 2, "\U0001F600": 1, "val": 1.0})
+    manifest_p = tmp_path / "signed_manifest.json"
+    manifest_p.write_text(json.dumps(manifest_obj), encoding="utf-8")
+
+    nonce_p = tmp_path / "shift_nonces.jsonl"
+    ns = vn.ShiftNonceStore(ledger_path=nonce_p)
+    assert ns.check_and_consume("offline_nonce_01", diff_hash="11" * 32)[0] is True
+
+    j_dir = tmp_path / "journal"
+    j_dir.mkdir(mode=0o700)
+    sec_dir = tmp_path / "audit_secrets"
+    sec_dir.mkdir(mode=0o700)
+    j_path = j_dir / "AuditJournal.txt"
+    k_path = sec_dir / "audit_hmac.key"
+    h_path = sec_dir / "audit_head.json"
+    k_path.write_bytes(secrets.token_bytes(32))
+    os.chmod(k_path, 0o400)
+
+    ltn = vn.LogicTensorNetwork(
+        audit_journal_path=j_path,
+        audit_hmac_key_path=k_path,
+        audit_head_anchor_path=h_path,
+        skip_vocab_load=True,
+    )
+    ltn.append_audit_journal_entry(np.full(12, 0.90), t_die_c=52.0)
+    ltn.append_audit_journal_entry(np.full(12, 0.92), t_die_c=53.5)
+
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)}
+    cmd = [
+        sys.executable,
+        str(verifier_p),
+        "--repo-root", str(REPO_ROOT),
+        "--genesis-file", str(gen_p),
+        "--genesis-pin", str(gen_pin),
+        "--ed25519-pubkey", str(pub_p),
+        "--ed25519-pin", str(pub_pin),
+        "--manifest", str(manifest_p),
+        "--nonce-ledger", str(nonce_p),
+        "--audit-journal", str(j_path),
+        "--audit-hmac-key", str(k_path),
+        "--audit-head-anchor", str(h_path),
+    ]
+    ok_proc = REAL_SUBPROCESS_RUN(cmd, env=clean_env, capture_output=True, text=True, timeout=20.0, check=False)
+    assert ok_proc.returncode == 0, f"Offline verifier failed:\nSTDOUT={ok_proc.stdout}\nSTDERR={ok_proc.stderr}"
+    rep = json.loads(ok_proc.stdout)
+    assert rep["overall_ok"] is True
+    assert rep["results"]["constellation_lock"]["ok"] is True
+    assert rep["results"]["genesis_anchor"]["ok"] is True
+    assert rep["results"]["ed25519_manifest"]["ok"] is True
+    assert rep["results"]["nonce_ledger"]["entries"] == 1
+    assert rep["results"]["audit_journal"]["entries"] == 2
+
+    first_line = j_path.read_text(encoding="utf-8").splitlines()[0] + "\n"
+    j_path.write_text(first_line, encoding="utf-8")
+    bad_proc = REAL_SUBPROCESS_RUN(cmd, env=clean_env, capture_output=True, text=True, timeout=20.0, check=False)
+    assert bad_proc.returncode != 0
+    bad_rep = json.loads(bad_proc.stdout)
+    assert bad_rep["overall_ok"] is False
+    assert bad_rep["results"]["audit_journal"]["ok"] is False
+    assert "head_anchor_mismatch" in bad_rep["results"]["audit_journal"]["error"]
+
+    for p in (gen_p, pub_p, k_path):
+        os.chmod(p, 0o600)
