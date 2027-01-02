@@ -1,4 +1,4 @@
-# Talos-O Tier 1 & Tier 2 Clean-CPU Test Dependency Lockfile (Wave 20C-1d / P0-5)
+# Talos-O Tier 1 & Tier 2 Clean-CPU Test Dependency Lockfile (Wave 20C-1d / CVE-2025-71176 Patched)
 # Verified on free-threaded Python 3.13.13+ (cpython-313t, Py_GIL_DISABLED=1, GIL_ENABLED=False).
 # Strictly excludes GPU/LLM/NPU runtime wheels (no torch, llama-cpp-python, rocm, cuda, or xrt).
 #
@@ -8,12 +8,14 @@
 #   Tier 3 (Strix Halo Hardware Crucible): tools/test_phase10_readiness.py (requires ROCm/PyTorch/NPU)
 #
 # Usage on a clean CPU host:
-#   python3 -W error::RuntimeWarning -m pytest -v -o addopts="" #       tools/test_phoenix_v2.py tools/test_security_cpu.py tools/test_ham.py tools/test_cognitive_baseline.py
+#   python3 -W error::RuntimeWarning -m pytest -v -o addopts="" \
+#       tools/test_phoenix_v2.py tools/test_security_cpu.py tools/test_ham.py tools/test_cognitive_baseline.py
 #   (Set TALOS_ALLOW_GIL_PYTHON=1 if running Tier 1 on standard GIL Python.)
 iniconfig==2.3.0
 numpy==2.5.1
 packaging==26.2
 pluggy==1.6.0
 psutil==7.1.3
-pytest==8.4.2
+Pygments==2.20.0
+pytest==9.0.3
 PyYAML==6.0.2
