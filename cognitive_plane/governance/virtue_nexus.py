@@ -228,8 +228,13 @@ class ShiftNonceStore:
 
     MAX_NONCE_LEN = 128
 
-    def __init__(self, ledger_path=None):
+    def __init__(self, ledger_path=None, auditd_socket_path=None):
         env_path = os.environ.get("TALOS_SHIFT_NONCE_LEDGER", "").strip()
+        self._auditd_socket_path = (
+            Path(auditd_socket_path)
+            if (auditd_socket_path is not None and ledger_path is None and not env_path)
+            else None
+        )
         if ledger_path is not None:
             self.ledger_path = Path(ledger_path)
         elif env_path:
@@ -238,7 +243,8 @@ class ShiftNonceStore:
             self.ledger_path = Path.home() / ".talos" / "secrets" / "axiomatic_shift_nonces.jsonl"
         self._lock = threading.Lock()
         self._cache = set()
-        self._bootstrap_cache()
+        if self._auditd_socket_path is None:
+            self._bootstrap_cache()
 
     @staticmethod
     def _allowed_uids() -> set:
@@ -398,6 +404,16 @@ class ShiftNonceStore:
         nonce, v_reason = self.validate_nonce(raw_nonce)
         if nonce is None:
             return False, v_reason
+        if self._auditd_socket_path is not None:
+            try:
+                try:
+                    from governance.talos_auditd import AuditdClient
+                except ImportError:
+                    from cognitive_plane.governance.talos_auditd import AuditdClient
+                return AuditdClient(self._auditd_socket_path).check_nonce(nonce)
+            except Exception as exc:
+                emit_log("CRITICAL", "PHRONESIS", "talos-auditd nonce pre-check failed; failing closed", error=str(exc))
+                return False, "auditd_unreachable"
         with self._lock:
             if nonce in self._cache:
                 return False, "replayed_nonce"
@@ -447,6 +463,20 @@ class ShiftNonceStore:
         nonce, v_reason = self.validate_nonce(raw_nonce)
         if nonce is None:
             return False, v_reason
+        if self._auditd_socket_path is not None:
+            try:
+                try:
+                    from governance.talos_auditd import AuditdClient
+                except ImportError:
+                    from cognitive_plane.governance.talos_auditd import AuditdClient
+                ok_remote, reason_remote = AuditdClient(self._auditd_socket_path).consume_nonce(nonce, diff_hash=str(diff_hash))
+                if ok_remote:
+                    with self._lock:
+                        self._cache.add(nonce)
+                return ok_remote, reason_remote
+            except Exception as exc:
+                emit_log("CRITICAL", "PHRONESIS", "talos-auditd nonce consume failed; failing closed", error=str(exc))
+                return False, "auditd_unreachable"
         try:
             from governance.ed25519_trust import canonicalize_jcs
         except ImportError:
@@ -579,6 +609,7 @@ class LogicTensorNetwork:
         shift_nonce_ledger_path=None,
         audit_hmac_key_path=None,
         audit_head_anchor_path=None,
+        auditd_socket_path=None,
     ):
         if virtue_dim != 12:
             raise ValueError(f"Canonical VIRTUE_MAP requires virtue_dim == 12, got {virtue_dim}")
@@ -630,7 +661,16 @@ class LogicTensorNetwork:
             )
         self._journal_interval_s = 10.0
         self._last_journal_write_ts = 0.0
-        self._shift_nonce_store = ShiftNonceStore(ledger_path=shift_nonce_ledger_path)
+        env_auditd_sock = os.environ.get("TALOS_AUDITD_SOCKET", "").strip()
+        self._auditd_socket_path = (
+            Path(auditd_socket_path)
+            if auditd_socket_path is not None
+            else (Path(env_auditd_sock) if env_auditd_sock else None)
+        )
+        self._shift_nonce_store = ShiftNonceStore(
+            ledger_path=shift_nonce_ledger_path,
+            auditd_socket_path=self._auditd_socket_path if shift_nonce_ledger_path is None else None,
+        )
         self._seen_shift_nonces = self._shift_nonce_store.cached_nonces
 
         self.base_rho = float(rho)
@@ -1407,6 +1447,20 @@ class LogicTensorNetwork:
         if not math.isfinite(t_die_c) or not math.isfinite(post_scar_delta_v):
             raise ValueError("t_die_c and post_scar_delta_v must be finite")
 
+        if self._auditd_socket_path is not None and journal_path is None and head_anchor_path is None:
+            try:
+                from governance.talos_auditd import AuditdClient
+            except ImportError:
+                from cognitive_plane.governance.talos_auditd import AuditdClient
+            return AuditdClient(self._auditd_socket_path).append_audit(
+                virtue_scores=scores.tolist(),
+                t_die_c=float(t_die_c),
+                scar_status=str(scar_status),
+                post_scar_delta_v=float(post_scar_delta_v),
+                scar_id=scar_id,
+                anchor_status=str(self.health_state.get("projector_anchor", "unprovisioned")),
+            )
+
         path.parent.mkdir(parents=True, exist_ok=True)
         allowed_uids = self._audit_allowed_uids()
         with self.lock:
@@ -1530,6 +1584,15 @@ class LogicTensorNetwork:
         5. Positive post-scar recovery (post_scar_delta_v > 0) for resolved scars in trailing W window.
         6. Q_0.10(min_i v_i) >= 0.72 across trailing W verified episodes.
         """
+        if self._auditd_socket_path is not None and journal_path is None and head_anchor_path is None:
+            try:
+                try:
+                    from governance.talos_auditd import AuditdClient
+                except ImportError:
+                    from cognitive_plane.governance.talos_auditd import AuditdClient
+                return AuditdClient(self._auditd_socket_path).verify_consensus(window=int(window))
+            except Exception as exc:
+                return False, {"reason": "auditd_unreachable", "error": str(exc)}
         path = Path(journal_path) if journal_path is not None else self.audit_journal_path
         allowed_uids = self._audit_allowed_uids()
         dir_fd = -1

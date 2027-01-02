@@ -1,0 +1,47 @@
+# /etc/systemd/system/talos-auditd.service
+# Talos-O Wave 20C-1e-2: Separate-UID trust & audit custody daemon with TPM 2.0 credential sealing.
+[Unit]
+Description=Talos-O Separate-UID Trust & Audit Custody Daemon (TPM 2.0 Sealed)
+Documentation=https://github.com/ChrisJR035/Talos-O-Architecture
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=talos-omni.service
+
+[Service]
+Type=simple
+User=talos-auditd
+Group=talos-auditd
+SupplementaryGroups=tss
+
+# Hardware TPM 2.0 sealed HMAC key decrypted strictly inside mount-namespace-isolated $CREDENTIALS_DIRECTORY tmpfs
+LoadCredentialEncrypted=audit_journal_hmac:/etc/talos/creds/audit_journal_hmac.cred
+
+RuntimeDirectory=talos-auditd
+RuntimeDirectoryMode=0755
+StateDirectory=talos-auditd
+StateDirectoryMode=0700
+
+Environment=TALOS_AUDITD_SOCKET=/run/talos-auditd/auditd.sock
+Environment=TALOS_AUDITD_STATE_DIR=/var/lib/talos-auditd
+Environment=TALOS_TPM2_NV_HANDLE=0x01500100
+Environment=TPM2TOOLS_TCTI=device:/dev/tpmrm0
+EnvironmentFile=-/etc/talos/auditd.env
+
+ExecStart=/usr/bin/python3 -u /usr/local/libexec/talos-auditd.py
+
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/talos-auditd /run/talos-auditd
+
+[Install]
+WantedBy=multi-user.target

@@ -963,6 +963,7 @@ def test_static_gates_hardened_files() -> None:
         REPO_ROOT / "cognitive_plane/governance/virtue_nexus.py",
         REPO_ROOT / "cognitive_plane/governance/ed25519_trust.py",
         REPO_ROOT / "cognitive_plane/telemetry_schema.py",
+        REPO_ROOT / "cognitive_plane/governance/talos_auditd.py",
         REPO_ROOT / "tools/decode_engram.py",
         REPO_ROOT / "tools/test_security_cpu.py",
     ]
@@ -2066,3 +2067,183 @@ def test_wave20c1e1_offline_constellation_verifier_e2e_and_tamper(tmp_path: Path
 
     for p in (gen_p, pub_p, k_path):
         os.chmod(p, 0o600)
+
+
+def test_wave20c1e2_auditd_so_peercred_isolation_and_credentials_dir(tmp_path: Path) -> None:
+    """Wave 20C-1e-2: Separate-UID talos-auditd loads HMAC from $CREDENTIALS_DIRECTORY, serves LTN & rejects rogue UIDs."""
+    from governance import talos_auditd as ad
+
+    cred_dir = tmp_path / "systemd_creds_tmpfs"
+    cred_dir.mkdir(mode=0o700)
+    hmac_cred = cred_dir / "audit_journal_hmac"
+    hmac_cred.write_bytes(secrets.token_bytes(32))
+    os.chmod(hmac_cred, 0o400)
+
+    # Mirror systemd 262 LoadCredentialEncrypted= semantics: 0444 read-only file inside 0500 private cred dir
+    os.chmod(hmac_cred, 0o444)
+    os.chmod(cred_dir, 0o500)
+    try:
+        loaded_key, key_src = ad.load_auditd_hmac_key(credentials_dir=cred_dir)
+        assert len(loaded_key) == 32
+        assert key_src == "systemd_credential:audit_journal_hmac"
+    finally:
+        os.chmod(cred_dir, 0o700)
+        os.chmod(hmac_cred, 0o600)
+
+    # Writable credential inside $CREDENTIALS_DIRECTORY MUST fail closed; explicit file 0444 MUST fail closed
+    with pytest.raises(RuntimeError, match="strictly read-only"):
+        ad.load_auditd_hmac_key(credentials_dir=cred_dir)
+    os.chmod(hmac_cred, 0o444)
+    with pytest.raises(RuntimeError, match="unsafe group/world permissions"):
+        ad.load_auditd_hmac_key(hmac_key_path=hmac_cred)
+    os.chmod(hmac_cred, 0o400)
+
+    state_dir = tmp_path / "auditd_state"
+    sock_path = tmp_path / "auditd.sock"
+    counter = ad.InMemoryMonotonicCounter(initial=0)
+    engine = ad.AuditCustodyEngine(state_dir, loaded_key, counter=counter, key_source=key_src)
+    daemon = ad.TalosAuditDaemon(sock_path, engine, allowed_uids={os.getuid()})
+    daemon.start_background()
+    try:
+        ltn = vn.LogicTensorNetwork(auditd_socket_path=sock_path, skip_vocab_load=True)
+        for _ in range(5):
+            entry = ltn.append_audit_journal_entry(np.full(12, 0.91), t_die_c=51.5)
+            assert len(entry["entry_hash"]) == 64 and len(entry["entry_hmac"]) == 64
+
+        ok_cons, info_cons = ltn.verify_audit_journal_consensus(window=5)
+        assert ok_cons is True, f"Expected consensus pass via auditd socket: {info_cons}"
+        assert info_cons["entries"] == 5 and info_cons["q10_min_virtue"] >= 0.90
+
+        # Nonce custody over socket: first consume succeeds and bumps monotonic counter; replay rejected
+        assert ltn._shift_nonce_store.check_seen("auditd_shift_01") == (True, "ok")
+        assert ltn._shift_nonce_store.check_and_consume("auditd_shift_01", diff_hash="aa" * 32) == (True, "ok")
+        assert ltn._shift_nonce_store.check_and_consume("auditd_shift_01", diff_hash="aa" * 32) == (False, "replayed_nonce")
+        assert counter.read() == 1
+
+        # Cross-verify auditd's journal with zero-Talos standalone verify_constellation_offline.py
+        verifier_p = REPO_ROOT / "tools/verify_constellation_offline.py"
+        v_proc = REAL_SUBPROCESS_RUN(
+            [
+                sys.executable, str(verifier_p),
+                "--repo-root", str(REPO_ROOT),
+                "--audit-journal", str(state_dir / "AuditJournal.txt"),
+                "--audit-hmac-key", str(hmac_cred),
+                "--audit-head-anchor", str(state_dir / "audit_journal_head.json"),
+                "--nonce-ledger", str(state_dir / "axiomatic_shift_nonces.jsonl"),
+            ],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        assert v_proc.returncode == 0, f"Offline verifier failed on auditd journal: {v_proc.stdout} {v_proc.stderr}"
+    finally:
+        daemon.stop()
+
+    # Unauthorized SO_PEERCRED UID MUST be rejected fail-closed
+    rogue_sock = tmp_path / "auditd_rogue.sock"
+    rogue_daemon = ad.TalosAuditDaemon(
+        rogue_sock,
+        engine,
+        allowed_uids={0},
+        peer_cred_fn=lambda _c: (4242, 65534, 65534),
+    )
+    rogue_daemon.start_background()
+    try:
+        with pytest.raises(RuntimeError, match="peer_uid_denied:65534"):
+            ad.AuditdClient(rogue_sock).health()
+    finally:
+        rogue_daemon.stop()
+        os.chmod(hmac_cred, 0o600)
+
+
+def test_wave20c1e2_auditd_paired_rollback_caught_by_monotonic_counter(tmp_path: Path) -> None:
+    """Wave 20C-1e-2: Paired restoration of BOTH AuditJournal and local head anchor fails closed against monotonic counter."""
+    from governance import talos_auditd as ad
+
+    state_dir = tmp_path / "rollback_state"
+    counter = ad.InMemoryMonotonicCounter(initial=0)
+    engine = ad.AuditCustodyEngine(state_dir, secrets.token_bytes(32), counter=counter)
+
+    for _ in range(5):
+        engine.append_audit(virtue_scores=[0.90] * 12, t_die_c=50.0)
+    receipt_e0 = engine.seal_epoch(reason="epoch_0")
+    assert receipt_e0["monotonic_counter"] == 1
+
+    # Snapshot BOTH AuditJournal.txt AND audit_journal_head.json at counter=1
+    snap_journal = (state_dir / "AuditJournal.txt").read_bytes()
+    snap_anchor = (state_dir / "audit_journal_head.json").read_bytes()
+
+    # Advance journal and seal epoch 1 -> hardware monotonic counter advances to 2
+    engine.append_audit(virtue_scores=[0.91] * 12, t_die_c=51.0)
+    receipt_e1 = engine.seal_epoch(reason="epoch_1")
+    assert receipt_e1["monotonic_counter"] == 2
+    ok_now, _ = engine.verify_consensus(window=5)
+    assert ok_now is True
+
+    # Attacker performs paired rollback restoring BOTH older journal AND matching older local head anchor
+    (state_dir / "AuditJournal.txt").write_bytes(snap_journal)
+    (state_dir / "audit_journal_head.json").write_bytes(snap_anchor)
+
+    # Local hash chain & anchor still match each other, yet monotonic counter catches paired rollback immediately
+    ok_rb, info_rb = engine.verify_consensus(window=5)
+    assert ok_rb is False
+    assert info_rb["reason"] == "monotonic_counter_rollback_detected"
+    assert info_rb["disk_counter"] == 1 and info_rb["hw_counter"] == 2
+    with pytest.raises(RuntimeError, match="monotonic_counter_rollback_detected"):
+        engine.append_audit(virtue_scores=[0.92] * 12, t_die_c=52.0)
+
+
+def test_wave20c1e2_auditd_fss_epoch_ratchet_and_witness_export(tmp_path: Path) -> None:
+    """Wave 20C-1e-2: Schneier-Kelsey forward-secure ratchet destroys prior epoch MAC key and writes JCS witness log."""
+    from governance import talos_auditd as ad
+
+    state_dir = tmp_path / "fss_state"
+    counter = ad.InMemoryMonotonicCounter(initial=0)
+    engine = ad.AuditCustodyEngine(state_dir, secrets.token_bytes(32), counter=counter)
+    engine.append_audit(virtue_scores=[0.92] * 12, t_die_c=49.0)
+
+    k0 = engine._fss_key
+    r0 = engine.seal_epoch(reason="fss_0")
+    k1 = engine._fss_key
+    assert k1 != k0
+    assert r0["epoch"] == 0 and engine._fss_epoch == 1
+
+    # Verify r0 MAC with original k0 succeeds, but post-ratchet k1 cannot verify/forge epoch 0
+    body0 = {k: v for k, v in r0.items() if k != "epoch_mac"}
+    canon0 = ad.canonicalize_jcs(body0)
+    mac_k0 = hmac.new(k0, ad.FSS_WITNESS_HMAC_DOMAIN + canon0, hashlib.sha256).hexdigest()
+    mac_k1 = hmac.new(k1, ad.FSS_WITNESS_HMAC_DOMAIN + canon0, hashlib.sha256).hexdigest()
+    assert hmac.compare_digest(r0["epoch_mac"], mac_k0)
+    assert not hmac.compare_digest(r0["epoch_mac"], mac_k1)
+    assert (state_dir / "epoch_witnesses.jsonl").is_file()
+
+
+def test_wave20c1e2_auditd_unit_tmpfiles_portability_and_hardening() -> None:
+    """Wave 20C-1e-2: systemd unit & tmpfiles enforce UID isolation, TPM2 encrypted creds, ProtectHome=yes & zero user leaks."""
+    sys_dir = REPO_ROOT / "sys_builder/kernel/forge_v80/system"
+    svc = sys_dir / "talos-auditd.service"
+    tmpf = sys_dir / "talos-auditd-tmpfiles.conf"
+    assert svc.is_file() and tmpf.is_file()
+
+    stxt = svc.read_text(encoding="utf-8")
+    for req in (
+        "User=talos-auditd",
+        "Group=talos-auditd",
+        "SupplementaryGroups=tss",
+        "LoadCredentialEncrypted=audit_journal_hmac:/etc/talos/creds/audit_journal_hmac.cred",
+        "ProtectHome=yes",
+        "ProtectSystem=strict",
+        "NoNewPrivileges=yes",
+        "RestrictAddressFamilies=AF_UNIX",
+        "TALOS_TPM2_NV_HANDLE=0x01500100",
+    ):
+        assert req in stxt, f"Missing hardening directive in talos-auditd.service: {req}"
+    assert not re.findall(r"/home/(?!talos(?:/|$))[A-Za-z0-9._-]+", stxt)
+
+    ftxt = tmpf.read_text(encoding="utf-8")
+    assert "d /etc/talos/trust 0755 root root -" in ftxt
+    assert "d /etc/talos/creds 0700 root root -" in ftxt
+    assert "d /var/lib/talos-auditd 0700 talos-auditd talos-auditd -" in ftxt
+    assert "d /run/talos-auditd 0755 talos-auditd talos-auditd -" in ftxt
