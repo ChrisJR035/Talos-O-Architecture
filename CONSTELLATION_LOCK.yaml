@@ -1,7 +1,7 @@
-# Talos-O Four-Repo Constellation & Silicon Lock — Wave 20B-3a Certified
+# Talos-O Four-Repo Constellation & Silicon Lock — Wave 20C-1 Certified (Phase 1 Complete)
 constellation_lock_v1:
-  timestamp_utc: "2027-01-01T03:20:00Z"
-  wave_anchor: "Wave 20B-3a Certified (3e27a15; Waves 18-20B Sealed)"
+  timestamp_utc: "2027-01-02T00:45:00Z"
+  wave_anchor: "Wave 20C-1 Certified (9c3dcb2; Phase 1 Complete; Waves 18-20C-1 Sealed)"
   substrate_profile: "strix_halo_corsair_ai_workstation_300"
   bios: "AXB35-02 3.07"
   os: "Fedora Linux 45 (Workstation Edition)"
@@ -12,7 +12,7 @@ constellation_lock_v1:
     talos_o_architecture:
       remote: "https://github.com/ChrisJR035/Talos-O-Architecture.git"
       branch: "main"
-      commit: "3e27a155b119"
+      commit: "9c3dcb220a80"
       signed_chain_wave18:
         - "e9335a4 (Wave 18A-3: Wayland SCX DSQ_INTERACTIVE, mechanic boot handoff & CONFIG_KEXEC_FILE=y)"
         - "fe10f95 (Wave 18B-Seal: r8003 Forge Provenance Manifest)"
@@ -31,6 +31,15 @@ constellation_lock_v1:
         - "0ca62cf (Wave 20B-2b M1: 40 KiB unnormalized running-sum _trace_accum lifting K=96 Top-1 10.42% -> 100.00%)"
         - "ff31e2a (Wave 20B-2c M2: 2 Hz/10 Hz odd-tick admission parity 0 -> 10/100 & encode_trauma hygiene/dedup)"
         - "3e27a15 (Wave 20B-3a: Optimal 7-probe 128 B Bloom filter & bloom_priority routing lifting K=192 88.02% -> 100.00%)"
+      signed_chain_wave20c1:
+        - "e0014a6 (Wave 20B-3b: Doc-to-reality alignment for Waves 20A-20B-3a)"
+        - "4791e56 (Wave 20C-1a P0-1: Eliminate final silent except:pass in telemetry_schema.py & enforce repo-wide cognitive_plane AST gate)"
+        - "90af149 (Wave 20C-1b P0-3: Hybrid verify_aletheia guard, causal_hash propagation & 24.0x FP32 BLAS HRR speedup)"
+        - "b943173 (Wave 20C-1c P0-4: Phoenix P3 SYSTEMD_WANTS StartLimitBurst=3/60s, flock -n, O_NOFOLLOW JSONL & canary allowlist)"
+        - "5add8a5 (Wave 20C-1d P0-5: Decouple clean-CPU test tier from torch/llama_cpp, pin lockfile & prove runtime GIL_ENABLED=False)"
+        - "3ba3f9f (Wave 20C-1e-1 P0-2a: Fail-closed Ed25519 pinning, RFC 8785 JCS UTF-16BE, two-phase ShiftNonceStore, mandatory prod AuditJournal & offline verifier)"
+        - "ae0dead (Security CVE-2025-71176: Bump pytest 8.4.2 -> 9.0.3 & pin Pygments==2.20.0 in requirements-cpu-lock.txt)"
+        - "9c3dcb2 (Wave 20C-1e-2 P0-2b: Separate-UID talos-auditd, TPM 2.0 LoadCredentialEncrypted, NV monotonic counter 0x01500100 & FSS epoch ratcheting)"
     linux_chimera:
       remote: "https://github.com/ChrisJR035/linux-chimera.git"
       branch: "master"
@@ -71,7 +80,14 @@ constellation_lock_v1:
     phoenix_systemd_dropin: "/etc/systemd/system/talos-omni.service.d/20-phoenix-hook.conf"
     sa010_openssl3_compat: "openssl3-libs-1:3.5.9-1.fc45.x86_64 (dnf userinstalled; OpenSSL 4 used by llama-server)"
     genesis_anchor_pin: "~/.talos/secrets/genesis_anchor.sha256 (0400) -> projector_frozen.npy (0444; cryptographically_verified)"
-    audit_journal_hmac_key: "~/.talos/secrets/audit_journal_hmac.key (0400, 32B host-local Z3; zero bytes tracked)"
+    phoenix_p3_unit: "/etc/systemd/system/talos-phoenix-wedged@.service (SYSTEMD_WANTS, StartLimitBurst=3/60s, TimeoutStartSec=3s)"
+    talos_auditd_service: "/etc/systemd/system/talos-auditd.service (dedicated UID talos-auditd, SupplementaryGroups=tss, ProtectHome=yes)"
+    talos_auditd_socket: "/run/talos-auditd/auditd.sock (SO_PEERCRED UID allowlist; /var/lib/talos-auditd 0700)"
+    audit_journal_hmac_cred: "/etc/talos/creds/audit_journal_hmac.cred (0600 root:root; TPM 2.0 LoadCredentialEncrypted=; operator plaintext removed)"
+    talos_auditd_tpm2_nv_counter: "0x01500100 (TPM 2.0 NV monotonic counter via /dev/tpmrm0; paired-rollback barrier)"
+    talos_omni_auditd_dropin: "/etc/systemd/system/talos-omni.service.d/30-auditd-production.conf (TALOS_AUDITD_SOCKET + TALOS_PRODUCTION=1)"
+    clean_cpu_lockfile: "requirements-cpu-lock.txt (8 pure-CPU pins, pytest==9.0.3, CVE-2025-71176 patched, zero GPU/LLM wheels)"
+    offline_constellation_verifier: "tools/verify_constellation_offline.py (zero-Talos-dependency RFC 8785 JCS & digest verifier)"
     frozen_cognitive_eval: "tools/eval_cognitive_baseline.py (sha256=1ae9d1359bbaccc1)"
   verification_tethers:
     wave17b_security_cpu_pytest: "19/19 PASS (0 XFAIL, 11/11 revert-caught; 572fb14..355f446)"
@@ -85,3 +101,9 @@ constellation_lock_v1:
     wave20b2_cognitive_core: "PASS (a9211b5..ff31e2a; E1 K=96 Top-1 10.42% -> 100.00% empSNR 8.50, E3 0 -> 10/100 parity, E4 ep=0/dup=0/nan=True)"
     wave20b3a_sharded_bloom_routing: "PASS (3e27a15; E2 K=192 2-shard Top-1 88.02% -> 100.00%, oldest +0.0097 -> +0.2466, empSNR 7.61 -> 8.66, p99 -32.0%)"
     wave20b_standalone_cpu_pytest: "40/40 PASS in 62.56 s (3e27a15; test_phoenix_v2 + test_security_cpu + test_ham + test_cognitive_baseline; 0 XFAIL, GIL_ENABLED=False)"
+    wave20c1a_zero_silent_except: "PASS (4791e56; 0 silent except:pass across cognitive_plane/**/*.py, 256 B BiophysicalState ABI PASS)"
+    wave20c1b_blas_hrr_and_aletheia: "PASS (90af149; frozen eval 45.995 s -> 3.680 s [12.5x], E1 K=96 p99 44.13 -> 1.84 ms [24.0x], E2 K=192 p99 45.13 -> 1.92 ms [23.5x], 100.00% Top-1)"
+    wave20c1c_phoenix_p3_hardening: "PASS (b943173; SYSTEMD_WANTS StartLimitBurst=3/60s, flock -n, O_NOFOLLOW json.dumps, 5-trial WCET max 120.60 ms < 1500 ms)"
+    wave20c1d_clean_cpu_nogil: "PASS (5add8a5, ae0dead; torch/llama_cpp/talos_core hard-blocked clean-CPU sandbox PASS, RUNTIME_GIL_VIOLATIONS=0, pytest 9.0.3 CVE-2025-71176 patched)"
+    wave20c1e_trust_and_tpm2_auditd: "PASS (3ba3f9f, 9c3dcb2; fail-closed Ed25519 pin, RFC 8785 JCS, offline verifier overall_ok=true, separate-UID talos-auditd + TPM 2.0 LoadCredentialEncrypted + NV 0x01500100 + OS UID isolation proven)"
+    wave20c1_standalone_cpu_pytest: "55/55 PASS in 17.87 s standard / 15.38 s hard-blocked clean-CPU (9c3dcb2; pytest 9.0.3, -W error::RuntimeWarning, 0 XFAIL, GIL_ENABLED=False)"
