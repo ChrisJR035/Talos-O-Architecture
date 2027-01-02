@@ -48,10 +48,37 @@ def _uvec(rng: np.random.Generator, dim: int = 1024) -> np.ndarray:
 def _make_isolated_ltn(tmp_path: Path, seed: int = 1541) -> tuple[vn.LogicTensorNetwork, np.ndarray]:
     rng = np.random.default_rng(seed)
     q0, _ = np.linalg.qr(rng.standard_normal((1024, 12)), mode="reduced")
-    anchor_p = tmp_path / f"anchor_{seed}.npy"
+    anchor_dir = tmp_path / f"anchor_dir_{seed}"
+    pin_dir = tmp_path / f"pin_dir_{seed}"
+    anchor_dir.mkdir(mode=0o700, exist_ok=True)
+    pin_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(anchor_dir, 0o700)
+    os.chmod(pin_dir, 0o700)
+
+    anchor_p = anchor_dir / f"anchor_{seed}.npy"
     np.save(anchor_p, (q0 * 0.25).astype(np.float32))
-    os.chmod(anchor_p, 0o600)
-    return vn.LogicTensorNetwork(anchor_path=anchor_p, skip_vocab_load=True), q0
+    os.chmod(anchor_p, 0o444)
+
+    pin_p = pin_dir / f"anchor_{seed}.sha256"
+    pin_p.write_text(f"{hashlib.sha256(anchor_p.read_bytes()).hexdigest()}\n", encoding="utf-8")
+    os.chmod(pin_p, 0o400)
+
+    prev_pin_path = os.environ.get("TALOS_GENESIS_ANCHOR_PIN_PATH")
+    prev_pin_sha = os.environ.get("TALOS_GENESIS_ANCHOR_SHA256")
+    os.environ["TALOS_GENESIS_ANCHOR_PIN_PATH"] = str(pin_p)
+    os.environ.pop("TALOS_GENESIS_ANCHOR_SHA256", None)
+    try:
+        ltn = vn.LogicTensorNetwork(anchor_path=anchor_p, skip_vocab_load=True)
+    finally:
+        if prev_pin_path is None:
+            os.environ.pop("TALOS_GENESIS_ANCHOR_PIN_PATH", None)
+        else:
+            os.environ["TALOS_GENESIS_ANCHOR_PIN_PATH"] = prev_pin_path
+        if prev_pin_sha is not None:
+            os.environ["TALOS_GENESIS_ANCHOR_SHA256"] = prev_pin_sha
+
+    assert ltn.health_state.get("projector_anchor") == "cryptographically_verified"
+    return ltn, q0
 
 
 def test_01_abi_and_nogil_substrate():
@@ -239,16 +266,22 @@ def test_07_eight_thread_nogil_cross_organ_and_qsbr_stress(tmp_path: Path):
     for k in keys:
         ham.store_sharded_engram(k, _uvec(rng), t_cpu=50.0)
 
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    x_gpu = torch.randn((1, 1024), device=dev, dtype=torch.float16).contiguous()
-    v_ok = np.full(12, 0.90, dtype=np.float32)
-
     talos_core.init_cortex()
     try:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        x_gpu_per_thread = [
+            torch.randn((1, 1024), device=dev, dtype=torch.float16).contiguous()
+            for _ in range(8)
+        ]
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+        v_ok = np.full(12, 0.90, dtype=np.float32)
+
         def worker(tid: int) -> int:
             ok_cnt = 0
+            x_tid = x_gpu_per_thread[tid]
             for i in range(16):
-                _ = talos_core.forward_cortex_dlpack(x_gpu, 60.0, -1)
+                _ = talos_core.forward_cortex_dlpack(x_tid, 60.0, -1)
                 rec = ham.recall_sharded(keys[(tid + i) % len(keys)], top_k_shards=2)
                 assert rec["valid"] is True
                 st = ltn.compute_two_tier_stch(v_ok)
